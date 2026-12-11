@@ -169,6 +169,56 @@ def test_unnamed_non_actionable_leaf_is_dropped():
 
 
 # ---------------------------------------------------------------------------
+# 密码框脱敏：值绝不能进树
+# ---------------------------------------------------------------------------
+
+
+class _FakeEl:
+    """用属性字典模拟一个 AXUIElement，让 build_full 能离线跑完。"""
+
+    def __init__(self, **attrs) -> None:
+        self.attrs = attrs
+
+
+def _build_full_offline(monkeypatch, el):
+    from computer_use.ax import provider
+
+    monkeypatch.setattr(provider, "get_attr", lambda e, attr: e.attrs.get(attr))
+    monkeypatch.setattr(provider._Builder, "_read_bounds", lambda self, e: None)
+    return provider._Builder().build_full(el)
+
+
+def test_secure_text_field_value_is_redacted(monkeypatch):
+    """AXSecureTextField 的 AXValue 是**用户输入的真实字符**（不是圆点）。
+
+    直接写进树就等于把密码送进模型上下文与日志。必须整类抹掉值。
+    """
+    el = _FakeEl(AXRole="AXSecureTextField", AXValue="hunter2",
+                 AXTitle="密码", AXActionNames=["AXConfirm"])
+    node = _build_full_offline(monkeypatch, el)
+    assert node.role is Role.TEXT_FIELD
+    assert node.value is None, "密码框的值永远不能出现在树里"
+    assert node.label == "密码"
+
+
+def test_unnamed_secure_field_survives_selection(monkeypatch):
+    """密码框往往既无 title 又无 value（value 已脱敏），但它最该被找到。"""
+    el = _FakeEl(AXRole="AXSecureTextField", AXValue="hunter2", AXActionNames=["AXConfirm"])
+    full = _build_full_offline(monkeypatch, el)
+    out = _Builder().select(full)
+    assert [n.label for n in out] == ["AXSecureTextField"]
+    assert out[0].value is None
+
+
+def test_unknown_role_with_action_is_kept(monkeypatch):
+    """SwiftUI / Electron 的新角色不在白名单里，但有动作就不能凭空消失。"""
+    el = _FakeEl(AXRole="AXSomeNewThing", AXActionNames=["AXPress"])
+    full = _build_full_offline(monkeypatch, el)
+    out = _Builder().select(full)
+    assert [n.label for n in out] == ["AXSomeNewThing"]
+
+
+# ---------------------------------------------------------------------------
 # 按 pid 采集：窗口匹配必须严格，不允许"最近窗口"
 # ---------------------------------------------------------------------------
 

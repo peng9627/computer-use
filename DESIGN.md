@@ -113,10 +113,15 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 1. 深度上限 40，节点上限 3000（超出置 `truncated=true`）
 2. 白名单角色才输出，见 `ROLE_MAP`
 3. 透明容器（`AXGroup`、`AXLayoutArea`、`AXScrollArea`、`AXSplitGroup` 等）不输出自身，子节点提升到父级
-4. 无 `title/description/value` 的叶子节点丢弃；但 `AXCell`/`AXRow` 例外——它们没有自身文本，需把子节点文本折叠成 label
-5. `AXWebArea` 内部不展开（交由 CDP 通道），只保留占位节点
-6. 应用根节点上的 `AXMenuBar` 整棵跳过（实测占 224/239 节点）；按 `AXMenuBar` 属性比对身份，不要按角色
-7. **按 `window_id` 采集**：从 `AXWindows` 里用 `AXPosition/AXSize` 与 `CGWindowBounds` 精确匹配目标窗口，
+4. 无 `title/description/value` 的叶子节点丢弃；但三类例外：`AXCell`/`AXRow` 没有自身文本，需把子节点文本折叠成 label；
+   `AXSecureTextField`（密码框）往往既无 title 又无 value，按真实角色名保留；
+   未映射到白名单的新角色（SwiftUI / Electron 变体）只要 `AXActionNames` 非空就保留，
+   否则新增控件会在模型眼里凭空消失
+5. **密码框的值必须整类抹掉**：`AXSecureTextField` 的 `AXValue` 是用户输入的真实字符（不是圆点），
+   直接写进树等于把密码送进模型上下文与审计日志。保留元素（仍可 focus / 输入），值永不输出
+6. `AXWebArea` 内部不展开（交由 CDP 通道），只保留占位节点
+7. 应用根节点上的 `AXMenuBar` 整棵跳过（实测占 224/239 节点）；按 `AXMenuBar` 属性比对身份，不要按角色
+8. **按 `window_id` 采集**：从 `AXWindows` 里用 `AXPosition/AXSize` 与 `CGWindowBounds` 精确匹配目标窗口，
    只遍历该窗口子树。访达全量 1544 节点 / 11.4s，按窗口降到 308 节点 / 0.6s
 
 ### 5.2.1 采集实现要点
@@ -126,6 +131,12 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
   不要"边遍历边裁剪"——被裁掉的祖先仍在遍历路径上，IPC 一分省不掉
 - 表格会跨行复用同一个 `AXUIElement`（图标、手柄），同一元素最多展开一次，否则指数级重复
 - 常量比较统一归一：`int(AXError) == 0`，不要直接和 pyobjc 的 NSObject 包装比较
+- **必须给 AX 调用设超时**：默认的 AX IPC 是**无上限阻塞**的。应用卡死时（活动监视器全树采集
+  实测 43s，无响应时更长）会一直占着 MCP 的工作线程（`anyio.to_thread` 每次工具调用一个线程），
+  堆满线程池后整个服务无法再响应任何请求。`app_element()` 在应用根元素上调
+  `AXUIElementSetMessagingTimeout(2.0)`，该属性**按元素生效并向下继承**，一次设置覆盖整棵子树。
+  2s 的取值依据：正常应用单属性往返 < 10ms，留两个数量级余量；卡死应用则快速失败并把
+  「应用无响应」如实报给调用方，而不是让对方等到超时也不知道发生了什么
 
 ### 5.3 定位优先级
 
@@ -229,6 +240,9 @@ flowchart LR
 
 1. 把截图作为**真正的图像内容**（MCP `Image`）返回，并附 `coordinate_system`：
    `window_bounds` / `pixel_size` / `scale` / `formula = global = window_origin + pixel / scale`。
+   `get_ui_tree` 降级到视觉时直接返回 `[Image, 元数据]`：图片随结果一次到位，
+   模型不需要再调一次 `screenshot`（两跳且容易断）。内部字段 `image_path` 只用于传输，
+   工具层把它换成 `Image` 后从元数据里剔除——同时给路径与二进制会让模型困惑该用哪个。
 2. 提供 `register_points`，把模型给出的坐标登记成 `v*` 元素（`kind="coord"`、`channel="vision"`），
    与 AX 元素共用 ID 空间与树输出格式，`act(element_id)` 无需知道目标是 AX 还是坐标。
 
@@ -245,7 +259,9 @@ flowchart LR
 坐标注入是系统级输入，必须比主路径更保守：
 
 1. **危险语义拦截**：label 命中 `policy.DEFAULT_RULES`（delete/submit/pay/删除/提交/支付…）时默认抛 `RISKY_BLOCKED`，需 `allow_risky=true`。规则可由 `~/.config/computer-use/risky.json` 增量叠加，详见 6.5
-2. **边界校验**：注入前**重新读取**窗口 bounds（不信任截图时的缓存），点必须落在窗口矩形内（含 2pt 内缩）；再检查该点落在某块**真实显示器**上（副屏斜挂时屏幕间有空隙，落进去的事件会被系统静默丢弃）
+2. **边界校验**：注入前**重新读取**窗口 bounds（不信任截图时的缓存），点必须落在窗口矩形内（含 2pt 内缩）；再检查该点落在某块**真实显示器**上（副屏斜挂时屏幕间有空隙，落进去的事件会被系统静默丢弃）。
+   `drag` 需对**终点做同样的两道校验**：只校验起点时，「从窗口内拖到屏外空隙」会静默丢掉后半段轨迹，
+   结果是元素被拖到半路就松开，而且不报错
 3. **前台校验**：`quiet=false` 时目标窗口必须是前台窗口，否则事件会落到其他应用
 4. **安静校验**（`quiet=true`，默认）：见 6.4.1——判据是「这次动作会不会**改变**当前前台」，而不是「目标是不是前台」
 
@@ -307,6 +323,24 @@ flowchart LR
 **多屏坐标系**。三套：全局逻辑（CGEvent / 窗口 bounds）、显示器逻辑 bounds（副屏 origin 可为负）、
 物理像素（= 逻辑 × 该屏 scale）。per-display scale 用「像素宽 ÷ 逻辑宽」反推，
 **不能用 `NSScreen.backingScaleFactor`**（多屏混用时按主屏取值）。
+
+窗口归属按**相交面积**排序（`screens.displays_for_rect`），不能取「中心点所在那屏」：中心点可能落在
+两屏之间的空隙里，也可能在副屏上而窗口大部分在主屏上。`describe_rect` 把归属与 scale 一并写进视觉通道输出，
+跨屏且 scale 不同时明确警告「边界处会有误差，建议分窗口操作」——单一 scale 在混合 DPI 下永远错一半。
+
+**审计日志**（`audit.py`）。桌面上没有 shell history：注入的 CGEvent 不留任何痕迹。
+一旦出现「谁把订单提交了」，没有持久记录就只能靠猜。因此每个写操作都落一行 JSONL（`~/.cache/computer-use/audit.jsonl`）：
+
+- `attempt` 在分发**前**写入：被安全闸门拒绝的动作同样要留痕，「尝试过但被拦下」在合规审计里与「执行成功」同等重要
+- 结果补记为 `done` / `blocked`（`ComputerUseError`）/ `error`（未预期异常）
+- `set_value` / `type_text` 的 `value` 一律写 `<redacted>`：审计要记「做了什么、对哪个元素」，不记「输入了什么」
+- **记账不能影响动作**：任何写入异常都被吞掉（目录只读、磁盘满、编码错误）；
+  8MB 轮转为 `.1` 只保留一代，不做归档压缩
+
+**截图缓存**。每张 Retina 窗口图动辄 2~20MB，默认目录只有一个，不清就只增不减。
+`capture_window` 每次截图前先调 `prune_shots`：TTL 600s（远长于 `v*` 句柄的 30s 生命周期）、
+单次最多删 20 个（避免在巨大缓存目录里变成长时间遍历），**只删自己产生的 `win*` 文件**——
+`out_dir` 可能被指向公共目录，不能去删别人的文件。
 
 ## 7. 浏览器页面通道（CDP）
 
@@ -401,14 +435,14 @@ flowchart TD
 |---|---|---|
 | `permissions` | 无 | 辅助功能 / 屏幕录制授权状态 |
 | `list_windows` | `include_offscreen?` | `window_id / pid / app / title / bounds` |
-| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?` | 压缩树 + `channel` + `truncated` + `guidance` |
+| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?` | 压缩树 + `channel` + `truncated` + `guidance`；视觉降级时为 `[Image, 元数据]` |
 | `act` | `element_id`、`action`、`value?`、`allow_risky?`、`verify?`、`quiet?` | 结果 + 通道 + `degraded` + `injected_point` + `change` |
 | `screenshot` | `window_id`、`fmt?` | 路径 + 逻辑 bounds + `scale_check` |
 | `wait_change` | `pid?`、`window_id?`、`timeout?`、`notifications?` | `registered / timed_out / count / changes` |
 | `register_points` | `window_id`、`points`、`pixel?` | `v*` 编号 + `rejected` |
 
 `act` 的 `action`：`press / set_value / focus / increment / decrement`（语义）与
-`click / right_click / double_click / scroll / type_text / key_press`（注入）。
+`click / right_click / double_click / scroll / drag / type_text / key_press`（注入）。
 
 注入类动作的参数约定：
 
@@ -416,6 +450,7 @@ flowchart TD
 |---|---|---|
 | `click` / `right_click` / `double_click` | — | 左键 / 右键上下文菜单 / 双击（`kCGMouseEventClickState` 递增） |
 | `scroll` | `up` / `down` / `left` / `right` / `方向:格数` | 先 `move()` 再滚；缺省 `down` |
+| `drag` | `"x,y"` | 终点必须是**全局逻辑坐标**（与 `list_windows` 的 bounds 同系），不提供相对位移 |
 | `key_press` | `cmd+shift+t` | 修饰键按 `+` 分隔；连续 `++` 之间的空段视为字面 `+` |
 
 注入类的两个必须遵守的实现约束（均来自真机缺陷）：
@@ -430,9 +465,21 @@ flowchart TD
 否则会被 macOS 事件路由丢弃（实测首个事件 100% 丢失、后续方向随机）。原生符号约定负值 = 向下，
 对外 API 取反一次，保证 `dy > 0` = 向下。
 
+拖拽（`drag`）的三条约束，每一条都对应一种「返回 ok 但什么都没发生」：
+
+1. **按下后必须先小幅移动**再走大位移。原地按住不动直接跳终点，Finder 与部分 AppKit 控件会判成 click
+2. **中间帧用 `kCGEventLeftMouseDragged`，不能用 `MouseMoved`**。后者不带按键状态，宿主不会进入拖拽循环
+3. **抬起用终点坐标**。用按下点抬起会让应用算出一条回退轨迹，结果「拖了又弹回原处」
+
 ### 文本输入的特例
 
-`type_text` 无法用键盘事件模拟（中文、emoji、复杂输入法均失效），实现走**剪贴板粘贴**（`pbcopy` → Cmd+V），并在 `finally` 中恢复原剪贴板。
+`type_text` 无法用键盘事件模拟（中文、emoji、复杂输入法均失效），实现走**剪贴板粘贴**（`pbcopy` → Cmd+V），并在 `finally` 中按快照还原。
+
+还原**不能用 `pbpaste`**：它只读纯文本，剪贴板里是图片/文件/富文本时返回 0 字节，
+再拿这 0 字节 `pbcopy` 回去，就把用户的图片换成一坨空文本——静默的数据丢失。
+正确做法是 `NSPasteboard.pasteboardItems()` + `item.copy()` 保留全部 UTI 与数据；
+快照本身没拿到（`None`）时**什么都不做**：宁可留下我们写入的文本（可撤销），
+也不能用空内容覆盖用户的剪贴板。
 
 ## 10. 权限与运行时
 
@@ -484,8 +531,8 @@ computer-use/
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪） |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键） |
-| resolver / dispatcher | 已实现，335 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL） |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键）；`drag` 与 `fmt=jpeg/tiff` 仅离线验证 |
+| resolver / dispatcher | 已实现，386 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |
@@ -493,6 +540,8 @@ computer-use/
 | 注入后变化校验（`verify`） | 已实现，真机验证（打字 0.00477 / 放大 0.01302 / 静帧 0.0 / 点偏 0.0）；AX 语义动作同样生效 |
 | 可配置危险清单（`policy`） | 已实现，真机验证（配置文件 `words` / `allow` 生效，`sender` 不误伤） |
 | 多屏混合 DPI（`screens`） | 已实现；单屏真机验证，负 origin / 混合 scale 仅单测 |
+| 审计日志（`audit`） | 已实现；写入/脱敏/轮转/只读容错单测，真机验证写入 |
+| 截图缓存清理（`prune_shots`） | 已实现；TTL 与批量上限单测，真机验证删除 3 个旧图、不碰外部文件 |
 | 安静模式（`quiet`） | 已实现，真机验证（后台 click/type_text/key_press 全拒且前台未变；press 降级拒绝保留原动作名） |
 
 ## 13. 迭代顺序
@@ -511,6 +560,15 @@ computer-use/
     - `vision.diff`：动作前后截图降采样比对，结论写 `ActionResult.change`；`unknown` ≠ 没变化
     - `policy.load_rules`：静态基线 + 用户增量 + allow 白名单；英文词边界、中文子串
     - `screens`：per-display scale、负 origin、屏幕间空隙必须报错
+11. ~~健壮性补齐（数据丢失 / 无上限阻塞 / 静默失败）~~ ✅
+    - 剪贴板快照改用 `NSPasteboard`，不再用 `pbpaste` 还原（后者会把图片剪贴板覆写成空文本）
+    - `_image_size`：非 PNG 走 ImageIO 读像素尺寸，`fmt=jpeg/tiff` 不再报「不是有效 PNG」
+    - `AXSecureTextField`：角色入白名单 + 值整类脱敏；未知新角色只要有动作就保留
+    - AX 消息超时 2s（`app_element` 一次设置，向下继承），避免卡死应用占满线程池
+    - 视觉降级直接返回 `[Image, 元数据]`，并附 `screen` 归属信息
+    - 新增 `drag`（端点同样过窗口/屏幕校验）
+    - 审计日志（attempt / done / blocked / error，敏感 value 脱敏，8MB 轮转）
+    - 截图缓存 TTL 清理（只删自己的 `win*`）
 
 ## 14. 未决问题
 
@@ -528,3 +586,6 @@ computer-use/
   → 已定为：**静态基线 + 配置增量，不做学习**。学习产生的行为漂移无法向用户解释，
   且「昨天能点、今天点不了」在自动化里是最难排查的故障类型。基线不可关闭，只可叠加/白名单
 - 多屏混合 DPI（Retina + 普通屏）下的跨窗口操作如何统一坐标
+  → 已定为：截图走**窗口级**（`screencapture -l`），scale 由像素宽反推，跨屏也天然正确；
+  窗口归属按相交面积算并写进输出；混合 DPI 跨屏时向上报告误差而不假装精确。
+  **仍未在硬件上验证**：开发机只有一块 2x 屏，混屏路径全靠构造的假显示器列表覆盖

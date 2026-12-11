@@ -63,7 +63,15 @@ Channel = Literal["ax", "vision", "cdp"]
 SEMANTIC_ACTIONS = ("press", "set_value", "focus", "increment", "decrement")
 
 #: 必须落到坐标注入或键盘模拟的高风险动作
-INJECTION_ACTIONS = ("click", "right_click", "double_click", "scroll", "type_text", "key_press")
+INJECTION_ACTIONS = (
+    "click",
+    "right_click",
+    "double_click",
+    "scroll",
+    "drag",
+    "type_text",
+    "key_press",
+)
 
 Action = Literal[
     "press",
@@ -75,6 +83,7 @@ Action = Literal[
     "right_click",
     "double_click",
     "scroll",
+    "drag",
     "type_text",
     "key_press",
 ]

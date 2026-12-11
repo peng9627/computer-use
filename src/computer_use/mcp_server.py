@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import permissions, windows as win_mod
+from . import permissions, screens, windows as win_mod
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
 from .resolver import Resolver, refresh_ax
@@ -442,11 +442,25 @@ class ComputerUse:
         cap = vision_capture.capture_window(window_id, self.screenshot_dir)
         ok, note = vision_capture.verify_scale(cap)
         win = cap.window
+
+        # 多屏环境信息：截图的 scale 是从像素宽反推的（窗口级，天然正确），
+        # 但调用方需要知道这块窗口在哪块屏、该屏 scale 多少，才能在
+        # 「按屏区域截图」或「模型给全局像素坐标」时不差一倍。
+        try:
+            screen_info = screens.describe_rect(win.bounds)
+        except ComputerUseError as e:
+            screen_info = {"error": str(e.code), "message": e.message}
+
         return {
             "channel": "vision",
             "window_id": window_id,
             "pid": win.pid,
             "capture": cap.to_dict(),
+            "screen": screen_info,
+            # 工具层看到这个字段就把截图作为真正的 MCP Image 一并返回。
+            # 设计承诺「把截图交给调用方的多模态模型」，而只给路径不算兑现：
+            # 模型读不到本地文件，必须多调一次 screenshot 才能继续，两跳且容易断。
+            "image_path": str(cap.path),
             "scale_check": {"ok": ok, "note": note},
             "roots": [],
             "coordinate_system": {
@@ -457,7 +471,8 @@ class ComputerUse:
                 "formula": "global = window_origin + pixel / scale",
             },
             "how_to_use": (
-                "看图后调用 register_points 登记坐标（role/label/x/y），"
+                "图片已随本次结果一并返回，直接看图定位。"
+                "随后调用 register_points 登记坐标（role/label/x/y），"
                 "返回的 v* 编号可直接用于 act。像素坐标请带 pixel=true。"
             ),
             "guidance": (
@@ -652,12 +667,24 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
 
     @app.tool()
     def get_ui_tree(pid: int | None = None, window_id: int | None = None,
-                    force_vision: bool = False) -> dict:
+                    force_vision: bool = False):
         """采集窗口的压缩无障碍树，返回带 e 编号的节点。超过 30s 需重新获取。
 
         只传 pid 时会自动定位该应用最靠前的窗口；想指定窗口请传 window_id。
+
+        返回顺序：AX 通道为 [元数据]；视觉兜底为 **[图片, 元数据]**——截图真的
+        随结果返回，模型不需要再单独调 screenshot 才能看图。
         """
-        return wrap(cu.get_ui_tree)(pid, window_id, force_vision)
+        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision)
+        img = out.get("image_path") if isinstance(out, dict) else None
+        if not img:
+            return out
+        from mcp.server.mcpserver import Image
+
+        # image_path 只是传输用的内部字段，不对外暴露：同时给出路径与图片二进制
+        # 会让模型困惑该用哪个，也可能误导它去读本地文件。
+        meta = {k: v for k, v in out.items() if k != "image_path"}
+        return [Image(path=Path(img)), meta]
 
     @app.tool()
     def act(element_id: str, action: str, pid: int | None = None,

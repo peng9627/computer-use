@@ -128,6 +128,8 @@ class _FakeCap:
         self.scale = scale
         self.pixel_width = int(window.bounds.width * scale)
         self.pixel_height = int(window.bounds.height * scale)
+        #: 真实 Capture 一定有 path（视觉降级靠它把图交给 MCP Image）
+        self.path = Path("/dev/null")
 
     def pixel_to_logical(self, x: float, y: float) -> Point:
         return Point(self.window.bounds.x + x / self.scale, self.window.bounds.y + y / self.scale)
@@ -266,3 +268,43 @@ def test_get_ui_tree_both_channels_down_reports_both(server, monkeypatch):
         server.get_ui_tree(window_id=7)
     assert "AX 与视觉通道都不可用" in ei.value.message
     assert "视觉侧" in (ei.value.hint or "")
+
+
+# -- 视觉结果必须真的把图带出去 ----------------------------------------------
+
+
+def test_vision_tree_carries_image_path_for_transport(server):
+    """视觉结果里必须携带截图路径，工具层才能把它转成 MCP Image。
+
+    设计承诺「把截图交给多模态模型」；只给坐标不给图，模型根本无从定位。
+    """
+    out = server.get_ui_tree(window_id=7, force_vision=True)
+    assert out["image_path"] == "/dev/null"
+
+
+def test_vision_tree_reports_screen_context(server, monkeypatch):
+    """视觉通道需要告诉调用方这块窗口在哪块屏、scale 多少。"""
+    import computer_use.screens as screens
+
+    monkeypatch.setattr(screens, "list_displays", lambda: [
+        screens.Display(display_id=1, bounds=Rect(0, 0, 1680, 1050),
+                        pixel_width=3360, pixel_height=2100, scale=2.0, is_main=True),
+    ])
+    out = server.get_ui_tree(window_id=7, force_vision=True)
+    screen = out["screen"]
+    assert screen["primary_display"] == 1
+    assert screen["scale"] == 2.0
+    assert screen["window_displays"] == [1]
+
+
+def test_vision_tree_survives_display_enumeration_failure(server, monkeypatch):
+    """显示器枚举失败不能拖垮整个视觉通道——图已经截好了。"""
+    import computer_use.screens as screens
+
+    def boom(rect, ds=None):
+        raise ComputerUseError(ErrorCode.INTERNAL, "no display info")
+
+    monkeypatch.setattr(screens, "describe_rect", boom)
+    out = server.get_ui_tree(window_id=7, force_vision=True)
+    assert out["channel"] == "vision"
+    assert out["screen"]["error"] == str(ErrorCode.INTERNAL)

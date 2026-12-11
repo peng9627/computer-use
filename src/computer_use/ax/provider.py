@@ -35,6 +35,7 @@ ROLE_RULES: tuple[tuple[str, Role], ...] = (
     ("AXMenuBarItem", Role.MENU_BAR_ITEM),
     ("AXMenuItem", Role.MENU_ITEM),
     ("AXTextField", Role.TEXT_FIELD),
+    ("AXSecureTextField", Role.TEXT_FIELD),  # 密码框：角色同输入框，但值必须脱敏
     ("AXTextArea", Role.TEXT_AREA),
     ("AXLink", Role.LINK),
     ("AXStaticText", Role.TEXT),
@@ -64,6 +65,11 @@ ROLE_ALIASES: dict[str, Role] = {
 }
 
 ROLE_MAP: dict[str, Role] = {**dict(ROLE_RULES), **ROLE_ALIASES}
+
+#: 密码/安全输入框。它们的 AXValue 是**用户输入的真实字符**（不是圆点），
+#: 直接写进树里就等于把密码落进模型上下文与日志。必须整类脱敏：
+#: 保留元素（否则无法 focus / 输入），但值永不输出。
+_SECURE_ROLES = {"AXSecureTextField"}
 
 #: 这些角色自身无信息量，只保留其子树
 TRANSPARENT_ROLES = {
@@ -326,6 +332,9 @@ class _Builder:
             label = str(desc) if desc else ""
         raw_value = self._a(el, A_VALUE)
         value = str(raw_value) if isinstance(raw_value, (str, int, float)) else None
+        if ax_role in _SECURE_ROLES:
+            # 密码框一律不给值，也不拿值当「无名叶子存活依据」
+            value = None
         enabled = self._a(el, A_ENABLED)
         focused = self._a(el, A_FOCUSED)
         subrole = self._a(el, A_SUBROLE)
@@ -401,8 +410,16 @@ class _Builder:
 
         # 无名叶子：若自身有动作，就用真实角色名兜底（默认按钮/分组），
         # 否则整个节点对调用方毫无意义，直接丢弃。
+        #
+        # 两个例外：
+        # 1. 密码框往往既无 title 又无 value（value 已被脱敏），但它是最该被找到的
+        #    元素之一，按角色名保留。
+        # 2. 未映射到白名单的新角色（SwiftUI / Electron 变体）：只要真有动作就保留，
+        #    否则新增控件会在模型眼里凭空消失。
         if not children and not label and value is None:
-            if role in _INTERACTIVE_ROLES and full.has_action:
+            if full.real_role in _SECURE_ROLES:
+                label = full.real_role
+            elif (role in _INTERACTIVE_ROLES or role is Role.UNKNOWN) and full.has_action:
                 label = full.real_role or "(unnamed)"
             else:
                 return []
@@ -440,9 +457,29 @@ class _Builder:
         return out
 
 
+#: AX IPC 单次往返的超时（秒）。
+#: 默认情况下 AX 调用是**无上限阻塞**的：应用无响应（活动监视器实测全树采集 43s，
+#: 卡死时更久）就会一直占着 MCP 的工作线程（anyio.to_thread 每个工具调用一个线程），
+#: 堆满线程池后整个服务就无法再响应任何请求。
+#: 2 秒是实测的折中：正常应用单属性往返 < 10ms，留两个数量级余量；
+#: 卡死应用则在这个上限内快速失败，把「应用无响应」如实报给调用方。
+AX_MESSAGING_TIMEOUT_SEC = 2.0
+
+
 def app_element(pid: int):
+    """创建应用级 AX 元素，并给整棵子树挂上消息超时。
+
+    ``AXUIElementSetMessagingTimeout`` 是**按元素生效并向下继承**的，
+    因此只需在应用根元素上设一次，后续所有属性读取都受这个上限约束。
+    """
     AS = _AS()
-    return AS.AXUIElementCreateApplication(pid)
+    el = AS.AXUIElementCreateApplication(pid)
+    try:
+        AS.AXUIElementSetMessagingTimeout(el, AX_MESSAGING_TIMEOUT_SEC)
+    except Exception:
+        # 旧系统或某些受限元素没有这个 API；失败不应阻断采集
+        pass
+    return el
 
 
 #: 新版 macOS 在 AX 窗口上挂的 CGWindowID。注意：实测 macOS 13+ 上该属性

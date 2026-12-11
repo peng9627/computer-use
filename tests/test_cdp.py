@@ -36,6 +36,8 @@ class _FakeCap:
         self.scale = scale
         self.pixel_width = int(window.bounds.width * scale)
         self.pixel_height = int(window.bounds.height * scale)
+        #: 真实 Capture 一定有 path（视觉降级靠它把图交给 MCP Image）
+        self.path = Path("/dev/null")
 
     def pixel_to_logical(self, x, y):
         from computer_use.types import Point

@@ -59,7 +59,7 @@ class Capture:
 
 
 def _png_size(path: Path) -> tuple[int, int]:
-    """从 PNG 头读 IHDR，避免引入图像库依赖。"""
+    """从 PNG 头读 IHDR。只对 PNG 有效。"""
     with path.open("rb") as f:
         header = f.read(33)
     if len(header) < 33 or header[1:4] != b"PNG":
@@ -68,6 +68,82 @@ def _png_size(path: Path) -> tuple[int, int]:
     width = int.from_bytes(header[16:20], "big")
     height = int.from_bytes(header[20:24], "big")
     return width, height
+
+
+def _image_size(path: Path) -> tuple[int, int]:
+    """读任意格式图像的像素尺寸。
+
+    工具面开放了 ``fmt`` 参数，传 jpeg/tiff 时若仍走 PNG 空头解析会直接报
+    「不是有效 PNG」——文件明明已经生成好了。PNG 优先走零依赖的快路径，
+    其余格式交给系统 ImageIO（``CGImageSourceCopyPropertiesAtIndex`` 只读元数据，
+    不解码整张图，开销很小）。
+    """
+    try:
+        return _png_size(path)
+    except ComputerUseError:
+        pass
+
+    try:
+        import Quartz
+        from Foundation import NSURL
+    except ImportError as e:
+        raise ComputerUseError(
+            ErrorCode.INTERNAL, "缺少 pyobjc-framework-Quartz", "pip install pyobjc-framework-Quartz"
+        ) from e
+
+    url = NSURL.fileURLWithPath_(str(path))
+    src = Quartz.CGImageSourceCreateWithURL(url, None)
+    if src is None:
+        raise ComputerUseError(
+            ErrorCode.INTERNAL, f"无法识别图像格式：{path}", "检查 screencapture 输出是否为空"
+        )
+    props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None) or {}
+    width = props.get(Quartz.kCGImagePropertyPixelWidth)
+    height = props.get(Quartz.kCGImagePropertyPixelHeight)
+    if not width or not height:
+        raise ComputerUseError(
+            ErrorCode.INTERNAL, f"图像缺少尺寸元数据：{path}", "更换 fmt=png 后重试"
+        )
+    return int(width), int(height)
+
+
+#: 截图保留时长（秒）。
+#: 每张 Retina 窗口图动则 2~20MB，默认目录又只有一个，不清就只增不减。
+#: 10 分钟足够调用方看图、算坐标、再截图验证；超时后文件已无人引用
+#: （``v*`` 句柄也只活 30s，远短于这个窗口）。
+SHOT_TTL_SEC = 600.0
+
+#: 每次截图后最多删除多少个旧文件。设上限是为了避免在嵌入到巨大缓存目录时
+#: 变成一次长时间目录遍历；每张新图只清一小批，累积效果一样。
+SHOT_PRUNE_BATCH = 20
+
+
+def prune_shots(out_dir: Path | None, ttl: float = SHOT_TTL_SEC) -> int:
+    """删掉 ``out_dir`` 里超过 TTL 的截图，返回删除数量。
+
+    只处理本模块自己产生的文件名（``win<id>_<ms>.<ext>``）：
+    如果调用方把 out_dir 指向了一个公共目录，不能去删别人的文件。
+    """
+    if out_dir is None:
+        return 0
+    cutoff = time.time() - ttl
+    removed = 0
+    try:
+        entries = list(out_dir.iterdir())
+    except (OSError, FileNotFoundError):
+        return 0
+    for f in entries[:SHOT_PRUNE_BATCH * 5]:
+        if removed >= SHOT_PRUNE_BATCH:
+            break
+        if not f.is_file() or not f.name.startswith("win"):
+            continue
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def capture_window(
@@ -87,6 +163,8 @@ def capture_window(
     win = get_window(window_id)
     target_dir = out_dir or Path(tempfile.mkdtemp(prefix="computer-use-"))
     target_dir.mkdir(parents=True, exist_ok=True)
+    # 先清理旧图再截新的：长时间运行的会话里这一步防止磁盘被慢慢吃满。
+    prune_shots(target_dir)
     out = target_dir / f"win{window_id}_{int(time.time() * 1000)}.{fmt}"
 
     started = time.perf_counter()
@@ -113,7 +191,7 @@ def capture_window(
             "在「系统设置 → 隐私与安全性 → 屏幕录制」中授权后重启进程",
         )
 
-    pw, ph = _png_size(out)
+    pw, ph = _image_size(out)
     if win.bounds.width <= 0 or win.bounds.height <= 0:
         raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, f"窗口 {window_id} 尺寸异常")
 

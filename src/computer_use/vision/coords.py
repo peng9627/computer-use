@@ -39,6 +39,55 @@ def click(point: Point, button: str = "left", double: bool = False) -> None:
             time.sleep(CLICK_GAP_SEC)
 
 
+#: 拖拽轨迹的分段数。太少会让应用把「拖」识别成「点击+点击」，
+#: 太多则每帧一次 IPC 拖慢整体。15 段在 Finder / 文本选区上实测稳定。
+DRAG_STEPS = 15
+
+#: 拖拽中每段之间的间隔（秒）。过快会被应用当作一次跳跃，
+#: 需要给宿主足够时间处理 mouseDragged 事件。
+DRAG_STEP_GAP_SEC = 0.012
+
+
+def drag(start: Point, end: Point, button: str = "left") -> None:
+    """按下 → 沿直线移动 → 抬起，完成一次拖拽。
+
+    三个必须遵守的约束（都是合成事件的常见失效点）：
+
+    1. **按下后必须先小幅移动**再走大位移。原地按住不动直接跳终点，
+       Finder 与部分 AppKit 控件会把它当成 click 而非 drag。
+    2. **中间帧用 ``kCGEventLeftMouseDragged`` 而不是 MouseMoved**。
+       MouseMoved 不带按键状态，宿主不会进入拖拽循环。
+    3. **抬起用终点坐标**。用按下点抬起会让应用算出一条回退的轨迹，
+       结果是「拖了又弹回原处」。
+    """
+    Q = _Quartz()
+    btn = Q.kCGMouseButtonLeft if button == "left" else Q.kCGMouseButtonRight
+    down = Q.kCGEventLeftMouseDown if button == "left" else Q.kCGEventRightMouseDown
+    up = Q.kCGEventLeftMouseUp if button == "left" else Q.kCGEventRightMouseUp
+    dragged = Q.kCGEventLeftMouseDragged if button == "left" else Q.kCGEventRightMouseDragged
+
+    # 先把指针移到起点：按下事件理论上会自己带坐标，但指针不在那里时
+    # 部分应用会用「当前指针位置」而不是事件坐标来初始化拖拽会话。
+    move(start)
+    time.sleep(0.02)
+
+    evt = Q.CGEventCreateMouseEvent(None, down, (start.x, start.y), btn)
+    Q.CGEventPost(Q.kCGHIDEventTap, evt)
+    time.sleep(CLICK_GAP_SEC)
+
+    steps = max(2, DRAG_STEPS)
+    for i in range(1, steps + 1):
+        t = i / steps
+        x = start.x + (end.x - start.x) * t
+        y = start.y + (end.y - start.y) * t
+        evt = Q.CGEventCreateMouseEvent(None, dragged, (x, y), btn)
+        Q.CGEventPost(Q.kCGHIDEventTap, evt)
+        time.sleep(DRAG_STEP_GAP_SEC)
+
+    evt = Q.CGEventCreateMouseEvent(None, up, (end.x, end.y), btn)
+    Q.CGEventPost(Q.kCGHIDEventTap, evt)
+
+
 def move(point: Point) -> None:
     Q = _Quartz()
     evt = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (point.x, point.y), Q.kCGMouseButtonLeft)
@@ -109,27 +158,64 @@ def scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
+def _snapshot_pasteboard():
+    """拍一份剪贴板快照，返回可原样写回的条目列表（或 None 表示拿不到）。
+
+    为什么不能用 ``pbpaste``：它只读**纯文本**。剪贴板里是图片/文件/富文本时
+    返回 0 字节，再拿这 0 字节去 ``pbcopy`` 恢复，就把用户的图片换成一坨空文本了。
+    ``NSPasteboard.pasteboardItems()`` 保留全部 UTI 与数据，才能真正还原。
+    """
+    try:
+        from AppKit import NSPasteboard
+    except ImportError:
+        return None
+    try:
+        pb = NSPasteboard.generalPasteboard()
+        items = pb.pasteboardItems()
+        if items is None:
+            return []
+        # copy() 让快照脱离实时剪贴板对象，避免后续写入时被清空
+        return [item.copy() for item in items]
+    except Exception:
+        return None
+
+
+def _restore_pasteboard(items) -> None:
+    """把快照写回剪贴板。``items is None`` 表示没拿到快照，此时**什么都不做**。
+
+    宁可留下我们写入的文本，也不能用空内容覆盖用户的图片——前者可撤销，
+    后者是静默的数据丢失。
+    """
+    if items is None:
+        return
+    try:
+        from AppKit import NSPasteboard
+
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        if items:
+            pb.writeObjects_(items)
+    except Exception:
+        pass
+
+
 def type_text(text: str) -> None:
     """文本输入走剪贴板粘贴。
 
     键盘事件模拟无法处理中文/emoji/复杂输入法，粘贴是唯一稳的方式。
-    代价：会覆盖用户剪贴板，需要在文档中说明。
+    代价：会短暂占用剪贴板；结束后按快照还原（含图片、文件等非文本类型）。
     """
     import subprocess
 
     Q = _Quartz()
-    original = subprocess.run(["/usr/bin/pbpaste"], capture_output=True).stdout
+    snapshot = _snapshot_pasteboard()
 
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
         time.sleep(0.03)
         key_combo(Q, ["v"], flags="cmd")
     finally:
-        # 恢复原剪贴板，避免污染用户环境
-        try:
-            subprocess.run(["/usr/bin/pbcopy"], input=original, check=False, timeout=3)
-        except Exception:
-            pass
+        _restore_pasteboard(snapshot)
 
 
 def activate_native(target: Target, allow_click: bool = True) -> None:
@@ -340,10 +426,41 @@ def is_coord_action(action: str) -> bool:
         "right_click",
         "double_click",
         "scroll",
+        "drag",
         "type_text",
         "key_press",
         *COORD_EQUIVALENT.values(),
     )
+
+
+def parse_drag(value: str | None) -> Point:
+    """解析拖拽终点，返回全局逻辑坐标。
+
+    只接受 ``"x,y"`` 绝对坐标，不提供相对位移：拖拽的语义是「从 A 拉到 B」，
+    相对量会随元素大小变化而指向意外位置，且无法用 bounds 校验。
+    """
+    if not value:
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            "drag 需要 value 给出终点坐标",
+            "格式：\"x,y\"（全局逻辑坐标，与 list_windows 的 bounds 同系）",
+        )
+    text = value.strip().replace(" ", "")
+    if "," not in text:
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"drag 终点格式无效：{value!r}",
+            "格式：\"x,y\"（全局逻辑坐标）",
+        )
+    xs, _, ys = text.partition(",")
+    try:
+        return Point(float(xs), float(ys))
+    except ValueError as e:
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"drag 终点不是有效数字：{value!r}",
+            "格式：\"x,y\"（全局逻辑坐标）",
+        ) from e
 
 
 def parse_scroll(value: str | None) -> tuple[int, int]:
@@ -415,6 +532,12 @@ def execute(
         dy, dx = parse_scroll(value)
         scroll(point, dy=dy, dx=dx)
         detail = f"scroll dy={dy} dx={dx} @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "drag":
+        end = parse_drag(value)
+        drag(point, end)
+        detail = (
+            f"drag ({point.x:.1f}, {point.y:.1f}) -> ({end.x:.1f}, {end.y:.1f})"
+        )
     elif action == "activate":
         activate_native(target, allow_click=allow_click_fallback)
         detail = f"AXRaise {target.element_id}"

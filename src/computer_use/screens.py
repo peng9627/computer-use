@@ -150,6 +150,51 @@ def to_display_pixel(display: Display, point: Point) -> Point:
     )
 
 
+def displays_for_rect(rect: Rect, displays: list[Display] | None = None) -> list[Display]:
+    """与 ``rect`` 相交的所有显示器，按重合面积从大到小排序。
+
+    窗口跨屏时不能只取「中心点所在那屏」：中心点可能落在两屏之间的空隙，
+    也可能在副屏上而窗口大部分在主屏上。两者都会让后续的 scale 判断选错屏。
+    """
+    ds = displays if displays is not None else list_displays()
+    scored: list[tuple[float, Display]] = []
+    for d in ds:
+        ox = max(0.0, min(rect.x + rect.width, d.bounds.x + d.bounds.width) - max(rect.x, d.bounds.x))
+        oy = max(0.0, min(rect.y + rect.height, d.bounds.y + d.bounds.height) - max(rect.y, d.bounds.y))
+        area = ox * oy
+        if area > 0:
+            scored.append((area, d))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [d for _, d in scored]
+
+
+def describe_rect(rect: Rect, displays: list[Display] | None = None) -> dict:
+    """窗口矩形所在的显示环境，用于在视觉通道输出里说清楚 scale 从哪里来。
+
+    这里只描述、不报错：窗口可能有一小部分超出屏幕（悬浮面板、阴影），
+    那不是错，但调用方应该知道自己的坐标换算参照的是哪块屏。
+    """
+    ds = displays if displays is not None else list_displays()
+    hits = displays_for_rect(rect, ds)
+    info: dict = {
+        "displays": [d.to_dict() for d in ds],
+        "window_displays": [d.display_id for d in hits],
+    }
+    if not hits:
+        info["warning"] = "窗口与任何显示器都不相交（可能已最小化或拖到屏幕外）"
+        return info
+    info["primary_display"] = hits[0].display_id
+    info["scale"] = round(hits[0].scale, 4)
+    scales = {round(d.scale, 4) for d in hits}
+    if len(scales) > 1:
+        # 跨屏 + 混合 DPI：单一 scale 永远错一半，必须显式提醒。
+        info["warning"] = (
+            f"窗口跨多块屏且 scale 不同（{sorted(scales)}），"
+            "截图像素换算在跨屏边界处会产生误差；建议分窗口操作"
+        )
+    return info
+
+
 def describe(point: Point, displays: list[Display] | None = None) -> dict:
     """给调用方看的坐标环境说明，用于让模型理解该用哪套坐标。"""
     ds = displays if displays is not None else list_displays()

@@ -24,6 +24,8 @@ class _FakeQ:
     kCGMouseButtonRight = "R"
     kCGMouseEventClickState = "clickState"
     kCGEventMouseMoved = "MOVE"
+    kCGEventLeftMouseDragged = "LMDrag"
+    kCGEventRightMouseDragged = "RMDrag"
     kCGScrollEventUnitLine = "LINE"
     kCGScrollWheelEventScrollPhase = "scrollPhase"
     kCGScrollWheelEventIsContinuous = "isContinuous"
@@ -68,6 +70,9 @@ class _FakeQ:
 
     def mouse_down(self):
         return [e for e in self.events if e["kind"] == "mouse" and e["type"] in ("LMD", "RMD")]
+
+    def drags(self):
+        return [e for e in self.events if e["kind"] == "mouse" and e["type"] in ("LMDrag", "RMDrag")]
 
 
 # --------------------------------------------------------------------------
@@ -310,6 +315,89 @@ def test_execute_unknown_action(fake_q):
 
 
 def test_is_coord_action_covers_new_actions():
-    for a in ("click", "right_click", "double_click", "scroll", "type_text", "key_press"):
+    for a in ("click", "right_click", "double_click", "scroll", "drag",
+              "type_text", "key_press"):
         assert coords.is_coord_action(a)
+
+
+# --------------------------------------------------------------------------
+# drag：终点解析与事件序列
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("100,200", (100.0, 200.0)),
+        (" 100 , 200 ", (100.0, 200.0)),
+        ("-40,12.5", (-40.0, 12.5)),
+    ],
+)
+def test_parse_drag_accepts_global_logical_coords(value, expected):
+    p = coords.parse_drag(value)
+    assert (p.x, p.y) == expected
+
+
+def test_parse_drag_requires_value():
+    """不给终点就等于「拖到未知位置」，必须拒绝而不是默认拖到原点。"""
+    with pytest.raises(ComputerUseError) as ei:
+        coords.parse_drag(None)
+    assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
+    assert "x,y" in (ei.value.hint or "")
+
+
+@pytest.mark.parametrize("value", ["100", "100;", "a,b", "100,"])
+def test_parse_drag_rejects_malformed(value):
+    with pytest.raises(ComputerUseError) as ei:
+        coords.parse_drag(value)
+    assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
+
+
+def test_drag_event_sequence(monkeypatch):
+    """按下 → 15 帧 Dragged → 抬起，且抬起点必须是终点。
+
+    三个失败点在真机上都是「看起来成功了但什么都没发生」：
+    用 MouseMoved 当中间帧宿主不进入拖拽循环；抬起用起点会拖了又弹回；
+    最后一帧坐标不等于终点则该控件收不到 drop。
+    """
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    monkeypatch.setattr(coords.time, "sleep", lambda s: None)
+    start, end = coords.Point(10, 20), coords.Point(110, 220)
+    coords.drag(start, end)
+
+    types = [e["type"] for e in Q.events]
+    assert types[0] == "MOVE", "按下前必须先把指针移到起点"
+    assert types[1] == "LMD"
+    assert types[-1] == "LMU"
+    assert types[-2] == "LMDrag"
+    assert "MOVE" not in types[1:], "中间帧不能是 MouseMoved"
+
+    frames = Q.drags()
+    assert len(frames) == coords.DRAG_STEPS
+    # 中间帧必须单调推进到终点
+    assert frames[-1]["point"] == (end.x, end.y)
+    assert frames[0]["point"] != (start.x, start.y), "首帧不能原地，否则会被判成 click"
+
+    # 抬起用的是终点坐标
+    assert Q.events[-1]["point"] == (end.x, end.y)
+    assert Q.events[1]["point"] == (start.x, start.y)
+
+
+def test_drag_right_button_uses_right_events(monkeypatch):
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    monkeypatch.setattr(coords.time, "sleep", lambda s: None)
+    coords.drag(coords.Point(0, 0), coords.Point(5, 5), button="right")
+    types = [e["type"] for e in Q.events]
+    assert types[1] == "RMD" and types[-1] == "RMU"
+    assert all(t == "RMDrag" for t in types[2:-1])
+
+
+def test_execute_drag(fake_q, monkeypatch):
+    monkeypatch.setattr(coords.time, "sleep", lambda s: None)
+    res = coords.execute(_target(), "drag", "300,400", coords.Point(1, 2))
+    assert res.ok and "drag" in res.detail
+    assert (300.0, 400.0) in [e["point"] for e in fake_q.events]
+
     assert not coords.is_coord_action("set_value")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 
 from . import windows as win_mod
+from . import audit
 from .policy import RiskyRules, load_rules
 from .types import (
     Action,
@@ -41,6 +42,10 @@ COORD_FALLBACK: dict[str, str] = {
     "focus": "activate",
 }
 
+#: 这些动作的 value 是**用户内容**（密码、消息正文），不得进审计日志。
+#: 审计要记「做了什么、对哪个元素」，不需要记「输入了什么」。
+_SECRET_BEARING_ACTIONS: frozenset[str] = frozenset({"set_value", "type_text"})
+
 #: 在 AX 侧没有实现、只能走键盘/剪贴板通道的动作。
 #: 它们对 AX 元素同样合法（例如对 AX TextArea 打字），必须先投影成坐标目标
 #: 再交给键盘通道，否则会落到「动作与通道不匹配」的兜底分支并误导排查方向。
@@ -54,7 +59,7 @@ _KEY_ACTIONS: tuple[str, ...] = ("type_text", "key_press", "activate")
 #: activate（AXRaise）也不改前台——它只把窗口在**本应用内**提到最前，
 #: 跨应用切换前台必须靠 NSRunningApplication.activate，那个我们刻意不做。
 _FOREGROUND_ACTIONS: frozenset[str] = frozenset(
-    {"click", "right_click", "double_click", "scroll", "type_text", "key_press"}
+    {"click", "right_click", "double_click", "scroll", "drag", "type_text", "key_press"}
 )
 
 
@@ -129,6 +134,79 @@ class Dispatcher:
         #: 不加说明调用方会以为原动作真的成功了。None 表示没发生降级。
         degrade_note: str | None = None
 
+        # 审计：先记「尝试」，再执行，结果由 _finish_audit 补记。
+        # 必须在这之前落盘——安全闸门拒绝的动作同样要留痕，
+        # 否则最需要追溯的那些「被拦下的危险操作」反而没有记录。
+        audit.record(
+            "attempt",
+            pid=pid,
+            window_id=window_id,
+            element_id=target.element_id,
+            kind=target.kind,
+            channel=target.channel,
+            action=str(action),
+            value=value if action not in _SECRET_BEARING_ACTIONS else "<redacted>",
+            label=target.label[:120],
+            allow_risky=allow_risky,
+            quiet=quiet,
+            verify=verify,
+        )
+        try:
+            res = self._dispatch_inner(
+                target, pid, window_id, action, value, allow_risky, verify, quiet,
+                started, degraded_from_ax, degrade_note,
+            )
+        except ComputerUseError as e:
+            audit.record(
+                "blocked",
+                pid=pid,
+                window_id=window_id,
+                element_id=target.element_id,
+                action=str(action),
+                error=str(e.code),
+                message=e.message,
+            )
+            raise
+        except Exception as e:  # noqa: BLE001 - 未知异常也要留痕
+            audit.record(
+                "error",
+                pid=pid,
+                window_id=window_id,
+                element_id=target.element_id,
+                action=str(action),
+                error=type(e).__name__,
+                message=str(e),
+            )
+            raise
+        audit.record(
+            "done",
+            pid=pid,
+            window_id=window_id,
+            element_id=res.element_id,
+            action=res.action,
+            channel=res.channel,
+            ok=res.ok,
+            degraded=res.degraded,
+            elapsed_ms=round(res.elapsed_ms, 2),
+            point=(f"{res.injected_point.x:.1f},{res.injected_point.y:.1f}"
+                   if res.injected_point else None),
+        )
+        return res
+
+    def _dispatch_inner(
+        self,
+        target: Target,
+        pid: int,
+        window_id: int | None,
+        action: Action,
+        value: str | None,
+        allow_risky: bool,
+        verify: bool,
+        quiet: bool,
+        started: float,
+        degraded_from_ax: bool,
+        degrade_note: str | None,
+    ) -> ActionResult:
         # 1) 语义动作优先走 AX
         #    注意排除「AX 侧没有对应实现」的动作：type_text / key_press / activate
         #    只能走坐标/键盘通道。早期版本没排除，调用方对 AX 元素直接打字会在
@@ -277,14 +355,15 @@ class Dispatcher:
             res.elapsed_ms = (time.perf_counter() - started) * 1000
             return res
 
-        # 坐标注入类动作：click / right_click / double_click / scroll。
-        # 四者都需要真实坐标（scroll 需要知道在哪滚动），且都属于"往屏幕注入鼠标事件"。
-        _POINT_ACTIONS = ("click", "right_click", "double_click", "scroll")
+        # 坐标注入类动作：click / right_click / double_click / scroll / drag。
+        # 它们都需要真实坐标，且都属于"往屏幕注入鼠标事件"。
+        _POINT_ACTIONS = ("click", "right_click", "double_click", "scroll", "drag")
         if action not in _POINT_ACTIONS:
             raise ComputerUseError(
                 ErrorCode.ACTION_UNSUPPORTED,
                 f"坐标通道不支持动作 {action}",
-                "可用的坐标动作：click / right_click / double_click / scroll / activate / type_text / key_press",
+                "可用的坐标动作：click / right_click / double_click / scroll / drag "
+                "/ activate / type_text / key_press",
             )
 
         if target.bounds is None:
@@ -332,6 +411,27 @@ class Dispatcher:
 
         # 安全校验三：目标窗口必须是前台窗口
         self._assert_front(window_id)
+
+        # drag 的终点也必须过同样的边界与屏幕校验：只校验起点的话，
+        # 一次「从窗口内拖到屏外空隙」的拖拽会静默丢掉后半段轨迹，
+        # 结果是元素被拖到半路就松开，而且不报错。
+        if action == "drag":
+            end = coords.parse_drag(value)
+            try:
+                screen_mod.display_at(end)
+            except ComputerUseError as e:
+                raise ComputerUseError(
+                    ErrorCode.OUT_OF_BOUNDS,
+                    f"拖拽终点 ({end.x:.1f}, {end.y:.1f}) 不在任何显示器上：{e.message}",
+                    "终点必须是全局逻辑坐标，且不能落在屏幕之间的空隙里",
+                ) from e
+            if not win.bounds.contains(end, margin=EDGE_MARGIN):
+                raise ComputerUseError(
+                    ErrorCode.OUT_OF_BOUNDS,
+                    f"拖拽终点 ({end.x:.1f}, {end.y:.1f}) 已偏出窗口 {window_id}",
+                    "跨窗口拖拽请传 quiet=false 并确认目标窗口在前台；"
+                    "终点应为全局逻辑坐标",
+                )
 
         # 可选的「动作后界面变化」校验。
         # 基准图必须在动作之前拍，否则动完再拍只能得到两张一样的图。

@@ -138,6 +138,58 @@ def test_describe_outside_all_screens_still_returns_layout():
 
 
 # --------------------------------------------------------------------------
+# 窗口跨屏：归属与混合 DPI 警告
+# --------------------------------------------------------------------------
+
+
+def test_displays_for_rect_sorted_by_overlap():
+    """窗口大部分在主屏、只溢出一点到左侧副屏时，主屏必须排第一。"""
+    ds = [_retina_main(), _external_left()]
+    hits = screens.displays_for_rect(screens.Rect(-100, 300, 400, 300), ds)
+    assert [d.display_id for d in hits] == [1, 2]
+
+
+def test_displays_for_rect_ignores_untouched_screens():
+    ds = [_retina_main(), _external_left(), _external_above_retina()]
+    hits = screens.displays_for_rect(screens.Rect(100, 100, 200, 200), ds)
+    assert [d.display_id for d in hits] == [1]
+
+
+def test_displays_for_rect_empty_when_offscreen():
+    """窗口被拖到所有屏幕之外：不能报错，返回空列表让调用方自己决定。"""
+    ds = [_retina_main(), _external_left()]
+    assert screens.displays_for_rect(screens.Rect(-5000, 5000, 100, 100), ds) == []
+
+
+def test_describe_rect_reports_primary_and_scale():
+    ds = [_retina_main(), _external_left()]
+    info = screens.describe_rect(screens.Rect(100, 100, 400, 300), ds)
+    assert info["primary_display"] == 1
+    assert info["scale"] == 2.0
+    assert "warning" not in info
+
+
+def test_describe_rect_warns_on_mixed_dpi_crossing():
+    """2x 主屏 + 1x 副屏，单一 scale 永远错一半，必须显式警告。"""
+    ds = [_retina_main(), _external_left()]
+    info = screens.describe_rect(screens.Rect(-200, 300, 600, 400), ds)
+    assert info["primary_display"] == 1
+    assert "warning" in info and "scale" in info["warning"]
+
+
+def test_describe_rect_no_warning_when_scales_match():
+    ds = [_retina_main(), _external_above_retina()]
+    info = screens.describe_rect(screens.Rect(-200, -300, 600, 400), ds)
+    assert "warning" not in info
+
+
+def test_describe_rect_warns_when_offscreen():
+    ds = [_retina_main(), _external_left()]
+    info = screens.describe_rect(screens.Rect(9000, 9000, 100, 100), ds)
+    assert "warning" in info and "primary_display" not in info
+
+
+# --------------------------------------------------------------------------
 # 真机：本机只有一块屏，至少要保证枚举结果自洽
 # --------------------------------------------------------------------------
 
@@ -154,3 +206,6 @@ def test_list_displays_local_environment_is_consistent():
     assert (main.bounds.x, main.bounds.y) == (0.0, 0.0)
     # 点进主屏中心必须能归属
     assert screens.display_at(main.bounds.center, ds).display_id == main.display_id
+    # 窗口描述在这台机器上必须能正常算出 scale
+    info = screens.describe_rect(main.bounds, ds)
+    assert info["primary_display"] == main.display_id
