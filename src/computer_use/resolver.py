@@ -1,13 +1,15 @@
 """element_id → Target 解析与缓存。
 
-ID 规则见 DESIGN.md：会话内唯一，跨刷新不保证稳定。
-失效时返回 STALE_ELEMENT，而不是抛出模糊错误。
+ID 规则见 DESIGN.md：会话内唯一，**跨刷新不复用**（同一个编号永远指向同一批快照）。
+失效时返回 STALE_ELEMENT，而不是抛出模糊错误；刷新后旧编号立即作废，
+绝不能「恰好排在同一位」就静默指到新元素上。
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Any
 
 from .ax import provider as ax_provider
 from .types import (
@@ -46,27 +48,87 @@ class Resolver:
 
     def __init__(self, ttl_sec: float = 30.0) -> None:
         self._by_scope: dict[tuple[int, int | None], dict[str, _Entry]] = {}
-        self._ax_refs: dict[tuple[int, int | None], list] = {}
+        #: element_id → AX 元素引用。按 ID 存而不是按下标存：
+        #: 编号要在多次快照之间唯一，下标会随快照重置而指错元素。
+        self._ax_refs: dict[tuple[int, int | None], dict[str, Any]] = {}
+        #: 作用域内下一个可用的 e* 序号。跨快照单调递增，**绝不复用**已发出的编号。
+        self._ax_next: dict[tuple[int, int | None], int] = {}
         self._ttl = ttl_sec
         self.stats = ResolverStats()
 
     # -- 写入 ---------------------------------------------------------------
 
     def load_ax(self, pid: int, window_id: int | None, snap: TreeSnapshot, elements: list) -> None:
-        scope = (pid, window_id)
-        table: dict[str, _Entry] = {}
-        refs = elements
-        self._walk(snap.roots, table)
-        self._by_scope[scope] = table
-        self._ax_refs[scope] = refs
+        """写入一次 AX 采集结果。
 
-    def _walk(self, nodes: list[TreeNode], table: dict[str, _Entry]) -> None:
+        两条不变量，都是踩过的坑：
+
+        1. **`v*` 不能被整表覆盖**。视觉登记是「看图 → 登记坐标」这条链路的产物，
+           与 AX 采集互不相干；直接用新表替换整个作用域，会让调用方刚登记完的
+           `v3` 在下一次 `get_ui_tree` 后凭空消失（报「不存在于当前树中」）。
+
+        2. **`e*` 编号不复用**。编号由 provider 每次从 `e0` 重新分配，如果这里
+           用新表替换，旧的 `e0` 会「复活」并指向刷新后恰好排在第 0 位的元素。
+           元素顺序一变就点错东西，而且不报错——这比过期更危险，因为过期至少会拒绝。
+           所以每次刷新把本次分配的编号整体平移到新的单调区间上，并把旧编号删掉。
+        """
+        scope = (pid, window_id)
+        table = self._by_scope.setdefault(scope, {})
+        refs = self._ax_refs.setdefault(scope, {})
+
+        # 旧 e* 立刻作废：它们的编号属于上一张快照，继续可用就等于允许
+        # 「拿旧树里的位置去操作新树」。同一次刷新里重编号后不再复用旧号，
+        # 所以作废只是清理，不会影响本次刚分配出来的 ID。
+        for eid in [k for k in table if k.startswith("e")]:
+            del table[eid]
+        for eid in [k for k in refs if k.startswith("e")]:
+            del refs[eid]
+
+        base = self._ax_next.get(scope, 0)
+        cursor = [base]
+        self._walk(snap.roots, table, refs, elements, cursor)
+        # 按「本次实际发出的节点数」推进，而不是 ``len(elements)``：
+        # 两者在正常采集里相等，但树可能被裁剪/截断，用错会让编号区间重叠。
+        self._ax_next[scope] = max(cursor[0], base + 1)
+        self._by_scope[scope] = table
+
+    def _walk(
+        self,
+        nodes: list[TreeNode],
+        table: dict[str, _Entry],
+        refs: dict[str, Any],
+        elements: list,
+        cursor: list[int],
+    ) -> None:
+        """把 provider 分配的 0 基编号重编到会话级单调序列上。
+
+        ``cursor`` 是单元素可变计数器（下一个可用序号）。用列表而不是返回值，
+        是因为深度优先遍历里父子节点共享同一个游标——各自从 ``base`` 起步会撞号。
+
+        provider 每次采集都从 `e0` 开始（它只看本次遍历的下标），所以重编号
+        必须在这里做：调用方拿到的树、resolver 里的表、AX 元素引用三者要一致。
+        节点是原地改名的，`refresh_ax` 返回的那棵树的 ID 也就是调用方看到的那批。
+        """
         now = time.time()
         for n in nodes:
-            table[n.element_id] = _Entry(
+            old = n.element_id
+            try:
+                src_idx = int(old.lstrip("e"))
+            except ValueError:
+                src_idx = -1
+
+            # 编号一律按遍历顺序重新发，**任何分支都不保留原编号**。
+            # 「找不到引用就沿用旧号」看似无害，实际会覆盖上一张快照的同名条目，
+            # 让过期判定失效、旧 ID 静默指到新元素——正是要根除的那个 bug。
+            eid = f"e{cursor[0]}"
+            cursor[0] += 1
+            n.element_id = eid
+            if 0 <= src_idx < len(elements):
+                refs[eid] = elements[src_idx]
+            table[eid] = _Entry(
                 target=Target(
                     kind="ax",
-                    element_id=n.element_id,
+                    element_id=eid,
                     role=n.role,
                     label=n.label or n.value or "",
                     bounds=n.bounds,
@@ -75,7 +137,7 @@ class Resolver:
                 created_at=now,
             )
             if n.children:
-                self._walk(n.children, table)
+                self._walk(n.children, table, refs, elements, cursor)
 
     def register_coord(
         self, pid: int, window_id: int, elements: list[tuple[str, Role, str, Rect, float]]
@@ -136,14 +198,27 @@ class Resolver:
         return entry.target
 
     def _ax_element(self, scope: tuple[int, int | None], element_id: str):
-        refs = self._ax_refs.get(scope) or []
-        try:
-            idx = int(element_id.lstrip("e"))
-        except ValueError:
-            return None
-        if 0 <= idx < len(refs):
-            return refs[idx]
-        return None
+        return (self._ax_refs.get(scope) or {}).get(element_id)
+
+    def prune_stale(self, now: float | None = None) -> int:
+        """丢掉超过 TTL 的条目，避免长时间运行后 ID 表只增不减。
+
+        `e*` 每次取树都会被整表覆盖（键复用），但 `v*` 是全局自增的，
+        不复用也不清理——只靠 `resolve` 时的惰性判断，表会随登记次数无限增长。
+        """
+        now = time.time() if now is None else now
+        removed = 0
+        for scope, table in list(self._by_scope.items()):
+            for eid, entry in list(table.items()):
+                if now - entry.created_at > self._ttl:
+                    del table[eid]
+                    removed += 1
+            if not table:
+                # 整表都过期了：连同 AX 引用一起丢掉，否则下次 resolve 会
+                # 拿到「作用域存在但元素不存在」，与「从没采集过」两种情形混淆
+                self._by_scope.pop(scope, None)
+                self._ax_refs.pop(scope, None)
+        return removed
 
     def invalidate(self, pid: int, window_id: int | None) -> None:
         self._by_scope.pop((pid, window_id), None)

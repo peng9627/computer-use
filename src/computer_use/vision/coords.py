@@ -45,6 +45,70 @@ def move(point: Point) -> None:
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
+#: 滚轮单位。macOS 的 line 单位约 10px/格，一格 wheel delta = 1 line。
+#: ``scroll()`` 每格发 ``SCROLL_LINES_PER_TICK`` 条 line，避免单次大位移被阻尼吃掉。
+SCROLL_LINES_PER_TICK = 3
+
+#: CGEvent 里的 scroll phase 字段。合成事件默认 phase=0（无相位），macOS 的
+#: 事件路由会把它当「孤立事件」处理：首个事件常被用于把指针附着到目标视图而丢失，
+#: 且不会走连续滚动路径，方向和幅度都不稳定（真机实测）。
+#: 给首尾事件打上 Began / Ended、中间事件打 Changed，就变成一次完整的
+#: 手势序列，所有事件都会被投递并且被合并成一次平滑滚动。
+_SCROLL_PHASE = {"began": 1, "changed": 2, "ended": 4}
+_SCROLL_FIELD_PHASE = "kCGScrollWheelEventScrollPhase"
+_SCROLL_FIELD_IS_CONTINUOUS = "kCGScrollWheelEventIsContinuous"
+
+#: 合成滚轮事件的原生符号约定：**负值代表内容向上移动（即向下滚动）**。
+#: 对外 API 用直觉约定 ``dy > 0`` = 向下，所以内部统一取反一次。
+_NATIVE_SIGN = -1
+
+
+def _make_scroll_event(Q, dy: int, dx: int, phase: str | None):
+    """构造一条 line 单位的滚轮事件，可选地设置手势相位与连续标记。"""
+    evt = Q.CGEventCreateScrollWheelEvent(
+        None, Q.kCGScrollEventUnitLine, 2, dy * SCROLL_LINES_PER_TICK, dx * SCROLL_LINES_PER_TICK
+    )
+    # 注意：常量名是 kCGScrollWheelEventScrollPhase（不是 ScrollWheelEventScrollPhase，
+    # 也不带 “Wheel” 前缀），真机验证过 Quartz 模块里有这个符号。
+    if phase is not None:
+        Q.CGEventSetIntegerValueField(evt, getattr(Q, _SCROLL_FIELD_PHASE), _SCROLL_PHASE[phase])
+        Q.CGEventSetIntegerValueField(evt, getattr(Q, _SCROLL_FIELD_IS_CONTINUOUS), 1)
+    return evt
+
+
+def scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
+    """在 ``point`` 处滚动。
+
+    ``dy > 0`` 向下（内容上移），``dy < 0`` 向上；``dx`` 同向对应水平滚动。
+    坐标必须给，否则事件会落到当前鼠标位置——而那个位置是调用方无法预测的。
+
+    实现要点：
+
+    * 先把鼠标**移到目标点**再滚。滚轮事件不带坐标，作用对象是「指针下方的视图」。
+    * 用 `kCGScrollEventUnitLine` 而不是 pixel：pixel 单位在触控板设备上会被
+      系统再加速一次，实际位移不可控；line 单位稳定。
+    * 分 ``lines`` 次发小事件，而不是一次发巨大的 delta：应用普遍对大单次滚动
+      做阻尼/弹性，一次性大位移会滚不到预期位置。
+    * 整个序列包上 Began / Changed / Ended 相位。没有相位的孤立滚轮事件会被
+      macOS 事件路由丢弃（真机实测：首个事件 100% 丢失，后续事件方向随机）。
+    * 符号按原生约定取反，详见 ``_NATIVE_SIGN``。
+    """
+    Q = _Quartz()
+    move(point)
+    time.sleep(0.02)
+
+    ticks = max(1, lines)
+    ndy, ndx = dy * _NATIVE_SIGN, dx * _NATIVE_SIGN
+    for i in range(ticks):
+        phase = "began" if i == 0 else "changed"
+        evt = _make_scroll_event(Q, ndy, ndx, phase)
+        Q.CGEventPost(Q.kCGHIDEventTap, evt)
+        time.sleep(0.012)
+    # 结束相位用 delta=0，只负责闭合这次手势
+    evt = _make_scroll_event(Q, 0, 0, "ended")
+    Q.CGEventPost(Q.kCGHIDEventTap, evt)
+
+
 def type_text(text: str) -> None:
     """文本输入走剪贴板粘贴。
 
@@ -68,11 +132,14 @@ def type_text(text: str) -> None:
             pass
 
 
-def activate_native(target: Target) -> None:
+def activate_native(target: Target, allow_click: bool = True) -> None:
     """把元素置前/置焦：优先 AXRaise，回退到点击元素**可视部分**的中心。
 
     文本区的 AX 边界是整篇文档（实测高 3666pt/窗口 418pt），
-    其中心点通常落在窗口外，因此回退时必须先与窗口求交。
+    其中心点通常落在窗口外，因此回退时必须先与窗口求交（由调用方保证）。
+
+    ``allow_click=False``（安静模式）时**绝不**退到点击：AXRaise 失败就如实失败。
+    否则一个本该「不打扰」的 activate 会静默变成鼠标注入，落到前台应用身上。
     """
     native = target.native
     if native is not None:
@@ -89,6 +156,13 @@ def activate_native(target: Target) -> None:
             return
         except Exception:
             pass
+    if not allow_click:
+        raise ComputerUseError(
+            ErrorCode.NOT_QUIET_CAPABLE,
+            f"元素 {target.element_id} 无法通过 AXRaise/AXFocused 置前，"
+            "安静模式下不允许退化为鼠标点击",
+            "该元素可能不在 AX 树里；确认后传 quiet=false 走点击路径",
+        )
     if target.bounds is not None:
         click(target.bounds.center)
 
@@ -122,38 +196,131 @@ _NAMED_KEYS = {
     "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
 }
 
-_MODIFIERS = {
-    "cmd": 55, "command": 55,
-    "shift": 56,
-    "alt": 58, "option": 58,
-    "ctrl": 59, "control": 59,
+_MODIFIERS: dict[str, tuple[int, int]] = {
+    "cmd": (55, 1 << 20),      # kCGEventFlagMaskCommand
+    "command": (55, 1 << 20),
+    "shift": (56, 1 << 17),    # kCGEventFlagMaskShift
+    "alt": (58, 1 << 19),      # kCGEventFlagMaskAlternate
+    "option": (58, 1 << 19),
+    "opt": (58, 1 << 19),
+    "ctrl": (59, 1 << 18),     # kCGEventFlagMaskControl
+    "control": (59, 1 << 18),
+    "fn": (63, 1 << 23),       # kCGEventFlagMaskSecondaryFn
 }
 
+#: 修饰键的标准书写顺序（Apple 惯例：ctrl → alt → shift → cmd），仅用于审计输出
+_MODIFIER_ORDER = ("ctrl", "alt", "shift", "cmd", "fn")
 
-def key_combo(Q, keys: list[str], flags: str | None = None) -> None:
-    """按下并释放一组键。keys 为单字符或命名键，flags 为修饰键名。"""
-    mod_codes = [c for n, c in _MODIFIERS.items() if n == (flags or "")]
 
-    codes: list[int] = []
-    for k in keys:
-        if k in _NAMED_KEYS:
-            codes.append(_NAMED_KEYS[k])
-        elif len(k) == 1 and k.lower() in _KEYCODES:
-            codes.append(_KEYCODES[k.lower()])
-        else:
+def _resolve_key(k: str) -> int:
+    """单个主键/命名键 → 虚拟键码。"""
+    name = k.strip().lower()
+    if name in _NAMED_KEYS:
+        return _NAMED_KEYS[name]
+    if len(name) == 1 and name in _KEYCODES:
+        return _KEYCODES[name]
+    raise ComputerUseError(
+        ErrorCode.ACTION_UNSUPPORTED,
+        f"不支持的按键：{k!r}",
+        "可用修饰键：cmd / shift / alt(option) / ctrl / fn；多字符文本请用 type_text",
+    )
+
+
+def parse_combo(expr: str) -> tuple[list[str], list[str]]:
+    """把 ``"cmd+shift+t"`` 拆成 ``(["cmd", "shift"], ["t"])``。
+
+    拆点策略：能识别的修饰键进修饰列表，其余都是主键。按 ``+`` 切分，
+    **连续分隔符之间的空段视为字面加号**（``"cmd++="`` → cmd 加 + 加 =），
+    这样想把加号本身当主键按也能表达。
+    """
+    mods: list[str] = []
+    keys: list[str] = []
+    for part in expr.replace(",", " ").split():
+        if "+" in part and not part.strip("+"):
+            # 整个 token 都是加号：每个 + 都是一个字面加号主键
+            keys.extend("+" * len(part))
+            continue
+        # 保留空段以识别 ``cmd++=`` 这类写法
+        raw = part.split("+")
+        for i, tok in enumerate(raw):
+            tok = tok.strip()
+            if not tok:
+                # 位于两个非空段之间的空串是字面加号；首尾的空串只是分隔符
+                if 0 < i < len(raw) - 1 and raw[i - 1].strip() and raw[i + 1].strip():
+                    keys.append("+")
+                continue
+            if tok.lower() in _MODIFIERS:
+                mods.append(tok.lower())
+            else:
+                keys.append(tok)
+    return mods, keys
+
+
+def normalize_flags(mods: list[str]) -> str:
+    """按 Apple 惯例排序并去重，便于日志与审计比对。"""
+    seen = {m for m in mods if m in _MODIFIER_ORDER}
+    return "+".join(m for m in _MODIFIER_ORDER if m in seen)
+
+
+def key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> None:
+    """按下并释放一组键。
+
+    ``keys`` 是**要按下的主键**（可多个，按顺序连按），``flags`` 是修饰键，
+    可以是 ``["cmd", "shift"]``、``"cmd+shift"`` 或 ``"cmd shift"``。
+
+    三个容易踩的点：
+
+    1. 修饰键必须**先全部按下、最后逆序释放**。中途释放会让后面的键失去修饰。
+    2. 主键事件要同时设置 ``CGEventFlags``：Chromium 系应用靠 flags 分发快捷键，
+       只看物理按键状态会漏掉。
+    3. 不认识的修饰键必须报错，不能静默丢弃——早期实现只取 ``flags`` 的第一个词，
+       ``cmd+shift+t`` 实际只按了 ``cmd+t``，属于静默错误。
+
+    另外：主键解析与修饰键校验都在**按下任何键之前**完成。一旦修饰键已经按下，
+    中途抛异常会让修饰键卡在按下状态，整个系统都用不了——除非用户手动按一下。
+    """
+    if isinstance(flags, str):
+        mods, extra = parse_combo(flags)
+        keys = list(keys) + extra
+    else:
+        mods = [str(f).strip().lower() for f in (flags or []) if str(f).strip()]
+
+    # ——— 全部校验前置，任何一步失败都还没产生事件 ———
+    mod_codes: list[int] = []
+    mask = 0
+    for f in mods:
+        entry = _MODIFIERS.get(f)
+        if entry is None:
             raise ComputerUseError(
                 ErrorCode.ACTION_UNSUPPORTED,
-                f"不支持的按键：{k!r}",
-                "多字符文本请用 type_text",
+                f"未知的修饰键：{f!r}",
+                "可用：cmd / shift / alt(option) / ctrl / fn",
             )
+        code, bit = entry
+        if code not in mod_codes:  # cmd 与 command 重复时只按一次
+            mod_codes.append(code)
+        mask |= bit
+
+    codes = [_resolve_key(k) for k in keys]
+    if not codes:
+        raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "key_combo 没有主键")
+
+    def _post(code: int, down: bool) -> None:
+        evt = Q.CGEventCreateKeyboardEvent(None, code, down)
+        if mask:
+            Q.CGEventSetFlags(evt, mask)
+        Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
     for m in mod_codes:
-        Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateKeyboardEvent(None, m, True))
-    for c in codes:
-        Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateKeyboardEvent(None, c, True))
-        Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateKeyboardEvent(None, c, False))
-    for m in reversed(mod_codes):
-        Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateKeyboardEvent(None, m, False))
+        _post(m, True)
+    try:
+        for c in codes:
+            _post(c, True)
+            _post(c, False)
+    finally:
+        # 即便中途 CGEventPost 抛异常，也要把修饰键放开，否则键盘会卡在组合键状态
+        for m in reversed(mod_codes):
+            _post(m, False)
     time.sleep(0.02)
 
 
@@ -168,18 +335,88 @@ COORD_EQUIVALENT: dict[str, str] = {
 
 
 def is_coord_action(action: str) -> bool:
-    return action in ("click", "type_text", "key_press", *COORD_EQUIVALENT.values())
+    return action in (
+        "click",
+        "right_click",
+        "double_click",
+        "scroll",
+        "type_text",
+        "key_press",
+        *COORD_EQUIVALENT.values(),
+    )
 
 
-def execute(target: Target, action: str, value: str | None, point: Point) -> ActionResult:
-    """坐标通道执行。point 必须已由 dispatcher 校验过。"""
+def parse_scroll(value: str | None) -> tuple[int, int]:
+    """解析滚动参数，返回 ``(dy, dx)``（正数向下/向右）。
+
+    支持三种写法：
+
+    * ``None`` / ``"down"`` → 向下 1 页（默认）
+    * ``"up"`` / ``"left"`` / ``"right"``
+    * ``"down:5"`` → 向下 5 格；``"dx:2"`` → 向右 2 格
+
+    故意不做「无限距离滚动」：滚动必须有上限，否则长列表会一路滚到底。
+    """
+    if not value:
+        return 1, 0
+    text = value.strip().lower()
+    if ":" in text:
+        axis, _, amount = text.partition(":")
+        try:
+            n = int(amount)
+        except ValueError as e:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED, f"scroll 数量不是整数：{amount!r}"
+            ) from e
+        if axis in ("down", "up"):
+            return (n if axis == "down" else -n), 0
+        if axis in ("right", "left"):
+            return 0, (n if axis == "right" else -n)
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"scroll 方向无效：{axis!r}",
+            "可用：up / down / left / right，或 down:3 指定格数",
+        )
+    if text in ("down", "up"):
+        return (1 if text == "down" else -1), 0
+    if text in ("right", "left"):
+        return 0, (1 if text == "right" else -1)
+    raise ComputerUseError(
+        ErrorCode.ACTION_UNSUPPORTED,
+        f"scroll 方向无效：{value!r}",
+        "可用：up / down / left / right，或 down:3 指定格数",
+    )
+
+
+def execute(
+    target: Target,
+    action: str,
+    value: str | None,
+    point: Point,
+    allow_click_fallback: bool = True,
+) -> ActionResult:
+    """坐标通道执行。point 必须已由 dispatcher 校验过。
+
+    ``allow_click_fallback=False`` 表示调用方在安静模式下运行：任何「本可以纯 IPC 完成、
+    却可能退化成鼠标注入」的路径都必须拒绝，而不是悄悄注入（见 ``activate_native``）。
+    """
     started = time.perf_counter()
 
     if action == "click":
         click(point)
         detail = f"left click @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "right_click":
+        click(point, button="right")
+        detail = f"right click @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "double_click":
+        click(point, double=True)
+        detail = f"double click @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "scroll":
+        dy, dx = parse_scroll(value)
+        scroll(point, dy=dy, dx=dx)
+        detail = f"scroll dy={dy} dx={dx} @ ({point.x:.1f}, {point.y:.1f})"
     elif action == "activate":
-        activate_native(target)
+        activate_native(target, allow_click=allow_click_fallback)
         detail = f"AXRaise {target.element_id}"
     elif action == "type_text":
         if value is None:
@@ -189,13 +426,10 @@ def execute(target: Target, action: str, value: str | None, point: Point) -> Act
     elif action == "key_press":
         if value is None:
             raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "key_press 需要 value")
-        # value 形如 "cmd+shift+t"
-        parts = [p.strip() for p in value.split("+") if p.strip()]
-        if not parts:
-            raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "key_press 参数为空")
-        Q = _Quartz()
-        key_combo(Q, [parts[-1]], flags=parts[0] if len(parts) > 1 else None)
-        detail = f"key {value}"
+        # value 形如 "cmd+shift+t" / "cmd+t" / "return"
+        mods, keys = parse_combo(value)
+        key_combo(_Quartz(), keys, flags=mods)
+        detail = f"key {normalize_flags(mods) or '(none)'}+{'+'.join(keys)}"
     else:
         raise ComputerUseError(
             ErrorCode.ACTION_UNSUPPORTED, f"坐标通道不支持动作 {action}"

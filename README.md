@@ -14,11 +14,18 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 视觉截图 + 坐标换算 | ✅ 真机验证（3360×2050 像素 → scale 2.0，宽高一致） |
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 544（噪音已剔除） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
-| Resolver / Dispatcher / 三道安全检查 | ✅ 52 项单测通过（含降级与焦点等价路径） |
-| MCP 工具面 | ✅ 5 个工具注册成功，工具层端到端验证通过 |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 335 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击、TIFF 像素定位、安静模式、句柄 TTL） |
+| MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
-| 视觉节点化（OCR） | ❌ 占位 |
-| CDP 浏览器通道 / AXObserver | ❌ 未开始 |
+| 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
+| CDP 浏览器通道 | ✅ **真机验证**：example.com 37 节点，`c0` DOM 点击成功跳转 iana.org；`focus` 与 `click` 已分离 |
+| AXObserver 增量等待（`wait_change`） | ✅ **真机验证**：Chrome 窗口 resize → `AXWindowResized`（`registered=6`, 13ms 返回） |
+| 坐标注入动作面 | ✅ **真机验证**：`click` / `right_click` / `double_click` / `scroll` / `type_text` / `key_press`（多修饰键） |
+| 动作后界面变化校验（`verify=true`） | ✅ **真机验证**：打字 `0.00477`、放大一档 `0.01302`、静帧 `0.0`、点偏 `0.0`；AX 语义动作同样生效 |
+| 危险动作清单可配置 | ✅ 真机验证：`~/.config/computer-use/risky.json` 的 `words` / `allow` 均生效，`sender` 不误伤 |
+| 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
+| 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
+| 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
 
 ## 快速开始
 
@@ -64,7 +71,36 @@ cd /Users/yi/IdeaProjects/computer-use
    - 系统设置 → 隐私与安全性 → 辅助功能 → 添加 `.venv/bin/python`
 2. **屏幕录制**（窗口截图）— 当前状态：**已授予**
 
-未授予辅助功能时：`AXIsProcessTrusted()` 返回 false，AX 树为空。此时只有视觉通道可用。
+未授予辅助功能时：`AXIsProcessTrusted()` 返回 false，AX 树为空。此时 `get_ui_tree`
+会自动降级到视觉通道（只需屏幕录制权限），并在结果里标注 `degraded_from` / `degraded_reason`。
+
+## 视觉兜底：为什么是「多模态看图」而不是 OCR
+
+OCR 只能给文字，给不出「哪个是按钮、哪个是输入框」，对纯图标工具栏、自绘界面、
+地图/画布无能为力。而宿主 agent 的模型本身就是多模态的——把截图直接交给它，
+它就能回答「搜索框在 (1203, 186)」，不需要额外服务、不需要 API key。
+
+所以视觉通道被收敛成两步：
+
+1. `screenshot(window_id)` / `get_ui_tree(window_id, force_vision=true)` 返回**真正的图像内容**
+   （MCP `Image`），模型真的看得到画面；同时给出 `coordinate_system`（窗口 bounds、
+   pixel_size、scale、换算公式），让模型给的坐标能被确定性验证。
+2. 模型看图给出坐标后调 `register_points`，登记成 `v*` 编号。之后 `act` 与 AX 元素
+   走完全相同的流程：危险语义拦截 → 窗口边界校验 → 前台窗口校验 → 坐标注入。
+
+```text
+AX 正常 → 直接返回 AX 树（channel=ax）
+AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded_from=ax, degraded_reason=...）
+两边都不通 → 抛错，提示里同时写明 AX 侧原因与视觉侧原因
+```
+
+> [!NOTE]
+> 登记而不是直接点击，是为了保留可审计性与可重试性：模型说「点 (500, 300)」我们记录成节点，
+> 再由 dispatcher 统一校验。越界的点进 `rejected` 列表，不拖垮同批其余坐标。
+
+> [!TIP]
+> 坐标默认按**全局逻辑坐标**给（与 `list_windows` 的 bounds 同系，无需理解 Retina 缩放）。
+> 若模型习惯按截图像素给（原点窗口左上），传 `pixel=true` 由服务换算。
 
 ## 真实 AX 采集里踩到的坑（已修复，均写入单测）
 
@@ -111,6 +147,14 @@ AX 语义动作
 文本编辑 TextArea → press(不可用) → 降级 click → OUT_OF_BOUNDS + 正确 hint
 ```
 
+```text
+视觉兜底（2026-12-11，Chrome 窗口 360 / pid 9380，1680x1025 逻辑 / 3360x2050 像素）
+get_ui_tree(force_vision=true)  → channel=vision, scale=2.0, 含 capture + coordinate_system
+register_points  → v0 role=Button bounds={288,313,24,24}；越界点进 rejected(OUT_OF_BOUNDS)
+act('v0','click') 非前台  → NOT_QUIET_CAPABLE + hint（安静模式默认生效）
+act('v0','click') 前台    → ok, channel=vision, 99.4ms, injected_point=(11, 1039)
+```
+
 > [!WARNING]
 > `set_value` 对文本编辑类元素是**整体替换**（AXValue 赋值），不是在光标处插入。
 > 只想插入文本请用 `type_text`（剪贴板粘贴）；只想聚焦请用 `focus`。
@@ -143,12 +187,235 @@ resolve_window(pid=..., window_id=...)  # 二选一收敛成确定窗口，都�
 1. 首选 `CGPreflightScreenCaptureAccess()`（权威 API）
 2. 回退到"全屏截图 + `sips` 降采样 16×16 → 统计亮度方差"的启发式判断
 
+## 浏览器页面通道（CDP）
+
+网页在 AX 里就是一整块 `AXWebArea`，标签页内部的按钮/链接全都读不到。所以浏览器窗口走
+**Chrome DevTools Protocol** 作为第三条通道，优先级 `cdp > ax > vision`。
+
+**前提**：浏览器必须以调试端口启动（现成实例不行）：
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir=/tmp/cu-cdp-profile
+```
+
+服务端会扫 `9222~9225`，并**同时探测 IPv4 与 IPv6 回环**——Chrome 实际只监听
+`[::1]`，且 WebSocket 握手的 `Host` 头对 IPv6 必须带方括号。端口不通就静默退回 AX，
+不会让 `get_ui_tree` 失败。
+
+CDP 节点的 ID 前缀是 `c*`（区别于 AX 的 `e*` 与视觉的 `v*`）。`act('c0','click')` 走
+`DOM.resolveNode` + `Runtime.callFunctionOn` 在页面内点击——**不产生系统级鼠标事件**，
+因此不受「前台窗口」约束；代价是它绕过了 dispatcher 的四道注入校验（那四道保护的是
+「往屏幕某像素点投事件」，而 DOM 动作不投事件、不涉及坐标）。
+
+三个容易踩的点：
+
+- **`focus` 不等于 `click`**。`act('c0','focus')` 只调 `this.focus()`，不可聚焦时报
+  `ACTION_UNSUPPORTED`，**不会**退化成点一下——focus 与 click 副作用不同（后者可能提交表单 / 跳转）。
+- **`c*` 绑定标签页**。`backendNodeId` 只在所属页面内有效，多标签页时按 `target_id` 精确匹配；
+  页面已关报 `WINDOW_NOT_FOUND`，无法唯一确定时报 `UNRESOLVABLE` 而**不猜第一个**。
+- **`c*` 同样 30 秒过期**。DOM 句柄绕过 resolver，TTL 在 `_cdp_act` 单独判；
+  过期报 `STALE_ELEMENT`，而不是拿旧句柄去点（可能命中已被重建复用的节点且不报错）。
+
+## 坐标注入动作面（`right_click` / `double_click` / `scroll` / 多修饰键）
+
+语义动作（`press` / `set_value` / `focus` / `activate` …）走 AX 或 CDP；下面这组是**坐标注入**动作，
+需要目标窗口在前台（dispatcher 统一校验）：
+
+```python
+act("v3", "right_click")             # 右键（弹上下文菜单）
+act("v3", "double_click")            # 双击（选词 / 打开项）
+act("v3", "scroll", value="down")    # 方向简写
+act("v3", "scroll", value="up:3")    # 方向:格数，格数 = 一次 scroll() 调用
+act("e12", "key_press", value="cmd+shift+t")   # 多修饰键，按 + 连接
+act("e12", "key_press", value="cmd++=")        # 字面加号：连续 ++ 之间的空段算一个 +
+```
+
+滚动的 `value` 支持 `up` / `down` / `left` / `right` 或 `方向:格数`（如 `down:5`），缺省为 `down`。
+
+> [!IMPORTANT]
+> 修饰键必须**同时**设两处才可靠：`CGEventSetFlags`（Chromium/Electron 靠它分发快捷键）
+> 与真实按下修饰键（WebKit 部分输入框看物理状态）。原实现只取了第一个修饰词+最后一个键，
+> `cmd+shift+t` 会静默变成 `cmd+t`——已修复，且所有参数解析都前置到发事件之前，
+> 避免解析失败后修饰键卡在按下状态导致整个系统键盘失灵。
+
+> [!NOTE]
+> 滚轮事件**不携带坐标**，作用对象是「指针下方的视图」，所以实现里先 `move(point)` 再滚。
+> 另外，合成的孤立滚轮事件（无手势相位）会被 macOS 事件路由丢弃：真机实测首个事件 100% 丢失、
+> 后续方向随机。因此现在整个滚动序列都包在 `Began → Changed → Ended` 相位里，并打上
+> `IsContinuous`；符号按原生约定取反（原生负值 = 向下）。
+
+## 不打扰用户：安静模式（`quiet`，默认开启）
+
+agent 调用这套工具时，用户往往正在电脑上干别的。抢焦点、把窗口拉到最前都是产品缺陷，
+所以 `act()` 的 **`quiet` 默认是 `true`**：不打扰优先，做不到就明确报错。
+
+判据是「**这次动作会不会改变当前前台窗口**」，而不是「目标窗口是不是前台」——用户此刻正在
+用那个窗口时，点它不打扰任何人，不该误伤。
+
+不需要前台（永远放行）：
+
+- AX 语义动作：`press` / `set_value` / `focus` / `increment` / `decrement`（走 IPC，不投事件）
+- `activate`：AXRaise，只在本应用内提窗口，不切换前台应用
+- CDP 的所有动作：在浏览器进程内跑 JS
+
+需要前台（目标不是前台时抛 `NOT_QUIET_CAPABLE`）：
+
+```
+click / right_click / double_click / scroll / type_text / key_press
+```
+
+这六个动作都靠 `CGEventPost` 往系统事件流里投事件，而**事件由当前前台应用接收**——窗口不在前台，
+事件就落到别人身上了。
+
+还有一条隐含前提容易被忽略：**一律不提供 `window_id` 时，这些动作同样一律拒绝**。
+键盘类动作不挑坐标，下游「坐标注入必须指定 `window_id`」的拦截兑不住它——剪贴板内容会被粘贴进
+用户此刻正在用的任意应用。「不知道目标是不是前台」必须按不安全处理，而不是按安全处理。
+
+```python
+act("e12", "press")                    # ✅ 静默执行，用户完全无感
+act("v3", "click")                     # ❌ NOT_QUIET_CAPABLE（目标在后台）
+act("v3", "click", quiet=False)        # ✅ 调用方显式授权后才允许，此时改由 NOT_FRONT_WINDOW 校验
+```
+
+拒绝时的错误消息会给出出路（改用 AX 语义动作 / CDP，或显式 `quiet=false`），并**不留下任何
+注入痕迹**——闸门在 `coords.execute()` 之前运行。
+
+> [!IMPORTANT]
+> **降级链路也要过闸门。** AX 的 `press` 失败会退化成 `click`（而 `click` 要前台）。闸门在这里
+> 必须在**换掉动作名之前**判定，错误消息也保留原动作名（`press`）：
+> 「动作 press 的 AX 实现失败，其等价降级动作 click 需要 5264 成为前台窗口才能执行」——
+> 否则调用方会以为自己误发了 `click`。
+>
+> 退化成 `focus → activate`（纯 IPC）时不拦，但结果 `detail` 会写明「AX focus 失败，已降级为 activate」。
+
+## 等界面变完再读（`wait_change`）
+
+固定 `sleep` 是错的做法：要么等太久、要么不等够。`wait_change` 用 AXObserver 订阅窗口级
+通知，阻塞到真变化或超时才返回。
+
+```python
+act("e12", "press")                    # 点「搜索」
+wait_change(window_id=360, timeout=2)  # 等结果刷出来
+get_ui_tree(window_id=360)             # 重读，拿到新节点
+```
+
+默认订阅 `AXTitleChanged / AXWindowResized / AXWindowMoved / AXUIElementDestroyed /
+AXLayoutChanged / AXFocusedUIElementChanged`，**刻意不含 `AXValueChanged`**——它在滚动、
+动画、光标闪烁时会连续触发，会让「等第一次变化」立刻误判为已完成。
+
+`timed_out=True` 是正常返回值，不代表出错：说明这段时间界面没动（操作可能没生效），
+或该应用根本不发通知（Electron 类常见），此时直接重取树即可。
+
+> [!WARNING]
+> PyObjC 的 `AXObserverCreate` 对回调对象很挑：一个用 `objc.callbackFor` 包装过的函数
+> **只能被传给 `AXObserverCreate` 一次**。复用同一个包装件、或先 `callbackPointer()`
+> 转成整数地址再传，都会报 `Callable argument is not a PyObjC closure`。
+> `observer.py` 因此每次构造都重新包装，并把包装件与 `pyobjc_closure` 都挂在实例上保活。
+
+## 点击之后：界面到底变了没有（`verify=true`）
+
+坐标注入是盲打。元素失效、窗口刚被挤动、按钮就在你点的像素旁边 3px——动作都会返回
+`ok`，但什么都没发生。调用方拿不到任何负反馈，只会在后续步骤里持续失败且原因不明。
+
+任何注入类动作都可以传 `verify=true`，动作前后各截一张窗口图、降采样成 48×48 后逐像素比对：
+
+```python
+act("v3", "click", verify=True)
+# => {"ok": true, ..., "change": {"changed": true, "change_ratio": 0.0048, "sample": 48, "capture_ms": 379.5}}
+act("e12", "press", verify=True)   # AX 语义动作同样生效
+```
+
+> [!NOTE]
+> AX 语义动作（`press` / `set_value` / `focus` …）也会拍基准、也会回填 `change`。
+> 早期版本在 AX 成功分支直接返回，`verify` 被静默丢弃（`change` 永远是 `None`），
+> 调用方无法区分「校验通过」与「根本没校验」——现在两者不会再混。
+
+三种结论必须分清，不能混为一谈：
+
+| 字段 | 含义 | 调用方该做什么 |
+|---|---|---|
+| `changed: true` | 变化像素占比 > 0.2% | 正常 |
+| `changed: false` + `suspect: "no_visible_change"` | 截图成功，但像素几乎没动 | **不要**盲目重试，先确认元素是否真的还在原位 |
+| `unknown: true` | 截图本身失败 | 校验没做成，不代表没变化；别据此判定失败 |
+
+阈值常数在 `vision/diff.py` 顶部：`DEFAULT_SAMPLE=48`、`PIXEL_DELTA=12`（单通道差）、
+`DEFAULT_CHANGE_RATIO=0.002`。降采样本身就起到去噪作用，光标闪烁/抗锯齿抖动通常落在 ±6 以内。
+
+> [!WARNING]
+> **不要用「取文件尾部 N 字节」解析 TIFF。** 本机 `sips` 输出带 ICC profile，
+> 文件末尾 3.3KB 是 ICC 数据、像素条在头部（`StripOffsets=38`）。按尾部偏移取数据会
+> 完全落进 ICC：两份 ICC 一模一样，于是**任何两张图都被判为「没变化」**，
+> 而且不报错。`diff.py` 现在解析 IFD 标签（`StripOffsets` / `StripByteCounts` / `SamplesPerPixel`），
+> `tests/test_diff_tiff.py` 用带 ICC 尾部的真实 TIFF 字节流锁死这条回归。
+
+### 校验粒度有上限
+
+48×48 下，一行 13pt 文字只占不到一个像素。真机实测：在已经放大过的文本区里再粘一行字，
+`ratio` 可能仍是 0（确实变了，但被降采样抹平）。能稳定测出变化的是**结构性变化**：
+弹窗、菜单、页面跳转、缩放、翻页。需要逐行文本级校验时，用 AX 读 `value` 或 CDP 读 DOM，
+别指望像素 diff。
+
+## 危险动作清单：谁定义、怎么改
+
+内置基线（`policy.DEFAULT_RULES`，43 个英文词 + 中文词 + 2 条正则）**不可关闭**，只可增量叠加：
+
+```jsonc
+// ~/.config/computer-use/risky.json
+{
+  "words": ["退订", "注销账户"],      // 追加拦截词
+  "allow": ["取消删除", "清空搜索框"] // 白名单，优先级最高
+}
+```
+
+加载顺序：内置 → `~/.config/computer-use/risky.json` → `$COMPUTER_USE_RISKY_FILE` → 调用方显式传入。
+文件不存在就跳过；**存在但 JSON 非法或正则非法必须报错**（静默失败是最危险的模式）。
+
+- 英文词走**词边界**匹配，所以 `send` 不会误伤 `Sender address`；中文走子串匹配（中文没有词边界）
+- 命中时错误信息里会带上命中的规则原文，方便判断是配置问题还是真危险
+- 已知取舍：`取消删除` 需要显式写进 `allow`。白名单是精确字符串匹配，不做语义推理
+
+## 多屏混合 DPI
+
+macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案：
+
+| 坐标系 | 谁用 | 本机值 |
+|---|---|---|
+| 全局逻辑坐标 | `CGEvent` 注入、`CGWindowList` 窗口 bounds | 1680×1050 |
+| 显示器逻辑 bounds | 枚举显示器；**副屏 origin 可以是负数** | 单屏从 (0,0) 开始 |
+| 物理像素 | 截图输出 | 3360×2100（scale 2.0） |
+
+`vision/capture.py` 的 scale 用「像素宽 ÷ 逻辑宽」反推，**刻意不用 `NSScreen.backingScaleFactor`**
+——后者在多屏混用时按主屏取值，副屏会算错。
+
+坐标注入前会检查目标点是否落在真实显示器上。副屏斜挂时屏幕之间有**空隙**，落进去的点
+不报错但事件会被系统丢弃；`screens.display_at()` 会直接拒绝并附上完整布局。
+
 ## 已知限制
 
 - `type_text` 走剪贴板粘贴（`pbcopy` + Cmd+V），会短暂占用剪贴板，结束后恢复；中文/emoji 只能走这条路
 - 坐标注入强制要求目标窗口是**前台窗口**，否则拒绝执行
+- `quiet` 默认 `true`：六个注入类动作在目标不在前台时直接拒绝（`NOT_QUIET_CAPABLE`），而不是帮你切台。
+  若你的脚本确实需要点击后台窗口，显式传 `quiet=false`，并自行承担抢焦点的后果
+- 没给 `window_id` 时，六个注入类动作**一律拒绝**（包括 `type_text` / `key_press`）：
+  鼠标事件不挑坐标，键盘事件更不挑——不拦就会把剪贴板贴进用户当前在用的任意应用
+- `quiet` 只保证**不切前台应用**，不保证**零影响**：AX 语义动作仍可能改变应用内的焦点元素，
+  `activate` 仍会把窗口在本应用内提到最前
 - 含危险语义（删除/提交/支付…）的元素走坐标路径时默认拒绝，需显式 `allow_risky=true`
-- element_id 有 30s TTL，过期返回 `STALE_ELEMENT`
+- `e*` / `v*` / `c*` 三种 element_id 都是 30s TTL，过期返回 `STALE_ELEMENT`。
+  `c*` 句柄重生后旧 ID 不会复用，拿过期 ID 只会报错，不会误点到别的元素
+- CDP 的多标签页：`c*` 绑定采集时那个标签页，页面关闭报 `WINDOW_NOT_FOUND`；
+  同端口有多个页面且无法确定归属时报 `UNRESOLVABLE`（**不猜**）
 - 纯桌面环境下的访达（没有打开任何窗口）不算有窗口：只有桌面背景层，会被过滤掉
-- 访达的采集耗时由内容决定（544 节点 ≈ 6.8s 纯 IPC），不是噪声问题；要更快需上 AXObserver 增量订阅
-- 坐标通道只支持 `click` / `activate` / `type_text` / `key_press`，其余语义动作（`set_value`、`increment`、`decrement`）无等价物
+- 访达的采集耗时由内容决定（544 节点 ≈ 6.8s 纯 IPC），不是噪声问题；增量更新要靠 `wait_change` + 重读，不是靠调参
+- CDP 的 `bounds` 是页面 CSS 像素、原点在页面而不是屏幕，**不能**直接喂给坐标注入
+- CDP 的 `type_text` 是设 value 后派发 `input`/`change` 事件，与真实键入有差异（不触发逐字符的 keydown）
+- CDP 要求浏览器带 `--remote-debugging-port` 启动；默认不允许远程调试的实例不会被接管
+- CDP 的 `right_click` / `double_click` / `scroll` 走页面内事件（`contextmenu` / 两次带 `detail` 的 `click` + `dblclick` / 找最近可滚祖先 + `scrollBy`），
+  不产生系统级输入事件；只在「JS 函数体契约」层面验证过，未做逐站点的语义验收
+- 坐标通道支持 `click` / `right_click` / `double_click` / `scroll` / `type_text` / `key_press`，其余语义动作（`set_value`、`increment`、`decrement`）无等价物
+- `verify` 只看**目标窗口**有没有变化，识别不了「变化发生在别处」（例如点偏后另一个窗口弹出了菜单）
+- `verify` 的 48×48 粒度抓不住逐行文字级的小改动（见上文「校验粒度有上限」）
+- `sips` 采样对受保护内容（视频/DRM）可能挂住，硬超时 8s，超时按 `unknown` 上报
+- 多屏只在单屏真机上验证过；负 origin 与混合 scale 仅单测覆盖
+- 滚动只验证过浏览器长页面与原生可滚视图，未覆盖触控板式惯性动画会反向回弹的应用

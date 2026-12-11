@@ -1,0 +1,288 @@
+"""动作前后的界面变化校验：防止「无声明偏地点了一下」。
+
+为什么需要：坐标注入是盲打。元素已经失效、窗口刚被挤动、或者按钮就在你点击的
+像素旁边 3px——动作都会返回 ``ok``，但从头到尾什么也没发生。调用方拿不到任何
+负反馈，只会在后续步骤里持续失败且原因不明。
+
+做法：动作前截图 → 动作后截图 → 逐像素比对。只看**变化区域面积占比**，不做语义
+比对（语义比对需要模型，代价高且不稳定）。设计上的三个关键取舍：
+
+1. **不引入图像库**。PNG 解码在这里是最贵的一步，但 PIL / numpy 都是重依赖，
+   而项目刻意保持纯 pyobjc。这里走 ``sips``（系统自带）把截图降采样成
+   小尺寸 TIFF 再读原始像素——降采样本身就起到「去噪」作用：光标闪烁、
+   subpixel 抗锯齿、动画首帧这类 1~2px 的扰动会被平均掉。
+2. **判定「没变化」要保守**。误报「没反应」会让调用方重复点击危险按钮，
+   所以阈值不能低；同时把「截图失败」与「确实没变」分开报告，不能混为一谈。
+3. **不阻塞主流程**。校验默认由调用方显式请求（``verify=True``），
+   它要花两次截图的时间（实测 ~120ms/次），不该默认加到每次点击上。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..types import ComputerUseError, ErrorCode
+
+#: 临时文件根目录。单测可用 monkeypatch 改到 tmp_path，避免污染系统临时目录。
+TMP_ROOT = Path(tempfile.gettempdir())
+
+#: 降采样后的比对尺寸。48×48 已足够区分「界面变了」与「界面没变」，
+#: 同时让单次比对成本固定在常数级，与窗口大小无关。
+DEFAULT_SAMPLE = 48
+
+#: 单像素通道差超过这个值才算「这个像素变了」。抗锯齿与 GPG 渲染抖动在降采样后
+#: 通常落在 ±6 以内；真正的内容替换（文字/按钮/弹窗）会远超 8。
+PIXEL_DELTA = 12
+
+#: sips 采样超时。正常窗口 <200ms；超时通常意味着窗口含受保护内容。
+SIPS_TIMEOUT_SEC = 8
+
+#: 变化像素占比超过这个值判定为「界面有变化」。0.2% 对应 48×48 上的约 5 个像素，
+#: 能抓到「弹出一个菜单」，又不会被光标包络/阴影重绘误判。
+DEFAULT_CHANGE_RATIO = 0.002
+
+
+@dataclass
+class DiffResult:
+    changed: bool
+    #: 变化像素占全部像素的比例
+    ratio: float
+    sample: int
+    #: 截图本身的耗时（两次合计）
+    capture_ms: float
+    #: 是否因为截图失败而退化成「未知」。未知 ≠ 没变化。
+    unknown: bool = False
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        d = {
+            "changed": self.changed,
+            "change_ratio": round(self.ratio, 5),
+            "sample": self.sample,
+            "capture_ms": round(self.capture_ms, 1),
+        }
+        if self.unknown:
+            d["unknown"] = True
+        if self.note:
+            d["note"] = self.note
+        return d
+
+
+def _tiff_luma(raw: bytes, max_pixels: int) -> list[int]:
+    """从一个 TIFF 字节串里取出亮度采样，返回长度 ≤ max_pixels 的列表。
+
+    这里的坑（真机踩过，务必别再踩回「取文件尾部固定长度」的写法）：
+    本机 ``sips`` 输出的是带 ICC profile 的 TIFF——文件末尾 3.3KB 是
+    ``ICC Profile`` 标签的数据，而像素条在头部附近（StripOffsets=38）。
+    「取尾部 size*size*4 字节」完全落进 ICC 数据里：两份 ICC 完全相同，
+    于是**任何两张图都被判定为没变化**，静帧、打字、翻页全是 0。
+
+    正确做法是解析 IFD。只支持单条 strip（sips 的降采样输出就是这个形态）、
+    未压缩、无预测器、3 或 4 通道 8bit 的图；遇到别的形态退回 3 通道假设，
+    但绝不再用「文件尾部」定位。
+    """
+    if len(raw) < 8:
+        raise ComputerUseError(ErrorCode.INTERNAL, "截图采样结果尺寸异常")
+    bo = ">" if raw[:2] == b"MM" else "<"
+    ifd = int.from_bytes(raw[4:8], "big" if bo == ">" else "little")
+
+    def entry(tag_want: int) -> tuple[int, int, bytes]:
+        if ifd + 2 > len(raw):
+            raise ComputerUseError(ErrorCode.INTERNAL, "截图采样结果尺寸异常")
+        count = int.from_bytes(raw[ifd : ifd + 2], "big" if bo == ">" else "little")
+        for i in range(count):
+            off = ifd + 2 + i * 12
+            if off + 12 > len(raw):
+                break
+            tag = int.from_bytes(raw[off : off + 2], "big" if bo == ">" else "little")
+            if tag == tag_want:
+                typ = int.from_bytes(raw[off + 2 : off + 4], "big" if bo == ">" else "little")
+                cnt = int.from_bytes(raw[off + 4 : off + 8], "big" if bo == ">" else "little")
+                return typ, cnt, raw[off + 8 : off + 12]
+        raise ComputerUseError(ErrorCode.INTERNAL, f"TIFF 缺少标签 {tag_want}")
+
+    def scalar(tag: int, default: int) -> int:
+        # type 3 = SHORT（值在 4 字节槽的前两字节）：按「值槽而非整槽」读。
+        # 旧代码把整槽当 uint32 解，宽度会读成 3145728 —— 这是本机实测的错值。
+        try:
+            _, _, slot = entry(tag)
+        except ComputerUseError:
+            return default
+        return int.from_bytes(slot[:2], "big" if bo == ">" else "little")
+
+    try:
+        width = scalar(256, 0)
+        height = scalar(257, 0)
+        spp = scalar(277, 3)
+        _, _, slot = entry(273)  # StripOffsets 是 LONG，直接取整槽
+        strip_off = int.from_bytes(slot, "big" if bo == ">" else "little")
+        _, _, slot = entry(279)  # StripByteCounts
+        strip_len = int.from_bytes(slot, "big" if bo == ">" else "little")
+    except ComputerUseError:
+        # 解析失败绝不静默返回空列表（空列表会被比较逻辑当成"无变化"）。
+        raise
+
+    if spp not in (3, 4):
+        spp = 3
+    body = raw[strip_off : strip_off + strip_len]
+    if len(body) < width * height * spp:
+        raise ComputerUseError(ErrorCode.INTERNAL, "截图采样结果尺寸异常")
+
+    # 只要亮度：alpha 在未压缩 RGBA 里经常是常量，带上它纯属浪费比较预算。
+    # 取 G 通道（人眼最敏感且对色彩抖动最不敏感）。
+    total = width * height
+    luma = [body[i * spp + 1] for i in range(total)]
+    if total <= max_pixels:
+        return luma
+    # 尺寸兜底：sips 没按请求降采样时，等距抽稀，保证长度可预期。
+    step = total / max_pixels
+    return [luma[int(i * step)] for i in range(max_pixels)]
+
+
+def _sample_pixels(path: Path, size: int) -> list[int]:
+    """用 sips 把 PNG 降采样成 size×size TIFF，再取亮度采样。
+
+    为什么不是直接 ``sips -s format png``：还要再解 PNG。转 TIFF（未压缩、
+    每通道 8bit）后像素条是裸数据，解析 IFD 即可，无需额外依赖。
+    """
+    out = path.with_suffix(".sample.tiff")
+    try:
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "tiff", "-z", str(size), str(size), str(path), "--out", str(out)],
+            check=True,
+            capture_output=True,
+            timeout=SIPS_TIMEOUT_SEC,
+        )
+        raw = out.read_bytes()
+    except subprocess.TimeoutExpired as e:
+        # sips 在窗口含受保护内容（视频/DRM）时会挂住。这里必须用
+        # TimeoutExpired 分支单独处理：它**不是** CalledProcessError 的子类，
+        # 不会被下面两个 except 捕到，而且 ``str(e)`` 里带路径，旧写法会露出敏感路径。
+        raise ComputerUseError(
+            ErrorCode.TIMEOUT, f"截图采样超时（>{SIPS_TIMEOUT_SEC}s）", "窗口内容可能导致 sips 挂起"
+        ) from e
+    except (subprocess.CalledProcessError, OSError) as e:
+        raise ComputerUseError(ErrorCode.INTERNAL, "截图采样失败") from e
+    finally:
+        out.unlink(missing_ok=True)
+
+    return _tiff_luma(raw, size * size)
+
+
+def compare_samples(a: list[int], b: list[int], pixel_delta: int = PIXEL_DELTA) -> tuple[float, int]:
+    """返回 (变化比例, 总像素数)。两图必须等长。"""
+    if not a or len(a) != len(b):
+        raise ComputerUseError(
+            ErrorCode.INTERNAL,
+            f"采样长度不一致：{len(a)} vs {len(b)}",
+            "窗口尺寸可能在两次截图之间发生变化",
+        )
+    diff = sum(1 for x, y in zip(a, b) if abs(x - y) > pixel_delta)
+    return diff / len(a), len(a)
+
+
+def snapshot(window_id: int, size: int = DEFAULT_SAMPLE, out_dir: Path | None = None) -> tuple[Path, list[int]]:
+    """截一张图并采样。返回 (临时文件路径, 采样像素)；临时文件由调用方清理。"""
+    from .capture import capture_window
+
+    cap = capture_window(window_id, out_dir=out_dir)
+    return cap.path, _sample_pixels(cap.path, size)
+
+
+def _dispose(path: Path, base: Path | None = None) -> None:
+    """删掉采样用过的临时截图。不给 base 就删截图本身。"""
+    try:
+        Path(base or path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def diff_window(
+    window_id: int,
+    settle_sec: float = 0.12,
+    size: int = DEFAULT_SAMPLE,
+    change_ratio: float = DEFAULT_CHANGE_RATIO,
+    before: tuple[Path, list[int]] | None = None,
+) -> DiffResult:
+    """截一次图与 ``before`` 比对；没传 ``before`` 就现截一张。
+
+    ``settle_sec`` 是动作后的等待时间：界面有动画，立刻截图通常抓到中间帧，
+    反而更容易判定为"变了"。0.12s 在实测里能跳过绝大多数 100ms 内的过渡。
+    """
+    started = time.perf_counter()
+    try:
+        if before is None:
+            before = snapshot(window_id, size)
+            owns_before = True
+        else:
+            time.sleep(settle_sec)
+            owns_before = False
+        after = snapshot(window_id, size)
+    except ComputerUseError as e:
+        return DiffResult(
+            changed=False, ratio=0.0, sample=size,
+            capture_ms=(time.perf_counter() - started) * 1000,
+            unknown=True, note=f"截图失败，无法判断界面是否变化：{e.message}",
+        )
+
+    ratio, _ = compare_samples(before[1], after[1])
+    # 临时截图不清理会每次动作泄漏两份 PNG（几百 KB ~ 数 MB）。
+    # 自拍的 before 与 after 都要删；外面传进来的 before 由调用方自己删。
+    _dispose(after[0])
+    if owns_before:
+        _dispose(before[0])
+    return DiffResult(
+        changed=ratio > change_ratio,
+        ratio=ratio,
+        sample=size,
+        capture_ms=(time.perf_counter() - started) * 1000,
+    )
+
+
+def take_before(window_id: int, size: int = DEFAULT_SAMPLE) -> tuple[Path, list[int]] | None:
+    """动作前取基准图。截图失败返回 None（调用方据此跳过校验，而不是让动作失败）。"""
+    try:
+        return snapshot(window_id, size)
+    except ComputerUseError:
+        return None
+
+
+def cleanup(before) -> None:
+    if before is None:
+        return
+    try:
+        Path(before[0]).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def compare_dumps(path_a: str | Path, path_b: str | Path, size: int = DEFAULT_SAMPLE) -> DiffResult:
+    """离线比对两张已有截图（用于单测与事后复盘）。"""
+    started = time.perf_counter()
+    a = _sample_pixels(Path(path_a), size)
+    b = _sample_pixels(Path(path_b), size)
+    ratio, _ = compare_samples(a, b)
+    return DiffResult(
+        changed=ratio > DEFAULT_CHANGE_RATIO,
+        ratio=ratio,
+        sample=size,
+        capture_ms=(time.perf_counter() - started) * 1000,
+    )
+
+
+__all__ = [
+    "DiffResult",
+    "compare_dumps",
+    "compare_samples",
+    "diff_window",
+    "snapshot",
+    "take_before",
+    "cleanup",
+    "DEFAULT_SAMPLE",
+    "DEFAULT_CHANGE_RATIO",
+    "PIXEL_DELTA",
+]

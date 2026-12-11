@@ -46,7 +46,7 @@ class FakeCoord:
     def __init__(self):
         self.points = []
 
-    def execute(self, target, action, value, point):
+    def execute(self, target, action, value, point, **kw):
         self.points.append((action, point))
         return ActionResult(ok=True, element_id=target.element_id, action=action,
                             channel="vision", injected_point=point)
@@ -138,6 +138,7 @@ def test_click_outside_window_rejected(monkeypatch, front):
 
 
 def test_click_requires_front_window(monkeypatch):
+    """quiet=false 时保持旧语义：非前台直接拒绝（NOT_FRONT_WINDOW）。"""
     coord = FakeCoord()
     monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
     monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
@@ -146,7 +147,7 @@ def test_click_requires_front_window(monkeypatch):
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(200, 200, 40, 20), 0.9)])
     with pytest.raises(ComputerUseError) as ei:
-        Dispatcher(r).act(42, 7, "v1", "click")
+        Dispatcher(r).act(42, 7, "v1", "click", quiet=False)
     assert ei.value.code == ErrorCode.NOT_FRONT_WINDOW
     assert coord.points == []
 
@@ -159,7 +160,7 @@ def test_type_text_requires_front_window(monkeypatch):
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.TEXT_FIELD, "输入框", Rect(200, 200, 40, 20), 0.9)])
     with pytest.raises(ComputerUseError) as ei:
-        Dispatcher(r).act(42, 7, "v1", "type_text", value="hi")
+        Dispatcher(r).act(42, 7, "v1", "type_text", value="hi", quiet=False)
     assert ei.value.code == ErrorCode.NOT_FRONT_WINDOW
 
 
@@ -201,6 +202,36 @@ def test_set_value_degrade_is_rejected_with_actionable_hint(monkeypatch, front):
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
     assert "type_text" in (ei.value.hint or "")
     assert coord.points == []
+
+
+def test_ax_target_accepts_keyboard_actions(monkeypatch, front):
+    """AX 元素 + 键盘动作（type_text / key_press）必须走键盘通道，不能报「通道不匹配」。
+
+    真机上复现过：对 TextArea（kind="ax"）直接 type_text，旧代码先尝试 AX 语义动作，
+    失败后报「动作 type_text 与通道 ax 不匹配」，把排查方向引到「元素不是 AX」，
+    实际原因是动作本身就不该走 AX。
+    """
+    r = _resolver_with_ax_target(monkeypatch)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+
+    res = Dispatcher(r).act(42, 7, "e0", "type_text", value="hi")
+    assert res.ok and res.channel == "vision"
+    assert coord.points == [("type_text", Point(0, 0))]
+
+
+def test_ax_target_key_press_bypasses_ax(monkeypatch, front):
+    from computer_use.ax import actions as ax_actions
+
+    r = _resolver_with_ax_target(monkeypatch)
+    ax = FakeAx(True)  # 即便 AX 侧能"成功"，key_press 也不该走它
+    monkeypatch.setattr(ax_actions, "execute", ax.execute)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+
+    Dispatcher(r).act(42, 7, "e0", "key_press", value="cmd+s")
+    assert ax.calls == []
+    assert coord.points == [("key_press", Point(0, 0))]
 
 
 def test_injected_point_is_auditable(monkeypatch, front):

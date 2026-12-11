@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 
 from . import windows as win_mod
+from .policy import RiskyRules, load_rules
 from .types import (
     Action,
     ActionResult,
@@ -21,13 +22,9 @@ from .types import (
     Target,
 )
 
-#: 含危险语义的动作词。兜底路径（坐标注入）默认拒绝，
-#: 需调用方显式 allow_risky=True。
-RISKY_KEYWORDS = (
-    "delete", "remove", "trash", "erase", "reset",
-    "submit", "confirm", "send", "pay", "buy", "purchase",
-    "删除", "移除", "清空", "重置", "提交", "确认", "支付", "发送",
-)
+#: 含危险语义的动作词：兜底路径（坐标注入）默认拒绝，需调用方显式 allow_risky=True。
+#: 规则本体在 ``policy.DEFAULT_RULES``（支持用户配置叠加），
+#: 取当前生效规则请用 ``get_default_rules()`` 或 ``policy.load_rules()``。
 
 #: 坐标注入前要求目标窗口是前台窗口（避免事件落到别的应用）
 REQUIRE_FRONT_FOR_INJECTION = True
@@ -44,15 +41,58 @@ COORD_FALLBACK: dict[str, str] = {
     "focus": "activate",
 }
 
+#: 在 AX 侧没有实现、只能走键盘/剪贴板通道的动作。
+#: 它们对 AX 元素同样合法（例如对 AX TextArea 打字），必须先投影成坐标目标
+#: 再交给键盘通道，否则会落到「动作与通道不匹配」的兜底分支并误导排查方向。
+_KEY_ACTIONS: tuple[str, ...] = ("type_text", "key_press", "activate")
 
-def is_risky(target: Target) -> bool:
-    text = f"{target.label}".lower()
-    return any(k in text for k in RISKY_KEYWORDS)
+#: 一定需要「目标窗口在前台」的动作。
+#:
+#: 判据不是动作名好不好听，而是「实现是否把事件投进系统事件流」：
+#: CGEventPost 发出的鼠标/键盘事件由**当前前台应用**接收，窗口不在前台就落到别人身上。
+#: AX 语义动作走 IPC 直接对元素操作，CDP 在浏览器进程内跑 JS，两者都与前台无关。
+#: activate（AXRaise）也不改前台——它只把窗口在**本应用内**提到最前，
+#: 跨应用切换前台必须靠 NSRunningApplication.activate，那个我们刻意不做。
+_FOREGROUND_ACTIONS: frozenset[str] = frozenset(
+    {"click", "right_click", "double_click", "scroll", "type_text", "key_press"}
+)
+
+
+def is_risky(target: Target, rules: RiskyRules | None = None) -> bool:
+    """元素标签是否命中危险动作清单。未传 rules 时用进程级默认规则。"""
+    r = rules if rules is not None else get_default_rules()
+    return r.match(str(target.label)) is not None
+
+
+def risky_reason(target: Target, rules: RiskyRules | None = None) -> str | None:
+    """命中的规则原文；未命中返回 None。用于错误提示里说清"为啥拦"。"""
+    r = rules if rules is not None else get_default_rules()
+    return r.match(str(target.label))
+
+
+_default_rules: RiskyRules | None = None
+
+
+def get_default_rules() -> RiskyRules:
+    """惰性加载进程级默认规则；只读一次，避免每次 act 都读磁盘。"""
+    global _default_rules
+    if _default_rules is None:
+        _default_rules = load_rules()
+    return _default_rules
+
+
+def reload_rules(explicit: dict | None = None) -> RiskyRules:
+    """重新加载（配置文件改动后无需重启进程）。"""
+    global _default_rules
+    _default_rules = load_rules(explicit)
+    return _default_rules
 
 
 class Dispatcher:
-    def __init__(self, resolver) -> None:
+    def __init__(self, resolver, rules: RiskyRules | None = None) -> None:
         self.resolver = resolver
+        #: None 表示“用进程级默认规则”，重新加载后自动生效
+        self.rules = rules
 
     # ------------------------------------------------------------------
 
@@ -64,9 +104,13 @@ class Dispatcher:
         action: Action,
         value: str | None = None,
         allow_risky: bool = False,
+        verify: bool = False,
+        quiet: bool = True,
     ) -> ActionResult:
         target = self.resolver.resolve(pid, window_id, element_id)
-        return self.dispatch(target, pid, window_id, action, value, allow_risky)
+        return self.dispatch(
+            target, pid, window_id, action, value, allow_risky, verify, quiet
+        )
 
     def dispatch(
         self,
@@ -76,21 +120,39 @@ class Dispatcher:
         action: Action,
         value: str | None = None,
         allow_risky: bool = False,
+        verify: bool = False,
+        quiet: bool = True,
     ) -> ActionResult:
         started = time.perf_counter()
         degraded_from_ax = False
+        #: 降级说明。AX 失败后动作会被换成别的原语（press→click / focus→activate），
+        #: 不加说明调用方会以为原动作真的成功了。None 表示没发生降级。
+        degrade_note: str | None = None
 
         # 1) 语义动作优先走 AX
+        #    注意排除「AX 侧没有对应实现」的动作：type_text / key_press / activate
+        #    只能走坐标/键盘通道。早期版本没排除，调用方对 AX 元素直接打字会在
+        #    这里被拦下报「动作 type_text 与通道 ax 不匹配」——但元素本身是 AX
+        #    只是动作不是语义动作，报错文本给了完全错误的排查方向。
         if action in SEMANTIC_ACTIONS and target.kind == "ax":
+            origin = action  # 降级前的动作名，错误/说明文本必须用它
+            # verify 对 AX 语义动作同样有效：set_value / press 也会改界面，
+            # 而调用方传了 verify=true 却拿到 ``change=None`` 会以为「没变化」，
+            # 实际是校验根本没做（早期版本在这里直接 return，静默丢了 verify）。
+            baseline = self._take_baseline(window_id, verify)
             res = self._try_ax(target, action, value)
             if res.ok:
+                self._apply_change(res, window_id, baseline, verify)
+                res.elapsed_ms = (time.perf_counter() - started) * 1000
                 return res
             # AX 失败 → 投影成坐标目标降级
+            self._discard_baseline(baseline)
+            baseline = None
             target = self._degrade_to_coord(target)
             if target is None:
                 raise ComputerUseError(
                     ErrorCode.ACTION_UNSUPPORTED,
-                    f"AX 动作 {action} 失败，且元素无可用边界无法降级",
+                    f"AX 动作 {origin} 失败，且元素无可用边界无法降级",
                     "检查元素是否可见，或重新获取树",
                 )
             # 语义动作在坐标通道没有对应实现，必须投影成等价的原语动作：
@@ -98,18 +160,51 @@ class Dispatcher:
             if action not in COORD_FALLBACK:
                 raise ComputerUseError(
                     ErrorCode.ACTION_UNSUPPORTED,
-                    f"AX 动作 {action} 失败，且该动作在坐标通道没有等价实现",
+                    f"AX 动作 {origin} 失败，且该动作在坐标通道没有等价实现",
                     "set_value 请改用 type_text；increment/decrement 请改用 key_press",
                 )
-            action = COORD_FALLBACK[action]
+            fallback = COORD_FALLBACK[origin]
+            # 1b) 降级落点同样要过安静模式闸门，且**必须在换掉动作名之前**判定。
+            #     两个理由：
+            #     - 正确性：press 的 AX 实现失败后会用 click 顶上，而 click 要前台。
+            #       不拦就会让「本该安静的语义动作」静默变成一次鼠标注入——
+            #       闸门拦的是 action 变量，改名之后再拦就永远拦不住了。
+            #     - 可诊断：消息必须说「动作 press」，否则调用方收到
+            #       「动作 click 需要前台」，会怀疑自己是不是误发了 click。
+            if quiet and self._needs_foreground(fallback, window_id):
+                raise self._not_quiet_error(fallback, window_id, via=origin)
+            action = fallback
             degraded_from_ax = True
+            degrade_note = (
+                f"AX {origin} 失败，已降级为 {fallback}（元素 {target.element_id}）"
+            )
 
-        # 2) 坐标通道
+        # 1a) AX 元素 + 键盘动作：投影成坐标目标后交给键盘通道。
+        #     这类动作在 AX 侧没有对应实现，也不是「降级失败」，不该报错。
+        if target.kind == "ax" and action in _KEY_ACTIONS:
+            target = self._degrade_to_coord(target)
+            if target is None:
+                raise ComputerUseError(
+                    ErrorCode.ACTION_UNSUPPORTED,
+                    f"动作 {action} 需要窗口坐标校验，但元素 {target.element_id} 无可用边界",
+                    "文本类元素通常有边界；若确实缺失，请先 focus 该元素再重试",
+                )
+            degraded_from_ax = False  # 这不是降级，是动作本来就走键盘通道
+
+        # 2) 安静模式闸门：判断「这次动作会不会改变当前前台窗口」。
+        #    必须在执行前判定——执行后再看前台就已经打扰过用户了。
+        self._assert_quiet(action, window_id, quiet)
+
+        # 3) 坐标通道
         if target.kind == "coord":
-            res = self._coord(target, pid, window_id, action, value, allow_risky, started)
+            res = self._coord(
+                target, pid, window_id, action, value, allow_risky, started, verify, quiet
+            )
             # 降级标记必须打在最终结果上：坐标层返回的是全新 ActionResult，
             # 之前打在 AX 中间结果上的 degraded 到这里就丢了。
             res.degraded = degraded_from_ax
+            if degrade_note:
+                res.detail = f"{degrade_note}；{res.detail}" if res.detail else degrade_note
             return res
 
         raise ComputerUseError(
@@ -147,31 +242,49 @@ class Dispatcher:
         value: str | None,
         allow_risky: bool,
         started: float,
+        verify: bool = False,
+        quiet: bool = True,
     ) -> ActionResult:
         from .vision import coords
 
-        # 安全校验一：危险语义默认拒绝
-        if is_risky(target) and not allow_risky:
+        # 安全校验一：危险语义默认拒绝。
+        # 白名单 / 自定义清单都在 RiskyRules 内部判定，这里只取结论。
+        hit = risky_reason(target, self.rules)
+        if hit is not None and not allow_risky:
             raise ComputerUseError(
                 ErrorCode.RISKY_BLOCKED,
-                f"元素「{target.label}」含危险语义，坐标注入路径默认拒绝",
-                "确认无误后传 allow_risky=true",
+                f"元素「{target.label}」命中危险语义规则「{hit}」，坐标注入路径默认拒绝",
+                "确认无误后传 allow_risky=true；也可在 ~/.config/computer-use/risky.json 里加 allow 白名单",
             )
 
-        # 不产生输入事件的动作（键盘模拟 / AXRaise 置焦）不需要坐标校验，
-        # 但同样要求目标窗口在前台。
-        if action in ("type_text", "key_press", "activate"):
-            if window_id is not None:
+        # 不产生坐标注入的键盘动作（键盘模拟 / AXRaise 置焦）不需要坐标校验。
+        #
+        # 前台要求只对真正「把事件投进系统事件流」的动作成立：activate 是 AXRaise，
+        # 纯 IPC，不经过前台应用，拿它要求前台等于把一个不打扰的动作变成打扰。
+        #
+        # 注意这里**不能**直接 return：早期版本在这里 return，把 verify 悄悄丢了，
+        # 调用方传 verify=true 也拿不到 change 字段。真机上正是因此以为「校验无效」。
+        if action in _KEY_ACTIONS:
+            if window_id is not None and action in _FOREGROUND_ACTIONS:
                 self._assert_front(window_id)
-            res = coords.execute(target, action, value, Point(0, 0))
+            baseline = self._take_baseline(window_id, verify)
+            # 安静模式下不给 activate 留「失败就退化成点击」的后门：
+            # 那会让一个纯 IPC 的动作静默变成注入，绕过上面所有闸门。
+            res = coords.execute(
+                target, action, value, Point(0, 0), allow_click_fallback=not quiet
+            )
+            self._apply_change(res, window_id, baseline, verify)
             res.elapsed_ms = (time.perf_counter() - started) * 1000
             return res
 
-        if action != "click":
+        # 坐标注入类动作：click / right_click / double_click / scroll。
+        # 四者都需要真实坐标（scroll 需要知道在哪滚动），且都属于"往屏幕注入鼠标事件"。
+        _POINT_ACTIONS = ("click", "right_click", "double_click", "scroll")
+        if action not in _POINT_ACTIONS:
             raise ComputerUseError(
                 ErrorCode.ACTION_UNSUPPORTED,
                 f"坐标通道不支持动作 {action}",
-                "可用的坐标动作：click / activate / type_text / key_press",
+                "可用的坐标动作：click / right_click / double_click / scroll / activate / type_text / key_press",
             )
 
         if target.bounds is None:
@@ -186,6 +299,19 @@ class Dispatcher:
             )
         win = win_mod.get_window(window_id)
         point = target.bounds.center
+
+        # 安全校验二之上：目标点必须落在某块真实显示器上。
+        # 副屏斜挂时屏幕之间有空隙，落进去的点不会报错但事件会被丢弃。
+        from . import screens as screen_mod
+
+        try:
+            screen_mod.display_at(point)
+        except ComputerUseError as e:
+            raise ComputerUseError(
+                ErrorCode.OUT_OF_BOUNDS,
+                f"目标点 ({point.x:.1f}, {point.y:.1f}) 不在任何显示器上：{e.message}",
+                e.hint or "重新枚举窗口与显示器，确认目标窗口没有被拖到屏幕间的空隙里",
+            ) from e
 
         if not win.bounds.contains(point, margin=EDGE_MARGIN):
             hint = "窗口可能被移动或缩放，请重新获取树/截图"
@@ -207,9 +333,132 @@ class Dispatcher:
         # 安全校验三：目标窗口必须是前台窗口
         self._assert_front(window_id)
 
+        # 可选的「动作后界面变化」校验。
+        # 基准图必须在动作之前拍，否则动完再拍只能得到两张一样的图。
+        baseline = self._take_baseline(window_id, verify)
         res = coords.execute(target, action, value, point)
+        self._apply_change(res, window_id, baseline, verify)
+
         res.elapsed_ms = (time.perf_counter() - started) * 1000
         return res
+
+    # -- 界面变化校验 ------------------------------------------------------
+
+    @staticmethod
+    def _take_baseline(window_id: int | None, verify: bool):
+        """动作前取基准图。截图失败返回 None（动作照常执行，只是没得比）。"""
+        if not verify or window_id is None:
+            return None
+        from .vision import diff
+
+        return diff.take_before(window_id)
+
+    @staticmethod
+    def _apply_change(res: ActionResult, window_id: int | None, baseline, verify: bool) -> None:
+        """动作后比对并把结论写进 ``res.change``。
+
+        「没变化」只标注不抛错：动作确实发出去了，抛错会让调用方以为注入失败
+        而重试，可能导致重复点击。截图失败（``unknown``）更不能当成「没变化」。
+        """
+        if not verify or window_id is None:
+            return
+        from .vision import diff
+
+        d = diff.diff_window(window_id, before=baseline)
+        diff.cleanup(baseline)
+        res.change = d.to_dict()
+        if not d.unknown and not d.changed:
+            res.change["suspect"] = "no_visible_change"
+
+    @staticmethod
+    def _discard_baseline(baseline) -> None:
+        """降级路径放弃本次基准图，避免在 tmp 里留下孤儿截屏。"""
+        if baseline is None:
+            return
+        from .vision import diff
+
+        diff.cleanup(baseline)
+
+    @staticmethod
+    def _needs_foreground(action: str, window_id: int | None) -> bool:
+        """这个动作是否必须**切换**前台才能执行。
+
+        判据刻意不是「目标窗口是否在前台」，而是「是否需要切换前台」：
+
+        - 不用系统事件流的动作（AX 语义动作 / activate / CDP）→ 永远 False。
+        - 用事件流的动作，但目标窗口已经是前台 → 不需要切换 → False。
+          **用户此刻正在用那个窗口时，点它不打扰任何人，quiet 不该误伤。**
+        - 用事件流的动作且目标在别的应用 → 必须切台 → True。
+        - 用事件流的动作但**没有 window_id** → True。
+          无法证明「目标就是当前前台」，就不能声称安静。
+        """
+        if action not in _FOREGROUND_ACTIONS:
+            return False  # AX 语义动作 / activate：走 IPC，与前台无关
+        if window_id is None:
+            # 早期版本这里 return False，把「不知道」当成「不需要」，
+            # 结果是 type_text / key_press 在 window_id 缺失时**完全绕过闸门**：
+            # 剪贴板内容会被直接粘贴进用户当前正在用的应用（键盘事件不挑坐标，
+            # 所以坐标通道的 UNRESOLVABLE 兜不住它）。这不是保守与激进的选择，
+            # 而是「不知道就别动」。
+            return True
+        return not win_mod.is_front_window(window_id)
+
+    @staticmethod
+    def _not_quiet_error(
+        action: str, window_id: int | None, via: str | None = None
+    ) -> ComputerUseError:
+        """构造 ``NOT_QUIET_CAPABLE``。
+
+        ``via`` 非空表示这是**降级链路上**的拒绝：原始语义动作 ``via`` 的 AX 实现失败，
+        它的等价原语 ``action`` 需要前台。消息必须同时提到两者，否则调用方会以为自己
+        误发了 ``action``。
+
+        ``window_id`` 为 None 是第三种情况：不是「目标在后台」，而是「无从判断」，
+        提示必须给出「补上 window_id」这条路，否则调用方会反复重试同一个参数。
+        """
+        if window_id is None:
+            msg = (
+                f"动作 {action} 会把事件投进系统事件流，但没给 window_id，"
+                "无法判断目标是否已是前台窗口。安静模式不会在无法确认的情况下注入。"
+            )
+            hint = (
+                "传 window_id（先用 list_windows 取），让本工具确认目标就是当前前台；"
+                "或改用 AX 语义动作 / CDP 通道；确实要盲注入时传 quiet=false。"
+            )
+        elif via is None:
+            msg = (
+                f"动作 {action} 需要 {window_id} 成为前台窗口才能执行（事件由前台应用接收），"
+                "而当前它不在前台。安静模式拒绝切台。"
+            )
+            hint = (
+                "改用 AX 语义动作（press / set_value / focus / increment / decrement）"
+                "或 CDP 通道——它们不需要前台。确实需要点击时传 quiet=false。"
+            )
+        else:
+            msg = (
+                f"动作 {via} 的 AX 实现失败，其等价降级动作 {action} 需要 {window_id} "
+                "成为前台窗口才能执行，而当前它不在前台。安静模式不做这次降级。"
+            )
+            hint = (
+                f"重新获取树并确认元素支持 {via}；或先用 CDP / AX focus 让目标成为"
+                "可交互元素；确实需要这一步落成鼠标注入时传 quiet=false。"
+            )
+        return ComputerUseError(ErrorCode.NOT_QUIET_CAPABLE, msg, hint)
+
+    @classmethod
+    def _assert_quiet(cls, action: str, window_id: int | None, quiet: bool) -> None:
+        """安静模式闸门：执行前判定这个动作会不会改变当前前台窗口。
+
+        必须在执行前判定——执行后再看前台就已经打扰过用户了。
+
+        拒绝而不是「尽力而为」：静默降级成不希望的行为（比如悄悄不点击）会让调用方
+        以为操作成功了，后续步骤连锁失败且原因不明。宁可明确报 `NOT_QUIET_CAPABLE`
+        让调用方决定是否显式开 `quiet=false`。
+        """
+        if not quiet:
+            return
+        if cls._needs_foreground(action, window_id):
+            raise cls._not_quiet_error(action, window_id)
 
     def _assert_front(self, window_id: int) -> None:
         if not REQUIRE_FRONT_FOR_INJECTION:

@@ -1,0 +1,737 @@
+"""CDP 浏览器通道：把网页内容从 ``AXWebArea`` 里挖出来。
+
+为什么必须单独走 CDP：Chrome/Safari 在 AX 树里只暴露一个 ``AXWebArea``，
+内部的按钮、输入框、链接全在里面，AX 侧拿不到（或者拿到的是一堆无意义
+的 ``AXGroup``）。CDP 的 ``Accessibility.getFullAXTree`` 给的是与 AX 同构的
+语义树，DOM 侧的 ``DOM.getBoxModel`` 能给像素级位置。
+
+连接方式（两种都支持，按顺序探测）：
+
+1. 显式指定 ``port``；
+2. 从 ``http://127.0.0.1:<port>/json/version`` 探测（默认扫 9222 与
+   9223~9230 一小段）。**只有浏览器以 ``--remote-debugging-port`` 启动才有**，
+   所以拿不到就如实返回 ``available=False``，不要静默降级。
+
+这里刻意不引入 websocket 依赖：CDP 的 HTTP 端点（``/json/list``）足够
+发现 target，真正的命令通道是 WebSocket，用标准库之外的 ``websockets``
+代价太大。因此本模块用最小的 WS 客户端（仅文本帧、无扩展、无压缩）——
+CDP 只需要这些。若后续发现浏览器要求 permessage-deflate，再补。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import struct
+import time
+import urllib.request
+from typing import Any, Iterable
+
+from ..types import ComputerUseError, ErrorCode, Rect, Role, TreeNode
+
+#: 浏览器常见调试端口。9222 是 Chrome 的默认值，其余为多实例常见取值。
+DEFAULT_PORTS = (9222, 9223, 9224, 9225)
+
+#: CDP 的 ``Accessibility.getFullAXTree`` 角色 → 本服务角色。
+#: 只映射「可操作/有语义」的部分，其余一律 UNKNOWN，交给透明容器提升逻辑。
+_CDP_ROLE_MAP: dict[str, Role] = {
+    "button": Role.BUTTON,
+    "checkbox": Role.CHECKBOX,
+    "radio": Role.RADIO,
+    "radiogroup": Role.UNKNOWN,
+    "textbox": Role.TEXT_FIELD,
+    "searchbox": Role.TEXT_FIELD,
+    "combobox": Role.DROP_DOWN,
+    "listbox": Role.DROP_DOWN,
+    "link": Role.LINK,
+    "tab": Role.TAB,
+    "tablist": Role.UNKNOWN,
+    "menuitem": Role.MENU_ITEM,
+    "menu": Role.UNKNOWN,
+    "row": Role.ROW,
+    "cell": Role.CELL,
+    "gridcell": Role.CELL,
+    "columnheader": Role.CELL,
+    "rowheader": Role.CELL,
+    "table": Role.TABLE,
+    "grid": Role.TABLE,
+    "image": Role.ICON,
+    "img": Role.ICON,
+    "StaticText": Role.TEXT,
+    "text": Role.TEXT,
+    "heading": Role.TEXT,
+    "RootWebArea": Role.WEB_AREA,
+    "WebArea": Role.WEB_AREA,
+    "generic": Role.UNKNOWN,
+    "group": Role.UNKNOWN,
+    "list": Role.UNKNOWN,
+    "listitem": Role.ROW,
+    "paragraph": Role.UNKNOWN,
+    "none": Role.UNKNOWN,
+    "presentation": Role.UNKNOWN,
+    "section": Role.UNKNOWN,
+    "article": Role.UNKNOWN,
+    "navigation": Role.UNKNOWN,
+    "main": Role.UNKNOWN,
+    "banner": Role.UNKNOWN,
+    "contentinfo": Role.UNKNOWN,
+    "form": Role.UNKNOWN,
+    "search": Role.UNKNOWN,
+    "region": Role.UNKNOWN,
+    "slider": Role.SLIDER,
+    "scrollbar": Role.UNKNOWN,
+    "dialog": Role.WINDOW,
+    "alertdialog": Role.WINDOW,
+}
+
+#: 采集时直接跳过的角色（无信息量、且通常巨多）。
+_SKIP_ROLES = {"StaticText"}  # 由 _label 折叠进父节点，单独展开会淹没界面
+
+#: 单个 target 的节点上限，防止 SPA 页面把内存打爆。
+MAX_CDP_NODES = 3000
+
+
+# ---------------------------------------------------------------------------
+# 发现
+# ---------------------------------------------------------------------------
+
+
+#: 回环地址候选。
+#:
+#: 实测 Chrome 的 DevTools 端点**只监听 IPv6 回环**（日志显示
+#: ``DevTools listening on ws://[::1]:9222/...``），而 bind 到 127.0.0.1
+#: 会报 Address already in use。所以两个地址都要试。
+_LOOPBACKS = ("127.0.0.1", "[::1]")
+
+
+def _http_json(url: str, timeout: float = 1.5) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 - 本机回环
+        return json.loads(r.read().decode("utf-8"))
+
+
+def list_targets(port: int, timeout: float = 1.5) -> list[dict[str, Any]]:
+    """列出该端口上的页面 target。失败抛 ``UNRESOLVABLE`` 而不是静默空列表。"""
+    last: Exception | None = None
+    for host in _LOOPBACKS:
+        try:
+            data = _http_json(f"http://{host}:{port}/json/list", timeout)
+        except Exception as e:  # 连接拒绝 / 超时 / 非 JSON
+            last = e
+            continue
+        return [t for t in data if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+    raise ComputerUseError(
+        ErrorCode.UNRESOLVABLE,
+        f"端口 {port} 上没有可用的 CDP 端点：{last}",
+        "浏览器需以 --remote-debugging-port=9222 启动；未开启时请走 AX 或视觉通道",
+    )
+
+
+def discover(ports: Iterable[int] = DEFAULT_PORTS) -> list[dict[str, Any]]:
+    """扫描候选端口，返回所有页面 target（附 ``port`` 字段）。全都没有时返回空列表。"""
+    out: list[dict[str, Any]] = []
+    for p in ports:
+        try:
+            for t in list_targets(p):
+                out.append({**t, "port": p})
+        except ComputerUseError:
+            continue
+    return out
+
+
+def _port_open(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+# ---------------------------------------------------------------------------
+# 最小 WebSocket 客户端（仅文本帧）
+# ---------------------------------------------------------------------------
+
+
+class _WS:
+    """够用就好的 WS 客户端：RFC 6455 文本帧，无扩展、无分片重组。
+
+    CDP 的消息都是单个文本帧，且服务端不要求 permessage-deflate，
+    所以没必要为此引入依赖。
+    """
+
+    def __init__(self, url: str, timeout: float = 5.0) -> None:
+        from urllib.parse import urlparse
+
+        u = urlparse(url)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or 80
+        path = u.path + (f"?{u.query}" if u.query else "")
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        # Host 头必须与 endpoint 声明的名字完全一致（含 IPv6 方括号），
+        # 否则 Chrome 会以 500 拒绝——这是它对 DNS rebinding 的防护。
+        host_header = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode())
+        # 读到头部结束为止；握手成功后同一 socket 继续用于帧传输
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ComputerUseError(ErrorCode.INTERNAL, "CDP WebSocket 握手被中断")
+            buf += chunk
+        head, self._pending = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in head.split(b"\r\n")[0]:
+            raise ComputerUseError(
+                ErrorCode.UNRESOLVABLE,
+                f"CDP WebSocket 握手失败：{head.split(b'\r\n')[0].decode(errors='replace')}",
+                "Chrome 会校验 Host 头；若用了 IPv6 端点，地址必须带方括号",
+            )
+
+    # -- 帧 --------------------------------------------------------------
+
+    def send(self, text: str) -> None:
+        data = text.encode()
+        header = bytearray([0x81])  # FIN + text
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 1 << 16:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", n)
+        mask = os.urandom(4)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = self._pending
+        self._pending = b""
+        while len(buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(buf)))
+            if not chunk:
+                raise ComputerUseError(ErrorCode.INTERNAL, "CDP 连接被关闭")
+            buf += chunk
+        out, self._pending = buf[:n], buf[n:]
+        return out
+
+    def recv(self) -> str:
+        while True:
+            b0, b1 = self._recv_exact(2)
+            opcode = b0 & 0x0F
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            masked = b1 & 0x80
+            mask = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length)
+            if masked:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:  # close
+                raise ComputerUseError(ErrorCode.INTERNAL, "CDP 连接被对端关闭")
+            if opcode in (0x9, 0xA):  # ping/pong 直接忽略
+                continue
+            return payload.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class Session:
+    """一个页面 target 的 CDP 会话。"""
+
+    def __init__(self, ws_url: str, timeout: float = 8.0) -> None:
+        self._ws = _WS(ws_url, timeout=timeout)
+        self._seq = 0
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._seq += 1
+        mid = self._seq
+        self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        # 事件帧（无 id）会被跳过；CDP 可能在此之前推一堆事件
+        while True:
+            msg = json.loads(self._ws.recv())
+            if msg.get("id") != mid:
+                continue
+            if "error" in msg:
+                raise ComputerUseError(
+                    ErrorCode.INTERNAL, f"CDP {method} 失败：{msg['error']}"
+                )
+            return msg.get("result", {})
+
+    def close(self) -> None:
+        self._ws.close()
+
+
+# ---------------------------------------------------------------------------
+# 树采集
+# ---------------------------------------------------------------------------
+
+
+def _ax_value(node: dict[str, Any], key: str) -> Any:
+    """取 CDP 的 ``{value: ...}`` 包装值。
+
+    ``Accessibility.getFullAXTree`` 的字段都是 ``AXValue`` 对象，
+    但 ``properties`` 里的同名项有时已经是裸值，两种都要能吃。
+    """
+    v = node.get(key)
+    if isinstance(v, dict):
+        return v.get("value")
+    return v
+
+
+def _cdp_role(node: dict[str, Any]) -> tuple[Role, str]:
+    raw = str(_ax_value(node, "role") or "")
+    return _CDP_ROLE_MAP.get(raw, Role.UNKNOWN), raw
+
+
+def _label_of(node: dict[str, Any]) -> str:
+    name = _ax_value(node, "name")
+    if name:
+        return str(name).strip()
+    # 输入框的当前值比 name 更有信息量（name 常是 placeholder）
+    value = _ax_value(node, "value")
+    return str(value).strip() if isinstance(value, (str, int, float)) else ""
+
+
+def _nodes_to_tree(
+    raw_nodes: list[dict[str, Any]], origin: Rect | None, scale: float
+) -> tuple[TreeNode, dict[str, Any]]:
+    """把扁平节点表还原成树。返回 (根节点, id → 原始节点)。
+
+    CDP 的节点表是扁平的 ``nodeId`` / ``childIds``，且**不保证顺序**，
+    所以先建索引再自顶向下组装。
+    """
+    by_id: dict[str, dict[str, Any]] = {str(n.get("nodeId")): n for n in raw_nodes}
+    parent: dict[str, str] = {}
+    for nid, n in by_id.items():
+        for c in n.get("childIds") or []:
+            parent[str(c)] = nid
+
+    index: dict[str, Any] = {}
+
+    def build(nid: str, depth: int) -> TreeNode:
+        n = by_id[nid]
+        role, raw = _cdp_role(n)
+        node = TreeNode(element_id="", role=role, real_role=raw, label=_label_of(n))
+        # 未映射角色（paragraph / StaticText / none …）是网页里最多的东西。
+        # 有名字无子节点的当文本看，否则保留 UNKNOWN 交给透明容器提升。
+        if role is Role.UNKNOWN and not (n.get("childIds") or []) and node.label:
+            node.role = Role.TEXT
+        props = {str(_ax_value(p, "name")): _ax_value(p, "value") for p in (n.get("properties") or [])}
+        if "focused" in props:
+            node.focused = bool(props["focused"])
+        if "disabled" in props:
+            node.enabled = not bool(props["disabled"])
+        if "value" in props and isinstance(props["value"], (str, int, float)):
+            node.value = str(props["value"])
+        if "pressed" in props or "focusable" in props:
+            node.has_action = True
+
+        # 位置：先占位，采集完统一由 _fill_boxes 补（DOM.getBoxModel 要额外请求）
+        backend = n.get("backendDOMNodeId")
+        if backend is not None:
+            node.elements_ref = {"backendNodeId": backend, "nodeId": nid}
+        index[nid] = n
+        if depth >= 40:
+            return node
+        for c in n.get("childIds") or []:
+            node.children.append(build(str(c), depth + 1))
+        return node
+
+    roots = [nid for nid in by_id if nid not in parent]
+    if not roots:
+        return TreeNode(element_id="", role=Role.UNKNOWN), index
+    root = build(roots[0], 0)
+    return root, index
+
+
+def fetch_tree(
+    port: int,
+    target_id: str | None = None,
+    *,
+    timeout: float = 8.0,
+    include_boxes: bool = True,
+) -> tuple[TreeNode, Session, dict[str, Any]]:
+    """采集一个页面 target 的无障碍树。
+
+    返回 (根节点, 保持打开的 Session, 元信息)。Session 由调用方关闭——
+    后续 ``act`` 需要复用同一个连接做 ``DOM.resolveNode`` / ``Runtime.callFunctionOn``。
+    """
+    targets = list_targets(port, timeout)
+    if not targets:
+        raise ComputerUseError(
+            ErrorCode.UNRESOLVABLE,
+            f"端口 {port} 上没有页面 target",
+            "浏览器可能只开了调试端口但没开页面；或该端口是其他应用的调试端点",
+        )
+    if target_id is not None:
+        picked = [t for t in targets if target_id in (t.get("id"), t.get("title"), t.get("url"))]
+        if not picked:
+            raise ComputerUseError(
+                ErrorCode.WINDOW_NOT_FOUND,
+                f"端口 {port} 上没有匹配 {target_id!r} 的页面",
+                "用 list_windows 的 pid 定位浏览器后，按 title/url 关键字选择",
+            )
+        target = picked[0]
+    else:
+        target = targets[0]
+
+    sess = Session(target["webSocketDebuggerUrl"], timeout=timeout)
+    try:
+        tree = sess.call("Accessibility.enable")
+        del tree
+        raw = sess.call("Accessibility.getFullAXTree")
+        nodes = raw.get("nodes") or []
+        if not nodes:
+            raise ComputerUseError(
+                ErrorCode.UNRESOLVABLE, "该页面返回了空的无障碍树", "页面可能还没加载完"
+            )
+        # 页面原点（CSS px）与缩放：用 Page.getLayoutMetrics 取视口尺寸做粗略换算
+        metrics = sess.call("Page.getLayoutMetrics")
+        css = metrics.get("cssVisualViewport") or {}
+        origin = Rect(float(css.get("pageX", 0)), float(css.get("pageY", 0)),
+                      float(css.get("clientWidth", 0)), float(css.get("clientHeight", 0)))
+        root, index = _nodes_to_tree(nodes, origin, 1.0)
+        if include_boxes:
+            _fill_boxes(sess, index, limit=MAX_CDP_NODES)
+            _apply_boxes(root, index)
+        meta = {
+            "port": port,
+            "target_id": target.get("id"),
+            "title": target.get("title"),
+            "url": target.get("url"),
+            "node_count": len(nodes),
+            "css_viewport": origin.to_dict(),
+        }
+        return root, sess, meta
+    except Exception:
+        sess.close()
+        raise
+
+
+def _fill_boxes(sess: Session, index: dict[str, Any], limit: int = 200) -> None:
+    """给有 backendNodeId 的节点补包围盒（CSS px，相对页面原点）。
+
+    ``DOM.getBoxModel`` 一次一个节点，逐个查会慢；所以只查「有语义」的节点，
+    且总数封顶。纯文本与透明容器（role=none/generic）跳过——它们的框
+    对定位没有意义，而它们往往占节点总数的九成。
+    """
+    done = 0
+    for nid, n in index.items():
+        if done >= limit:
+            break
+        backend = n.get("backendDOMNodeId")
+        role, _ = _cdp_role(n)
+        # 文本节点的框很有用（模型能据此知道「这段字在哪」），
+        # 但不能占满配额：它们是网页里数量最多的一类，且很少被点击。
+        if backend is None or role is Role.WEB_AREA:
+            continue
+        if role is Role.TEXT and done >= limit // 2:
+            continue
+        if role is Role.UNKNOWN and _has_named_child(n, index):
+            # 透明容器：框就是子节点框的并集，自己不用查
+            continue
+        try:
+            box = sess.call("DOM.getBoxModel", {"backendNodeId": backend})
+        except ComputerUseError:
+            continue
+        quad = (box.get("model") or {}).get("content") or []
+        if len(quad) < 8:
+            continue
+        xs, ys = quad[0::2], quad[1::2]
+        n["_rect"] = Rect(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+        done += 1
+
+
+# ---------------------------------------------------------------------------
+# 对外：探测 + 采集
+# ---------------------------------------------------------------------------
+
+
+def available(ports: Iterable[int] = DEFAULT_PORTS) -> dict[str, Any]:
+    """探测哪些端口上真的有可用的页面 target。给 ``get_ui_tree`` 做决策用。"""
+    found = discover(ports)
+    return {
+        "available": bool(found),
+        "ports": sorted({t["port"] for t in found}),
+        "targets": [
+            {
+                "port": t["port"],
+                "id": t.get("id"),
+                "title": t.get("title"),
+                "url": t.get("url"),
+            }
+            for t in found
+        ],
+    }
+
+
+def snapshot_tree(
+    port: int, target_id: str | None = None, timeout: float = 8.0
+) -> tuple[list[TreeNode], dict[str, Any]]:
+    """采集并压平成对外输出的节点列表（含 bounds）。
+
+    与 AX 通道的输出形状保持一致：``[TreeNode]`` + 元信息，
+    由 ``mcp_server`` 统一分配 ``e*`` 编号。
+    """
+    root, sess, meta = fetch_tree(port, target_id, timeout=timeout)
+    try:
+        out: list[TreeNode] = []
+        _flatten(root, out)
+        return out, meta
+    finally:
+        sess.close()
+
+
+def _has_named_child(node: dict[str, Any], index: dict[str, Any]) -> bool:
+    """判断一个 UNKNOWN 节点是不是「透明容器」（子节点里有带名字的）。
+
+    透明容器自己不需要框：它的可视区域由子节点决定，输出它只会让
+    模型看到一个巨大的空框。
+    """
+    for c in node.get("childIds") or []:
+        child = index.get(str(c))
+        if child is not None and _label_of(child):
+            return True
+    return False
+
+
+def _apply_boxes(root: TreeNode, index: dict[str, Any]) -> None:
+    """把 ``_fill_boxes`` 查到的 ``_rect`` 回填到 TreeNode 上。
+
+    这些矩形是 **CSS 像素（相对页面原点）**，与全局逻辑坐标不同系，
+    仅供判断「可见/可点击」；真正的点击走 ``click_backend``，不需要坐标。
+    """
+
+    def walk(n: TreeNode) -> None:
+        ref = n.elements_ref
+        if isinstance(ref, dict):
+            raw = index.get(str(ref.get("nodeId")))
+            if raw and raw.get("_rect") is not None:
+                n.bounds = raw["_rect"]
+        for c in n.children:
+            walk(c)
+
+    walk(root)
+
+
+def _flatten(node: TreeNode, out: list[TreeNode], depth: int = 0) -> None:
+    if depth > 0 or node.role is not Role.WEB_AREA:
+        out.append(node)
+    for c in node.children:
+        _flatten(c, out, depth + 1)
+    if depth > 0:
+        node.children = []
+
+
+# ---------------------------------------------------------------------------
+# 动作（DOM 侧，不产生系统级输入）
+# ---------------------------------------------------------------------------
+
+
+def click_backend(port: int, ws_url: str, backend_node_id: int, timeout: float = 8.0) -> None:
+    """在 DOM 层点击：``scrollIntoView`` + 元素 ``click()``。
+
+    比坐标注入安全（不依赖前台窗口、不落到别的应用上），但只对
+    ``HTMLElement`` 有效。失败时由调用方降级到坐标路径。
+    """
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        obj = sess.call("DOM.resolveNode", {"backendNodeId": backend_node_id})
+        oid = (obj.get("object") or {}).get("objectId")
+        if not oid:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "无法把 DOM 节点解析成对象")
+        res = sess.call(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": oid,
+                "functionDeclaration": (
+                    "function(){ this.scrollIntoView({block:'center'});"
+                    " if (typeof this.click==='function'){ this.click(); return 'clicked'; }"
+                    " return 'noop'; }"
+                ),
+                "returnByValue": True,
+            },
+        )
+        result = (res.get("result") or {}).get("value")
+        if result == "noop":
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED, "该 DOM 节点不是可点击元素"
+            )
+    finally:
+        sess.close()
+
+
+def focus_backend(port: int, ws_url: str, backend_node_id: int, timeout: float = 8.0) -> None:
+    """在 DOM 层聚焦：只调 ``focus()``，**不点击**。
+
+    早期版本把 ``focus`` 和 ``click`` 归到同一个分支，靠 ``click_backend`` 的
+    「先 click 再 focus」兼容——结果是 ``act(c0, 'focus')`` 真的点了一下元素。
+    focus 与 click 的副作用完全不同（前者只移焦点，后者可能提交表单/跳转链接），
+    两者必须分开实现，否则「我只是想聚焦」会变成一次不可撤销的操作。
+    """
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        obj = sess.call("DOM.resolveNode", {"backendNodeId": backend_node_id})
+        oid = (obj.get("object") or {}).get("objectId")
+        if not oid:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "无法把 DOM 节点解析成对象")
+        res = sess.call(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": oid,
+                "functionDeclaration": (
+                    "function(){ if (typeof this.focus!=='function') return 'noop';"
+                    " this.focus(); return 'focused'; }"
+                ),
+                "returnByValue": True,
+            },
+        )
+        if (res.get("result") or {}).get("value") == "noop":
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED, "该 DOM 节点不可聚焦"
+            )
+    finally:
+        sess.close()
+
+
+def _call_on_node(sess: "Session", backend_node_id: int, body: str) -> Any:
+    """把 ``body`` 包成 ``function(){...}`` 并在节点上调用，返回 JS 结果值。"""
+    obj = sess.call("DOM.resolveNode", {"backendNodeId": backend_node_id})
+    oid = (obj.get("object") or {}).get("objectId")
+    if not oid:
+        raise ComputerUseError(ErrorCode.UNRESOLVABLE, "无法把 DOM 节点解析成对象")
+    res = sess.call(
+        "Runtime.callFunctionOn",
+        {
+            "objectId": oid,
+            "functionDeclaration": "function(){ " + body + " }",
+            "returnByValue": True,
+        },
+    )
+    return (res.get("result") or {}).get("value")
+
+
+def secondary_click_backend(
+    port: int, ws_url: str, backend_node_id: int, double: bool = False, timeout: float = 8.0
+) -> None:
+    """右键或双击。
+
+    * 右键派发 ``contextmenu``（``MouseEvent``，``bubbles``），不依赖 ``this.click()``
+      —— ``click()`` 只产生主键语义，右键菜单由 ``contextmenu`` 事件驱动。
+    * 双击派发 ``dblclick``，同时补两次 ``click``（``detail`` 递增），
+      因为部分组件只监听 ``click`` 靠 ``detail`` 判双击。
+    """
+    if double:
+        body = (
+            "this.scrollIntoView({block:'center'});"
+            "var r=this.getBoundingClientRect();"
+            "var o={bubbles:true,cancelable:true,view:window,"
+            "clientX:r.left+r.width/2,clientY:r.top+r.height/2};"
+            "this.dispatchEvent(new MouseEvent('click',Object.assign({detail:1},o)));"
+            "this.dispatchEvent(new MouseEvent('click',Object.assign({detail:2},o)));"
+            "this.dispatchEvent(new MouseEvent('dblclick',Object.assign({detail:2},o)));"
+            "return 'dblclick';"
+        )
+    else:
+        body = (
+            "this.scrollIntoView({block:'center'});"
+            "var r=this.getBoundingClientRect();"
+            "this.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,"
+            "view:window,clientX:r.left+r.width/2,clientY:r.top+r.height/2,button:2}));"
+            "return 'contextmenu';"
+        )
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        if _call_on_node(sess, backend_node_id, body) is None:
+            raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "DOM 事件派发失败")
+    finally:
+        sess.close()
+
+
+def scroll_backend(
+    port: int, ws_url: str, backend_node_id: int, dy: int, dx: int = 0, timeout: float = 8.0
+) -> None:
+    """滚到目标元素可见，再额外滚 ``dy`` 个可视区高度。
+
+    为什么要分两步：``scrollIntoView`` 只保证元素进入视野，调用方说「往下滚」
+    通常想越过当前屏，所以再按 ``window.innerHeight`` 的倍数滚。
+
+    实现故意用**页面滚动容器**（找不到就退回 window），而不是元素自身的 scrollTop：
+    大多数网页的滚动体是 document 或某个祖先 ``overflow:auto`` 容器。
+    """
+    body = (
+        "var el=this;"
+        "el.scrollIntoView({block:'start'});"
+        f"var dy={int(dy)*0.8}, dx={int(dx)*0.8};"
+        "var sc=el.closest('*');"
+        "while(sc && sc!==document.body){"
+        "  var st=getComputedStyle(sc);"
+        "  if(/(auto|scroll)/.test(st.overflowY) || /(auto|scroll)/.test(st.overflowX)) break;"
+        "  sc=sc.parentElement;"
+        "}"
+        "var t=(sc && sc!==document.body) ? sc : window;"
+        "if(t===window){ window.scrollBy(dx*window.innerWidth, dy*window.innerHeight); }"
+        "else { t.scrollBy(dx*t.clientWidth, dy*t.clientHeight); }"
+        "return [window.scrollX, window.scrollY];"
+    )
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        _call_on_node(sess, backend_node_id, body)
+    finally:
+        sess.close()
+
+
+def type_backend(
+    port: int, ws_url: str, backend_node_id: int, text: str, timeout: float = 8.0
+) -> None:
+    """在 DOM 层输入：聚焦 + 设置 value + 派发 input/change 事件。
+
+    直接设 ``value`` 不会触发框架的受控更新，所以补派事件——
+    这是 CDP 输入与系统级键盘输入最大的行为差异，必须显式处理。
+    """
+    sess = Session(ws_url, timeout=timeout)
+    try:
+        obj = sess.call("DOM.resolveNode", {"backendNodeId": backend_node_id})
+        oid = (obj.get("object") or {}).get("objectId")
+        if not oid:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "无法把 DOM 节点解析成对象")
+        payload = json.dumps(text)
+        del payload
+        sess.call(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": oid,
+                "functionDeclaration": (
+                    "function(t){ this.focus();"
+                    " if ('value' in this) { this.value = t; }"
+                    " else { this.textContent = t; }"
+                    " this.dispatchEvent(new Event('input',{bubbles:true}));"
+                    " this.dispatchEvent(new Event('change',{bubbles:true}));"
+                    " return true; }"
+                ),
+                "arguments": [{"value": text}],
+                "returnByValue": True,
+            },
+        )
+    finally:
+        sess.close()
+
+
+def wait_ms(ms: int) -> None:
+    time.sleep(ms / 1000.0)

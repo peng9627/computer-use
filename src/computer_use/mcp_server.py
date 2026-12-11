@@ -1,22 +1,58 @@
 """MCP 工具面。
 
-工具集刻意保持精简：list_windows / get_ui_tree / act / screenshot / permissions。
+工具集刻意保持精简：list_windows / get_ui_tree / act / screenshot / permissions / register_points。
 复杂能力通过参数暴露，而不是堆工具数量。
+
+视觉兜底的定位：宿主 agent 的模型本身就是多模态的，所以本服务不内建 OCR——
+它把截图直接作为图像内容返回，由模型看图给出坐标，再用 register_points 登记。
+这样对任何「自绘 / 无无障碍 / 纯图标」的界面都能工作，不依赖额外的识别服务。
 """
 
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 from typing import Any
 
 from . import permissions, windows as win_mod
+from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
 from .resolver import Resolver, refresh_ax
-from .types import Action, ComputerUseError, ErrorCode
+from .types import Action, ComputerUseError, ErrorCode, Rect
 from .vision import capture as vision_capture
+from .vision import cdp
+from .vision import coords
+from .vision import multimodal
 
 _DEFAULT_OUT_DIR = Path.home() / ".cache" / "computer-use" / "shots"
+
+#: 元素句柄的有效期。与 ``Resolver`` 的 TTL 保持一致：`e*`/`v*` 由 resolver 判过期，
+#: `c*` 走另外一条路（DOM 句柄不走 resolver），必须在这里单独判——否则
+#: ``register_points`` 对外承诺的「30 秒过期」对 CDP 就是空话，
+#: 而 `_cdp_refs` 会随每次取树无限增长。
+ID_TTL_SEC = 30.0
+
+#: 采集时分配的 ID 形态：e*（AX）/ v*（视觉登记）/ c*（CDP）。
+#: 用它区分「参数没给全」和「快照过期」——两者都表现为查不到，但修法完全不同。
+_ID_PATTERN = re.compile(r"^[evc]\d+$")
+
+
+def _looks_like_id(element_id: str) -> bool:
+    return bool(_ID_PATTERN.match(element_id))
+
+
+#: ``wait_change`` 默认订阅的通知。刻意不含 ``AXValueChanged``——它在滚动和
+#: 动画期间会连续触发，"等到第一次变化"会立刻返回，失去等待的意义。
+_WAIT_NOTIFICATIONS = (
+    "AXTitleChanged",
+    "AXWindowResized",
+    "AXWindowMoved",
+    "AXUIElementDestroyed",
+    "AXLayoutChanged",
+    "AXFocusedUIElementChanged",
+)
 
 
 class ComputerUse:
@@ -28,16 +64,43 @@ class ComputerUse:
         self.screenshot_dir = screenshot_dir or _DEFAULT_OUT_DIR
         #: element_id → (pid, window_id)。多窗口应用必须精确绑定窗口：
         #: 同一个 e3 在访达的「下载」窗口和「简介」窗口里指两个不同元素。
-        self._id_scope: dict[str, tuple[int, int | None]] = {}
+        #: 值里的时间戳用于按 TTL 清理，避免长时间运行后只增不减。
+        self._id_scope: dict[str, tuple[tuple[int, int | None], float]] = {}
+        #: 视觉节点的自增序号。与 AX 的 e* 分开，避免模型把两种 ID 混用
+        self._vision_seq = 0
+        #: CDP 节点的自增序号。同理独立编号，前缀 c*，一眼能看出通道
+        self._cdp_seq = 0
+        #: element_id → CDP 句柄 {port, backend_node_id}。act 时用它走 DOM 层动作
+        self._cdp_refs: dict[str, dict[str, Any]] = {}
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
+        self._prune_ids()
+
+        now = time.time()
+
         def walk(nodes) -> None:
             for n in nodes:
-                self._id_scope[n.element_id] = scope
+                self._id_scope[n.element_id] = (scope, now)
                 walk(n.children)
 
         walk(snap.roots)
+
+    def _prune_ids(self) -> None:
+        """按 TTL 清理两张句柄表。
+
+        不清理的后果不只是内存：`c*` 的 backendNodeId 属于某个旧快照，
+        页面重渲染后它指向的节点可能已经不存在，拿着它去点会命中错误的元素
+        或者干脆静默失败——而调用方以为操作的是它看到的那棵树。
+        """
+        cutoff = time.time() - ID_TTL_SEC
+        for eid, (_, ts) in list(self._id_scope.items()):
+            if ts < cutoff:
+                del self._id_scope[eid]
+        for eid, ref in list(self._cdp_refs.items()):
+            if ref.get("created_at", 0.0) < cutoff:
+                del self._cdp_refs[eid]
+        self.resolver.prune_stale()
 
     def _infer_scope(self, pid: int, window_id: int | None) -> tuple[int, int | None]:
         """按窗口采集时，同一应用的其他窗口不应互相看到对方的 ID。
@@ -56,16 +119,47 @@ class ComputerUse:
     def list_windows(self, include_offscreen: bool = False) -> list[dict[str, Any]]:
         return [w.to_dict() for w in win_mod.list_windows(include_offscreen)]
 
+    def wait_change(
+        self,
+        pid: int | None = None,
+        window_id: int | None = None,
+        timeout: float = 2.0,
+        notifications: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """等界面变完再继续，替代固定 sleep。
+
+        AXObserver 的事件回调只在**订阅的那个进程**里排队；调用方常见的顺序是
+        ``act(...)`` → ``wait_change(...)`` → ``get_ui_tree(...)``，中间那次等待
+        决定了重读时能不能看到新状态。
+
+        只订阅窗口级通知（标题/尺寸/位置/子树增删），不订阅 ``AXValueChanged``：
+        后者在滚动、动画、光标闪烁时会疯狂触发，导致"等到第一次变化"提前返回。
+        """
+        if pid is None:
+            if window_id is None:
+                raise ComputerUseError(
+                    ErrorCode.UNRESOLVABLE,
+                    "必须提供 pid 或 window_id",
+                    "先调用 list_windows 拿到窗口 ID",
+                )
+            pid = win_mod.get_window(window_id).pid
+        names = tuple(notifications) if notifications else _WAIT_NOTIFICATIONS
+        return ax_observer.wait_change(pid, timeout=timeout, notifications=names)
+
     def get_ui_tree(
         self,
         pid: int | None = None,
         window_id: int | None = None,
         force_vision: bool = False,
     ) -> dict[str, Any]:
-        """采集压缩树。
+        """采集压缩树。**AX 树优先，视觉兜底**。
 
-        走 AX 主路径；树为空或过瘦（无权限 / 未暴露）时返回空树并标注原因，
-        视觉节点化由调用方决定是否触发（避免每次操作都截图）。
+        正常路径：AX 树。只有当 AX 不可用（无权限 / 树为空 / 树过瘦）时才自动
+        降级到视觉通道，把截图交给调用方的多模态模型。
+        视觉通道每次都要截图，所以不在 AX 健康时浪费这一次开销。
+
+        `force_vision=True` 跳过 AX 直接看画面（用于调试或 AX 明明有树但
+        调用方不信的情况）。
         """
         adopt = False
         if pid is None:
@@ -88,56 +182,380 @@ class ComputerUse:
             window_id, adopt = win.window_id, True
 
         if force_vision:
-            return self._vision_tree(pid, window_id)
+            return self._vision_tree(pid, window_id, reason="force_vision")
 
-        permissions.require_accessibility()
+        # CDP 优先于 AX：网页内容在 AX 里只是单个 AXWebArea，
+        # 内部节点拿不到；CDP 能给出与 AX 同构的真实语义树。
+        # 但只有浏览器开了 --remote-debugging-port 才有，拿不到就静静回到 AX。
+        if self._pid_is_browser(pid):
+            cdp_out = self._try_cdp(window_id)
+            if cdp_out is not None:
+                return cdp_out
+
+        # AX 主路径。无权限时不要直接抛给调用方——视觉通道不需要辅助功能权限，
+        # 正好是这条路的兜底，唯一代价是要有屏幕录制权限。
+        try:
+            permissions.require_accessibility()
+        except ComputerUseError as e:
+            return self._vision_fallback(pid, window_id, reason=str(e.code))
+
         scope = self._infer_scope(pid, window_id)
         snap = refresh_ax(self.resolver, pid, window_id, adopt_window=adopt)
         self._bind(scope, snap)
         result = snap.to_dict()
         result["window_id"] = window_id
+        result["channel"] = "ax"
 
         from .ax.provider import is_empty_tree, is_too_sparse
 
-        if is_empty_tree(snap):
-            result["guidance"] = (
-                "AX 树为空。可能是应用未暴露无障碍树，或缺少辅助功能权限。"
-                "可改用 screenshot + 视觉定位。"
-            )
-        elif is_too_sparse(snap):
-            result["guidance"] = "AX 树节点过少，建议结合 screenshot 视觉兜底。"
         if snap.ghost_window is not None:
             result["guidance"] = (
                 f"窗口 {window_id} 在 AX 侧不存在（应用可能已最小化），"
                 "已退回全应用采集，结果含菜单栏等非窗口内容。请恢复窗口后重试。"
             )
+            return result
+
+        if is_empty_tree(snap):
+            return self._vision_fallback(
+                pid, window_id, reason="AX_EMPTY",
+                ax_hint="应用未暴露无障碍树（部分 Electron 需在设置里开启）或缺少辅助功能权限",
+            )
+        if is_too_sparse(snap):
+            # 过瘦不算彻底失败：把 AX 结果（通常只有窗口节点）一并带回落，
+            # 让模型有窗口 bounds 可参照，同时明确这是视觉兜底。
+            fb = self._vision_fallback(pid, window_id, reason="AX_TOO_SPARSE")
+            fb["ax_fallback_tree"] = result
+            return fb
         return result
 
-    def _vision_tree(self, pid: int, window_id: int | None) -> dict[str, Any]:
-        """视觉节点化占位实现。
+    # -- CDP 浏览器通道 -----------------------------------------------------
 
-        真正的 OCR / 分割在此接入（优先用 Vision framework 的
-        VNRecognizeTextRequest），产出的框按 project_bounds 换算成逻辑坐标，
-        再注册进 resolver 分配 e 编号，与 AX 树共用输出格式。
+    #: 已知会暴露 WebArea 的浏览器。只在这些进程上探测 CDP，
+    #: 避免每次 get_ui_tree 都去扫 9222 等端口。
+    _BROWSER_APPS = (
+        "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser",
+        "Safari", "Arc", "Vivaldi", "Firefox",
+    )
+
+    def _pid_is_browser(self, pid: int) -> bool:
+        try:
+            wins = win_mod.list_windows_by_pid(pid)
+        except ComputerUseError:
+            return False
+        return any(w.app in self._BROWSER_APPS for w in wins)
+
+    def _try_cdp(self, window_id: int) -> dict[str, Any] | None:
+        """尝试走 CDP。端口不通 / 没有页面 / 采集失败都返回 None（不报错）。
+
+        降级顺序：CDP → AX → 视觉。CDP 拿不到不等于失败，浏览器可能
+        只是没开调试端口，AX 仍能给出窗口骨架。
+        """
+        try:
+            probe = cdp.available()
+        except Exception:
+            return None
+        if not probe["available"]:
+            return None
+        port = probe["ports"][0]
+        try:
+            nodes, meta = cdp.snapshot_tree(port)
+        except ComputerUseError:
+            return None
+
+        self._assign_cdp_ids(nodes, port, meta.get("target_id"))
+        return {
+            "channel": "cdp",
+            "window_id": window_id,
+            "pid": win_mod.get_window(window_id).pid,
+            "node_count": len(nodes),
+            "roots": [n.to_dict() for n in nodes],
+            "browser": meta,
+            "guidance": (
+                "网页内容走 CDP，bounds 为页面 CSS 像素（非全局逻辑坐标），"
+                "仅供判断可见性；act 会走 DOM 层，不产生系统级输入。"
+            ),
+        }
+
+    def _assign_cdp_ids(
+        self, nodes: list[Any], port: int, target_id: str | None = None
+    ) -> None:
+        """给 CDP 节点分配 ``c*`` 编号，并把 backendNodeId 记进 _cdp_refs。
+
+        只给「有 backendNodeId 且角色可操作」的节点发 ID：纯文本节点
+        发了也点不了，只会把 ID 空间搅浑。
+
+        ``target_id`` 必须一并存下。backendNodeId 只在**它所属的那个页面**里有意义，
+        而 ``act`` 阶段是重新建连的——只记 port 就得靠「取第一个页面」猜，
+        浏览器开了多个标签时会把点击打到错的页面上（而且不报错）。
+        """
+        from .types import Role as _Role
+
+        self._prune_ids()
+
+        actionable = {
+            _Role.BUTTON, _Role.CHECKBOX, _Role.RADIO, _Role.TEXT_FIELD,
+            _Role.TEXT_AREA, _Role.LINK, _Role.TAB, _Role.DROP_DOWN,
+            _Role.MENU_ITEM, _Role.SLIDER, _Role.CELL, _Role.ROW,
+        }
+        now = time.time()
+        for n in nodes:
+            ref = n.elements_ref
+            if not isinstance(ref, dict) or n.role not in actionable:
+                continue
+            eid = f"c{self._cdp_seq}"
+            self._cdp_seq += 1
+            n.element_id = eid
+            self._cdp_refs[eid] = {
+                "port": port,
+                "backend_node_id": ref.get("backendNodeId"),
+                "target_id": target_id,
+                "created_at": now,
+            }
+
+    def _cdp_act(self, element_id: str, action: Action, value: str | None) -> dict[str, Any]:
+        """CDP 节点的动作：DOM 层执行，不注入系统级事件。"""
+        ref = self._cdp_refs[element_id]
+        age = time.time() - ref.get("created_at", 0.0)
+        if age > ID_TTL_SEC:
+            # 过期句柄不能「尽量试一下」：backendNodeId 可能已被页面重建复用，
+            # 拿旧句柄去点会命中另一个元素，而且不会报错。
+            del self._cdp_refs[element_id]
+            raise ComputerUseError(
+                ErrorCode.STALE_ELEMENT,
+                f"元素 {element_id} 的缓存已超过 {ID_TTL_SEC:.0f}s",
+                "重新调用 get_ui_tree 获取最新的 c* 编号",
+            )
+        port = ref["port"]
+        backend = ref["backend_node_id"]
+        if backend is None:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"{element_id} 没有可用的 DOM 句柄",
+                "重新 get_ui_tree 后再操作",
+            )
+        ws = self._cdp_ws(port, ref.get("target_id"))
+        if action in ("press", "click"):
+            cdp.click_backend(port, ws, backend)
+            detail = "DOM click"
+        elif action == "focus":
+            # 必须单独走 focus_backend：复用 click 会让「只聚焦」变成「点一下」。
+            cdp.focus_backend(port, ws, backend)
+            detail = "DOM focus"
+        elif action == "right_click":
+            cdp.secondary_click_backend(port, ws, backend, double=False)
+            detail = "DOM contextmenu"
+        elif action == "double_click":
+            cdp.secondary_click_backend(port, ws, backend, double=True)
+            detail = "DOM dblclick"
+        elif action == "scroll":
+            dy, dx = coords.parse_scroll(value)
+            cdp.scroll_backend(port, ws, backend, dy, dx)
+            detail = f"DOM scroll dy={dy} dx={dx}"
+        elif action == "type_text":
+            if not value:
+                raise ComputerUseError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")
+            cdp.type_backend(port, ws, backend, value)
+            detail = "DOM value + input/change"
+        else:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"CDP 通道不支持 {action}",
+                "可用：press / click / focus / right_click / double_click / scroll / type_text",
+            )
+        return {
+            "ok": True,
+            "element_id": element_id,
+            "action": action,
+            "channel": "cdp",
+            "degraded": False,
+            "detail": detail,
+        }
+
+    def _cdp_ws(self, port: int, target_id: str | None = None) -> str:
+        """取这个元素所属页面的 ws 地址。
+
+        必须按 ``target_id`` 精确定位：backendNodeId 只在它所属的页面里有效，
+        多标签页时「取第一个」会把动作打到另一个页面上，且不会有任何报错。
+        ``target_id`` 缺失时（旧快照）才退回到第一个页面，并在无法唯一定位时报错。
+        """
+        targets = cdp.list_targets(port)
+        if not targets:
+            raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, f"端口 {port} 上没有页面")
+        if target_id is None:
+            if len(targets) > 1:
+                raise ComputerUseError(
+                    ErrorCode.UNRESOLVABLE,
+                    f"端口 {port} 上有 {len(targets)} 个页面，而元素未记录所属页面，"
+                    "无法确定该操作哪个标签页",
+                    "重新调用 get_ui_tree 以绑定页面（或只保留一个标签页）",
+                )
+            return targets[0]["webSocketDebuggerUrl"]
+        for t in targets:
+            if t.get("id") == target_id:
+                return t["webSocketDebuggerUrl"]
+        raise ComputerUseError(
+            ErrorCode.WINDOW_NOT_FOUND,
+            f"端口 {port} 上找不到页面 {target_id}（标签页可能已关闭）",
+            "重新调用 get_ui_tree 获取新的 c* 编号",
+        )
+
+    def _vision_fallback(
+        self, pid: int, window_id: int | None, reason: str, ax_hint: str = "",
+    ) -> dict[str, Any]:
+        """AX 不可用时自动落到视觉通道，并在结果里写明为什么降级。"""
+        try:
+            out = self._vision_tree(pid, window_id, reason=reason)
+        except ComputerUseError as e:
+            # 连截图都不行（无屏幕录制权限 / 没有 window_id）时，才把错误抛给调用方。
+            # 提示里要同时说明两条路都不通，否则调用方会以为是参数写错了。
+            raise ComputerUseError(
+                e.code,
+                f"AX 与视觉通道都不可用：{e.message}",
+                f"AX 侧原因 {reason}；{ax_hint or ''} 视觉侧：{e.hint or ''}".strip(),
+            ) from e
+        out["degraded_from"] = "ax"
+        out["degraded_reason"] = reason
+        if ax_hint:
+            out["ax_hint"] = ax_hint
+        return out
+
+    def _vision_tree(
+        self, pid: int, window_id: int | None, reason: str = ""
+    ) -> dict[str, Any]:
+        """视觉通道：截图 + 坐标上下文，交给调用方的多模态模型。
+
+        这里**不做文字识别**。自绘界面、纯图标工具栏、地图/画布，
+        OCR 都无能为力；而多模态模型看图就能直接说出"搜索框在 (1203, 186)"。
+        本方法负责的是把「窗口内像素」这层信息交清楚：
+        scale、窗口 bounds、以及换算公式，让模型给的坐标能被确定性验证。
+
+        模型拿到的坐标应当是**全局逻辑坐标**（与 list_windows 的 bounds 同系），
+        这样无需理解 Retina 缩放；如果模型更习惯按图片像素给（0~pixel_width），
+        传 pixel=true 再由本服务换算。
         """
         if window_id is None:
-            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "视觉树需要 window_id")
+            raise ComputerUseError(
+                ErrorCode.UNRESOLVABLE,
+                "视觉通道需要 window_id",
+                "先 list_windows 拿到 window_id；只给 pid 无法截图",
+            )
         cap = vision_capture.capture_window(window_id, self.screenshot_dir)
         ok, note = vision_capture.verify_scale(cap)
+        win = cap.window
         return {
             "channel": "vision",
             "window_id": window_id,
-            "pid": pid,
+            "pid": win.pid,
             "capture": cap.to_dict(),
             "scale_check": {"ok": ok, "note": note},
             "roots": [],
-            "guidance": "视觉节点化尚未实现，当前仅返回截图与坐标上下文。",
+            "coordinate_system": {
+                "kind": "global_logical",
+                "window_bounds": win.bounds.to_dict(),
+                "pixel_size": {"width": cap.pixel_width, "height": cap.pixel_height},
+                "scale": round(cap.scale, 4),
+                "formula": "global = window_origin + pixel / scale",
+            },
+            "how_to_use": (
+                "看图后调用 register_points 登记坐标（role/label/x/y），"
+                "返回的 v* 编号可直接用于 act。像素坐标请带 pixel=true。"
+            ),
+            "guidance": (
+                "视觉通道不内建 OCR：请由调用方的多模态模型直接读图定位。"
+                "若当前模型不支持图像输入，改用 AX 树通道。"
+            ),
         }
 
     def screenshot(self, window_id: int, fmt: str = "png") -> dict[str, Any]:
         cap = vision_capture.capture_window(window_id, self.screenshot_dir, fmt)
         ok, note = vision_capture.verify_scale(cap)
         return {**cap.to_dict(), "scale_check": {"ok": ok, "note": note}}
+
+    # -- 视觉坐标登记 -------------------------------------------------------
+
+    def register_points(
+        self,
+        window_id: int,
+        points: list[dict[str, Any]],
+        pixel: bool = False,
+    ) -> dict[str, Any]:
+        """把模型看图后给出的坐标登记成可操作元素，返回 v* 编号。
+
+        每个点形如 ``{"x": 1203, "y": 186, "role": "textfield", "label": "搜索", "width": 226, "height": 31}``。
+        只给 x/y 时按 DEFAULT_POINT_RADIUS 造一个小框，点击落点就是那个点。
+
+        `pixel=True` 表示坐标是按截图像素给的（原点窗口左上），此时先换算成
+        全局逻辑坐标。两种坐标系混用是最常见的失控点，所以做成显式开关而不是猜。
+        """
+        if not points:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "points 不能为空")
+        win = win_mod.get_window(window_id)
+
+        cap = None
+        if pixel:
+            # 需要 scale：顺手截一张图，保证换算系数与模型刚看的那张一致
+            cap = vision_capture.capture_window(window_id, self.screenshot_dir)
+
+        specs: list[tuple[str, Role, str, Rect, float]] = []
+        ids: list[str] = []
+        rejected: list[dict[str, Any]] = []
+        for p in points:
+            if not isinstance(p, dict):
+                raise ComputerUseError(ErrorCode.UNRESOLVABLE, f"points 元素必须是对象：{p!r}")
+            x, y = p.get("x"), p.get("y")
+            w, h = p.get("width"), p.get("height")
+            if pixel:
+                if cap is None:
+                    raise ComputerUseError(ErrorCode.INTERNAL, "内部错误：缺少截图上下文")
+                scale = cap.scale
+                if w and h:
+                    p1 = cap.pixel_to_logical(x, y)
+                    p2 = cap.pixel_to_logical(x + w, y + h)
+                    rect = Rect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y)
+                else:
+                    pt = cap.pixel_to_logical(x, y)
+                    rect = multimodal.point_to_rect(pt)
+            else:
+                rect = multimodal.resolve_box(x, y, w, h)
+
+            try:
+                rect = multimodal.clamp_rect_to_window(rect, win.bounds)
+            except ComputerUseError as e:
+                # 单点越界不该拖垮整批：其余点照常登记，越界点单独报告
+                rejected.append({"input": p, "error": str(e.code), "message": e.message})
+                continue
+            eid = f"v{self._vision_seq}"
+            self._vision_seq += 1
+            conf = float(p.get("confidence", 0.5))
+            _, role, label, _, conf = multimodal.as_target_spec(
+                p.get("role"), p.get("label", ""), rect, conf
+            )
+            specs.append((eid, role, label, rect, conf))
+            ids.append(eid)
+
+        self.resolver.register_coord(win.pid, window_id, specs)
+        now = time.time()
+        for eid in ids:
+            self._id_scope[eid] = ((win.pid, window_id), now)
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "window_id": window_id,
+            "pid": win.pid,
+            "registered": [
+                {"id": s[0], "role": str(s[1]), "label": s[2], "bounds": s[3].to_dict(),
+                 "confidence": round(s[4], 2)}
+                for s in specs
+            ],
+            "guidance": "用 act(id, 'click' 或 'type_text') 操作；这批 ID 与 e*/c* 一样有 30 秒有效期。",
+        }
+        if rejected:
+            out["rejected"] = rejected
+            out["guidance"] = (
+                f"{len(rejected)} 个坐标完全落在窗口外被丢弃（其余已登记）。"
+                "坐标应为全局逻辑坐标：x 在窗口 left~right 之间，y 在 top~bottom 之间。"
+            )
+        return out
 
     # -- 写入 ---------------------------------------------------------------
 
@@ -149,12 +567,32 @@ class ComputerUse:
         window_id: int | None = None,
         value: str | None = None,
         allow_risky: bool = False,
+        verify: bool = False,
+        quiet: bool = True,
     ) -> dict[str, Any]:
         # element_id 优先于调用方给出的 pid/window：ID 是采集时分配的，
         # 天然绑定到当时的窗口，跨窗口误用应直接在这里纠正而不是解析到别的元素。
-        bound = self._id_scope.get(element_id)
-        if bound is not None:
-            pid, window_id = bound
+        # CDP 节点不走 dispatcher：DOM 层动作不产生系统级输入，
+        # 也不需要前台窗口/边界校验（元素在页面里的位置由浏览器负责）。
+        # 必须先清理再分发：纯 CDP / 纯视觉会话不会经过 _bind，
+        # 只有 act 这条路径能清。否则长时间运行后两张句柄表只增不减，
+        # 过期句柄还会一直看着像有效句柄。
+        self._prune_ids()
+        if element_id in self._cdp_refs:
+            return self._cdp_act(element_id, action, value)
+
+        bound_scope = self._id_scope.get(element_id)
+        if bound_scope is not None:
+            pid, window_id = bound_scope[0]
+        elif pid is None and window_id is None and _looks_like_id(element_id):
+            # 能看出「这是一个采集时分配的 ID」，但绑定已经不在表里了。
+            # 报 UNRESOLVABLE（「pid 与 window_id 至少提供一个」）会把排查方向
+            # 引到参数写法上，而真实原因是快照过期——两张表都是 30 秒。
+            raise ComputerUseError(
+                ErrorCode.STALE_ELEMENT,
+                f"元素 {element_id} 的绑定不存在或已超过 {ID_TTL_SEC:.0f}s",
+                "重新调用 get_ui_tree（或 register_points）获取新的编号",
+            )
         elif pid is None:
             if window_id is None:
                 raise ComputerUseError(
@@ -169,6 +607,8 @@ class ComputerUse:
             action=action,
             value=value,
             allow_risky=allow_risky,
+            verify=verify,
+            quiet=quiet,
         ).to_dict()
 
 
@@ -222,14 +662,67 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
     @app.tool()
     def act(element_id: str, action: str, pid: int | None = None,
             window_id: int | None = None, value: str | None = None,
-            allow_risky: bool = False) -> dict:
-        """对元素执行动作。action 取值：press/set_value/focus/increment/decrement/click/type_text/key_press。"""
-        return wrap(cu.act)(element_id, action, pid, window_id, value, allow_risky)
+            allow_risky: bool = False, verify: bool = False,
+            quiet: bool = True) -> dict:
+        """对元素执行动作。
+
+        语义动作（走 AX，无系统输入事件，**不需要前台**）：
+          press / set_value / focus / increment / decrement
+        坐标注入（由前台应用接收，必须目标窗口在前台）：
+          click / right_click / double_click / scroll / type_text / key_press
+
+        quiet（默认 true）：不打扰用户。判据是「这次动作会不会改变当前前台窗口」：
+          - 目标已是前台 → 不改变前台 → 放行（用户正在用那个窗口）
+          - 目标在后台 + 需要系统事件流 → 拒绝，返回 NOT_QUIET_CAPABLE，不抢焦点
+          - AX 语义动作 / activate / CDP → 与前台无关，永远放行
+        包含降级链路：AX 的 press 失败会退化成 click（要前台），quiet 下同样拒绝，
+        且错误消息保留原动作名 press。确实需要点击并愿意占用前台时才传 quiet=false。
+
+        value 的约定：
+          set_value / type_text → 文本
+          key_press           → "cmd+shift+t"（修饰键可多个，不识别会报错）
+          scroll              → "down" / "up" / "left" / "right" / "down:3"
+
+        verify=True 时对坐标注入动作做前后截图 diff，结果放在 change 字段：
+        changed=false 且 suspect=no_visible_change 说明点下去了但界面没动
+        （元素失效、被遮挡或点偏），应重取树而不是直接重试。
+        """
+        return wrap(cu.act)(element_id, action, pid, window_id, value,
+                            allow_risky, verify, quiet)
 
     @app.tool()
-    def screenshot(window_id: int, fmt: str = "png") -> dict:
-        """截取单个窗口，返回文件路径、逻辑边界与像素缩放比。"""
-        return wrap(cu.screenshot)(window_id, fmt)
+    def screenshot(window_id: int, fmt: str = "png"):
+        """截取单个窗口**并直接返回图像内容**，供多模态模型查看。
+
+        返回顺序：[图片, 元数据]。元数据含窗口逻辑 bounds、像素尺寸、scale，
+        模型据此把"图上看到的位置"换算成全局逻辑坐标后传给 register_points。
+        """
+        from mcp.server.mcpserver import Image
+
+        meta = wrap(cu.screenshot)(window_id, fmt)
+        if isinstance(meta, dict) and "error" in meta:
+            return meta
+        return [Image(path=Path(meta["path"])), meta]
+
+    @app.tool()
+    def wait_change(pid: int | None = None, window_id: int | None = None,
+                    timeout: float = 2.0, notifications: list[str] | None = None) -> dict:
+        """等待界面变更后再继续，替代固定 sleep。
+
+        在 act 之后、重新 get_ui_tree 之前调用。返回 changes 列表（通知名 +
+        受影响元素句柄），timed_out=True 表示超时无变化——这通常说明操作没生效，
+        或该应用不响应无障碍通知（Electron 类常见），此时应退化为直接重取树。
+        """
+        return wrap(cu.wait_change)(pid, window_id, timeout, notifications)
+
+    @app.tool()
+    def register_points(window_id: int, points: list[dict], pixel: bool = False) -> dict:
+        """登记模型看图得到的坐标，返回可 act 的 v* 编号。
+
+        points 每项：{"x":,"y":,"role":"button|textfield|text|icon|...","label":,"width":,"height":}。
+        pixel=True 表示 x/y 是按截图像素给的（原点窗口左上），服务端换算成逻辑坐标。
+        """
+        return wrap(cu.register_points)(window_id, points, pixel)
 
     return app
 

@@ -63,7 +63,7 @@ Channel = Literal["ax", "vision", "cdp"]
 SEMANTIC_ACTIONS = ("press", "set_value", "focus", "increment", "decrement")
 
 #: 必须落到坐标注入或键盘模拟的高风险动作
-INJECTION_ACTIONS = ("click", "type_text", "key_press")
+INJECTION_ACTIONS = ("click", "right_click", "double_click", "scroll", "type_text", "key_press")
 
 Action = Literal[
     "press",
@@ -72,6 +72,9 @@ Action = Literal[
     "increment",
     "decrement",
     "click",
+    "right_click",
+    "double_click",
+    "scroll",
     "type_text",
     "key_press",
 ]
@@ -250,6 +253,10 @@ class ErrorCode(StrEnum):
     RISKY_BLOCKED = "RISKY_BLOCKED"
     OUT_OF_BOUNDS = "OUT_OF_BOUNDS"
     NOT_FRONT_WINDOW = "NOT_FRONT_WINDOW"
+    #: quiet 模式下，某动作必须把目标窗口切到前台才能执行，因此被拒绝。
+    #: 与 NOT_FRONT_WINDOW 的区别：后者是「调用方需要自己激活窗口后重试」，
+    #: 前者是「这个动作在安静模式下根本没有合法实现」，重试也没用。
+    NOT_QUIET_CAPABLE = "NOT_QUIET_CAPABLE"
     TIMEOUT = "TIMEOUT"
     INTERNAL = "INTERNAL"
 
@@ -285,6 +292,9 @@ class ActionResult:
     detail: str = ""
     #: 坐标通道下的实际注入点，便于审计与复盘
     injected_point: Point | None = None
+    #: 动作前后界面变化校验结果（仅在 verify=True 时填充）。
+    #: None = 没做校验；dict 里 changed=false 且 suspect 存在 = 校验做了但界面没动。
+    change: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -299,6 +309,8 @@ class ActionResult:
             d["detail"] = self.detail
         if self.injected_point:
             d["injected_point"] = {"x": self.injected_point.x, "y": self.injected_point.y}
+        if self.change is not None:
+            d["change"] = self.change
         return d
 
 

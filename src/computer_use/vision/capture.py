@@ -32,6 +32,8 @@ class Capture:
 
     #: 截图原点是窗口左上角（CGWindowID 模式），因此逻辑偏差为零。
     #: 若改用区域截图模式，需在此记录区域 origin。
+    #: 多屏混用时 scale 必须是**窗口所在那块屏**的 scale —— 这里用像素宽度反推，
+    #: 天然满足；若改用屏幕级 scale，跨屏会差一倍。
 
     def pixel_to_logical(self, px: float, py: float) -> Point:
         """窗口内像素坐标 → 全局逻辑坐标。"""
