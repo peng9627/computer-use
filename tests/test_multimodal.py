@@ -148,8 +148,10 @@ def server(monkeypatch):
     monkeypatch.setattr(cap_mod, "get_window", lambda wid: WIN)
     fake_cap = _FakeCap(WIN)
     # mcp_server 通过包属性 vision.capture 引用，因此两处都要指向替身
-    monkeypatch.setattr(cap_mod, "capture_window", lambda wid, d, fmt="png": fake_cap)
-    monkeypatch.setattr(vision_capture, "capture_window", lambda wid, d, fmt="png": fake_cap)
+    # 替身要吃掉 capture_window 的全部关键字参数（fmt / max_dimension）：
+    # 视觉通道会把 max_dimension 一路透传下来，签名写死就会在用例里炸。
+    monkeypatch.setattr(cap_mod, "capture_window", lambda wid, d, **kw: fake_cap)
+    monkeypatch.setattr(vision_capture, "capture_window", lambda wid, d, **kw: fake_cap)
     monkeypatch.setattr(cap_mod, "verify_scale", lambda cap: (True, "ok"))
     monkeypatch.setattr(vision_capture, "verify_scale", lambda cap: (True, "ok"))
     return srv.ComputerUse()

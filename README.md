@@ -15,7 +15,7 @@
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
 | UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
-| Resolver / Dispatcher / 四道安全检查 | ✅ 484 项单测通过（共 489 项，另 5 项为 Windows 专属用例，macOS 上自动跳过：需 PowerShell 5.1 与真 WPF 窗口）；覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 532 项单测通过（共 537 项，另 5 项为 Windows 专属用例，macOS 上自动跳过：需 PowerShell 5.1 与真 WPF 窗口）；覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、树查询裁剪、截图硬水位 |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -192,6 +192,22 @@ act('v0','click') 前台    → ok, channel=vision, 99.4ms, injected_point=(11, 
 > [!WARNING]
 > `set_value` 对文本编辑类元素是**整体替换**（AXValue 赋值），不是在光标处插入。
 > 只想插入文本请用 `type_text`（剪贴板粘贴）；只想聚焦请用 `focus`。
+
+## 只看你要找的东西（`get_ui_tree(query=...)`）
+
+一棵几百节点的树塞进上下文很贵，而调用方通常只关心一两个控件。`query` 在服务端先把树裁到相关部分：
+
+```python
+get_ui_tree(window_id=360, query="save")                  # 自由词，大小写无关子串
+get_ui_tree(window_id=360, query="role=button label=close")  # 字段限定，多个即 AND
+get_ui_tree(window_id=360, query='label="scroll down"')    # 值带空格用引号/方括号包裹
+```
+
+字段可用 `role` / `label` / `value` / `id` / `subrole`；`role` 同时接受标准化角色（`BUTTON`）与原始 AX 角色（`AXButton`）。不支持正则。
+
+三条行为保证：`e*` 编号**原样保留不重排**（重排会让旧句柄静默指到别的元素）；`node_count` 仍是全量（它决定「树多大、要不要转视觉」）；0 命中会附 `note` 指路而不是丢一棵空树回来。
+
+`query` 优化的是**上下文成本，不是采集耗时**——采集期不剪枝，因为表格 Cell/Row 的文本会被折叠成 label，按角色预判子树里有没有命中会静默漏掉。CDP 通道的节点是扁平列表，只做一层筛选；视觉通道没有树，结果里会写 `query_ignored`。
 
 ## 只有 pid 时怎么拿到 window_id
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import audit, paths, permissions, platform as plat, screens, windows as win_mod
+from . import query as tree_query
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
 from .resolver import Resolver, refresh_ax, refresh_uia
@@ -56,6 +57,24 @@ _CHANNEL_LABEL = {"ax": "AX", "uia": "UIA"}
 
 def _looks_like_id(element_id: str) -> bool:
     return bool(_ID_PATTERN.match(element_id))
+
+
+def _apply_query(result: dict[str, Any], roots: list, expr: str) -> dict[str, Any]:
+    """把 ``query`` 结果写回工具返回值。
+
+    ``node_count`` 保留采集时的**全量**值：它是判断「这棵树有多大」的唯一依据，
+    被查询改成命中数后调用方就再也不知道自己省下了多少。实际输出量看
+    ``query.returned``。
+    """
+    qres = tree_query.filter_tree(roots, expr)
+    result["roots"] = [n.to_dict() for n in qres.roots]
+    result["query"] = {"expr": expr, **qres.to_dict()}
+    if qres.matched == 0:
+        result["query"]["note"] = (
+            "没有节点命中；query 是大小写无关的子串匹配，"
+            "支持 role=button / label=保存 这类字段限定。确认无结果时去掉 query 拿全量树。"
+        )
+    return result
 
 
 #: ``wait_change`` 默认订阅的通知。刻意不含 ``AXValueChanged``——它在滚动和
@@ -173,6 +192,8 @@ class ComputerUse:
         pid: int | None = None,
         window_id: int | None = None,
         force_vision: bool = False,
+        max_dimension: int | None = None,
+        query: str | None = None,
     ) -> dict[str, Any]:
         """采集压缩树。**语义树优先（AX / UIA），视觉兜底**。
 
@@ -183,6 +204,12 @@ class ComputerUse:
 
         ``force_vision=True`` 跳过语义树直接看画面（用于调试，或语义树明明有
         内容但调用方不信的情况）。
+
+        ``max_dimension`` 只对视觉通道生效（语义树不产生图像）：限制截图长边像素。
+
+        ``query`` 在**输出侧**筛选：只保留命中节点及其祖先链，编号不变。
+        它省的是上下文 token，不是采集时间——树还是要整棵采集的。
+        **知道要找什么（按钮标题 / 角色）时就应该传它**，尤其对上千节点的界面。
         """
         adopt = False
         if pid is None:
@@ -205,7 +232,10 @@ class ComputerUse:
             window_id, adopt = win.window_id, True
 
         if force_vision:
-            return self._vision_tree(pid, window_id, reason="force_vision")
+            out = self._vision_tree(
+                pid, window_id, reason="force_vision", max_dimension=max_dimension
+            )
+            return self._note_query_ignored(out, query)
 
         # CDP 优先于语义树（AX / UIA）：网页内容在 AX 里只是单个 AXWebArea，
         # 在 UIA 里只是单个 Document 节点，内部的按钮、输入框都拿不到；
@@ -218,7 +248,7 @@ class ComputerUse:
         # 边界（注入要求目标窗口在前台、截图要求那块桌面可见）的唯一通道，
         # 丢了它就只能拿到一张截图当树。
         if self._pid_is_browser(pid):
-            cdp_out = self._try_cdp(pid, window_id)
+            cdp_out = self._try_cdp(pid, window_id, query)
             if cdp_out is not None:
                 return cdp_out
 
@@ -226,7 +256,7 @@ class ComputerUse:
         # 早于 ``can_accessibility`` 判定——那条路在 Windows 上恒为 False，
         # 会把这台机器直接钉死在视觉通道上，UIA 永远没机会跑。
         if plat.can_uia():
-            uia_out = self._try_uia(pid, window_id)
+            uia_out = self._try_uia(pid, window_id, query)
             if uia_out is not None:
                 return uia_out
 
@@ -243,11 +273,13 @@ class ComputerUse:
                     pid, window_id, reason="UIA_FAILED",
                     ax_hint=hint,
                     degraded_from="uia",
+                    max_dimension=max_dimension,
                 )
             return self._vision_fallback(
                 pid, window_id, reason="PLATFORM_NO_AX",
                 ax_hint=hint,
                 degraded_from="uia" if plat.WINDOWS else "ax",
+                max_dimension=max_dimension,
             )
 
         # AX 主路径。无权限时不要直接抛给调用方——视觉通道不需要辅助功能权限，
@@ -255,7 +287,9 @@ class ComputerUse:
         try:
             permissions.require_accessibility()
         except ComputerUseError as e:
-            return self._vision_fallback(pid, window_id, reason=str(e.code))
+            return self._vision_fallback(
+                pid, window_id, reason=str(e.code), max_dimension=max_dimension
+            )
 
         scope = self._infer_scope(pid, window_id)
         snap = refresh_ax(self.resolver, pid, window_id, adopt_window=adopt)
@@ -271,20 +305,45 @@ class ComputerUse:
                 f"窗口 {window_id} 在 AX 侧不存在（应用可能已最小化），"
                 "已退回全应用采集，结果含菜单栏等非窗口内容。请恢复窗口后重试。"
             )
-            return result
+            return self._query_or_raw(result, snap.roots, query)
 
         if is_empty_tree(snap):
-            return self._vision_fallback(
-                pid, window_id, reason="AX_EMPTY",
-                ax_hint="应用未暴露无障碍树（部分 Electron 需在设置里开启）或缺少辅助功能权限",
+            return self._note_query_ignored(
+                self._vision_fallback(
+                    pid, window_id, reason="AX_EMPTY",
+                    ax_hint="应用未暴露无障碍树（部分 Electron 需在设置里开启）或缺少辅助功能权限",
+                    max_dimension=max_dimension,
+                ),
+                query,
             )
         if is_too_sparse(snap):
             # 过瘦不算彻底失败：把 AX 结果（通常只有窗口节点）一并带回落，
             # 让模型有窗口 bounds 可参照，同时明确这是视觉兜底。
-            fb = self._vision_fallback(pid, window_id, reason="AX_TOO_SPARSE")
+            fb = self._vision_fallback(
+                pid, window_id, reason="AX_TOO_SPARSE", max_dimension=max_dimension
+            )
             fb["ax_fallback_tree"] = result
-            return fb
-        return result
+            return self._note_query_ignored(fb, query)
+        return self._query_or_raw(result, snap.roots, query)
+
+    def _query_or_raw(
+        self, result: dict[str, Any], roots: list, query: str | None
+    ) -> dict[str, Any]:
+        """有 ``query`` 就只回命中子树，否则原样返回（保持旧输出不变）。"""
+        if not query:
+            return result
+        return _apply_query(result, roots, query)
+
+    def _note_query_ignored(
+        self, out: dict[str, Any], query: str | None
+    ) -> dict[str, Any]:
+        """视觉通道没有树，``query`` 无法生效。不能默默忽略这个参数。"""
+        if query:
+            out["query_ignored"] = (
+                f"当前走的是视觉通道，没有语义树可筛（query={query!r} 未生效）；"
+                "看图自行定位，或用 register_points 登记坐标。"
+            )
+        return out
 
     # -- CDP 浏览器通道 -----------------------------------------------------
 
@@ -306,7 +365,9 @@ class ComputerUse:
         known = {name.lower() for name in self._BROWSER_APPS}
         return any(w.app.lower() in known for w in wins)
 
-    def _try_cdp(self, pid: int, window_id: int | None) -> dict[str, Any] | None:
+    def _try_cdp(
+        self, pid: int, window_id: int | None, query: str | None = None
+    ) -> dict[str, Any] | None:
         """尝试走 CDP。端口不通 / 页面不属于本窗口 / 采集失败都返回 None（不报错）。
 
         降级顺序：CDP → UIA → 视觉。CDP 拿不到不等于失败，浏览器可能
@@ -355,7 +416,7 @@ class ComputerUse:
             return None
 
         self._assign_cdp_ids(nodes, port, meta.get("target_id") or target.get("id"))
-        return {
+        out = {
             "channel": "cdp",
             "window_id": window_id,
             "pid": win.pid,
@@ -367,6 +428,20 @@ class ComputerUse:
                 "仅供判断可见性；act 会走 DOM 层，不产生系统级输入。"
             ),
         }
+        # CDP 的节点是**扁平列表**（无 children），没有祖先链要保留，
+        # 直接筛一层即可——与 AX/UIA 的树形裁剪不能共用同一套递归。
+        if query:
+            spec = tree_query.parse(query)
+            hits = [n for n in nodes if tree_query.matches(n, spec)]
+            out["roots"] = [n.to_dict() for n in hits]
+            out["query"] = {
+                "expr": query,
+                "matched": len(hits),
+                "returned": len(hits),
+                "scanned": len(nodes),
+                "truncated": False,
+            }
+        return out
 
     def _assign_cdp_ids(
         self, nodes: list[Any], port: int, target_id: str | None = None
@@ -541,7 +616,9 @@ class ComputerUse:
 
     # -- UIA 通道 -----------------------------------------------------------
 
-    def _try_uia(self, pid: int, window_id: int | None) -> dict[str, Any] | None:
+    def _try_uia(
+        self, pid: int, window_id: int | None, query: str | None = None
+    ) -> dict[str, Any] | None:
         """采集 UIA 树。拿不到就返回 ``None`` 让调用方继续降级。
 
         为什么把错误吞成 ``None``：UIA 失败的原因很杂（目标窗口在另一张桌面、
@@ -572,7 +649,7 @@ class ComputerUse:
             "不要求窗口在前台。定位优先 AutomationId；label 是本地化文本仅供参考。"
             "元素 ID 有 30 秒有效期。"
         )
-        return out
+        return self._query_or_raw(out, snap.roots, query)
 
     def _vision_fallback(
         self,
@@ -581,6 +658,7 @@ class ComputerUse:
         reason: str,
         ax_hint: str = "",
         degraded_from: str = "ax",
+        max_dimension: int | None = None,
     ) -> dict[str, Any]:
         """语义通道不可用时自动落到视觉通道，并在结果里写明为什么降级。
 
@@ -588,7 +666,9 @@ class ComputerUse:
         调用方会照着去查辅功能权限，而这条路在 Windows 上根本不存在。
         """
         try:
-            out = self._vision_tree(pid, window_id, reason=reason)
+            out = self._vision_tree(
+                pid, window_id, reason=reason, max_dimension=max_dimension
+            )
         except ComputerUseError as e:
             # 连截图都不行（无屏幕录制权限 / 没有 window_id）时，才把错误抛给调用方。
             # 提示里要同时说明两条路都不通，否则调用方会以为是参数写错了。
@@ -605,7 +685,11 @@ class ComputerUse:
         return out
 
     def _vision_tree(
-        self, pid: int, window_id: int | None, reason: str = ""
+        self,
+        pid: int,
+        window_id: int | None,
+        reason: str = "",
+        max_dimension: int | None = None,
     ) -> dict[str, Any]:
         """视觉通道：截图 + 坐标上下文，交给调用方的多模态模型。
 
@@ -617,6 +701,9 @@ class ComputerUse:
         模型拿到的坐标应当是**全局逻辑坐标**（与 list_windows 的 bounds 同系），
         这样无需理解 Retina 缩放；如果模型更习惯按图片像素给（0~pixel_width），
         传 pixel=true 再由本服务换算。
+
+        ``max_dimension`` 限制截图长边：视觉通道一次传一张图走上下文，
+        面积翻四倍就是 token 翻四倍，而降采样后 bounds/scale 仍能精确换算。
         """
         if window_id is None:
             raise ComputerUseError(
@@ -624,7 +711,9 @@ class ComputerUse:
                 "视觉通道需要 window_id",
                 "先 list_windows 拿到 window_id；只给 pid 无法截图",
             )
-        cap = vision_capture.capture_window(window_id, self.screenshot_dir)
+        cap = vision_capture.capture_window(
+            window_id, self.screenshot_dir, max_dimension=max_dimension
+        )
         ok, note = vision_capture.verify_scale(cap)
         win = cap.window
 
@@ -666,8 +755,12 @@ class ComputerUse:
             ),
         }
 
-    def screenshot(self, window_id: int, fmt: str = "png") -> dict[str, Any]:
-        cap = vision_capture.capture_window(window_id, self.screenshot_dir, fmt)
+    def screenshot(
+        self, window_id: int, fmt: str = "png", max_dimension: int | None = None
+    ) -> dict[str, Any]:
+        cap = vision_capture.capture_window(
+            window_id, self.screenshot_dir, fmt, max_dimension=max_dimension
+        )
         ok, note = vision_capture.verify_scale(cap)
         return {**cap.to_dict(), "scale_check": {"ok": ok, "note": note}}
 
@@ -678,6 +771,7 @@ class ComputerUse:
         window_id: int,
         points: list[dict[str, Any]],
         pixel: bool = False,
+        max_dimension: int | None = None,
     ) -> dict[str, Any]:
         """把模型看图后给出的坐标登记成可操作元素，返回 v* 编号。
 
@@ -686,6 +780,9 @@ class ComputerUse:
 
         `pixel=True` 表示坐标是按截图像素给的（原点窗口左上），此时先换算成
         全局逻辑坐标。两种坐标系混用是最常见的失控点，所以做成显式开关而不是猜。
+
+        ``max_dimension`` 必须与当初看图时用的档位一致：scale 是由输出图宽反推的，
+        看图给了 1280、这里重拍成 3360，同一像素坐标就会偏三倍。
         """
         if not points:
             raise ComputerUseError(ErrorCode.UNRESOLVABLE, "points 不能为空")
@@ -694,7 +791,9 @@ class ComputerUse:
         cap = None
         if pixel:
             # 需要 scale：顺手截一张图，保证换算系数与模型刚看的那张一致
-            cap = vision_capture.capture_window(window_id, self.screenshot_dir)
+            cap = vision_capture.capture_window(
+                window_id, self.screenshot_dir, max_dimension=max_dimension
+            )
 
         specs: list[tuple[str, Role, str, Rect, float]] = []
         ids: list[str] = []
@@ -882,15 +981,29 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
 
     @app.tool()
     def get_ui_tree(pid: int | None = None, window_id: int | None = None,
-                    force_vision: bool = False):
+                    force_vision: bool = False,
+                    max_dimension: int | None = None,
+                    query: str | None = None):
         """采集窗口的压缩无障碍树，返回带 e 编号的节点。超过 30s 需重新获取。
 
         只传 pid 时会自动定位该应用最靠前的窗口；想指定窗口请传 window_id。
 
         返回顺序：AX 通道为 [元数据]；视觉兜底为 **[图片, 元数据]**——截图真的
         随结果返回，模型不需要再单独调 screenshot 才能看图。
+
+        query 在输出侧筛选：只保留命中节点与它们的祖先链，编号不变。
+        大小写无关的子串匹配，支持自由词与字段限定，可混用（AND）：
+          query="保存"                     在所有文本/角色名里找"保存"
+          query="role=button label=保存"   角色是按钮且标题含"保存"
+          query="textfield"               所有输入框（role 同时比对 AXTextField 这类原名）
+        它省的是上下文 token，不是采集时间；命中数看返回的 query.matched。
+        知道要找什么时就应该传，尤其对上千节点的界面。
+
+        max_dimension 只影响视觉通道（语义树不产生图像）：限制截图长边像素，
+        常用 1280 / 1600，0 表示用设备原始像素。降采样后返回的 scale 已按输出图
+        反推，仍按 global_logical + pixel/scale 换算即可。
         """
-        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision)
+        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision, max_dimension, query)
         img = out.get("image_path") if isinstance(out, dict) else None
         if not img:
             return out
@@ -937,18 +1050,23 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
                             allow_risky, verify, quiet)
 
     @app.tool()
-    def screenshot(window_id: int, fmt: str = "png"):
+    def screenshot(window_id: int, fmt: str = "png", max_dimension: int | None = None):
         """截取单个窗口**并直接返回图像内容**，供多模态模型查看。
 
         返回顺序：[图片, 元数据]。元数据含窗口逻辑 bounds、像素尺寸、scale，
         模型据此把"图上看到的位置"换算成全局逻辑坐标后传给 register_points。
+
+        max_dimension 限制截图长边像素（常用 1280 / 1600，0 = 原始像素）。
+        scale 由输出图宽反推，降采样后按 pixel / scale 换算仍准确；
+        若元数据里 max_dimension_applied=false，说明这条平台路径无法缩放，
+        请按返回的 pixel_size 换算。
 
         fmt 只接受 png / jpeg / jpg / tiff。tiff 会被推断成 application/octet-stream，
         模型看不到图，仅适合本地留存。
         """
         from mcp.server.mcpserver import Image
 
-        meta = wrap(cu.screenshot)(window_id, fmt)
+        meta = wrap(cu.screenshot)(window_id, fmt, max_dimension)
         if isinstance(meta, dict) and "error" in meta:
             return meta
         return [Image(path=Path(meta["path"])), meta]
@@ -965,13 +1083,16 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         return wrap(cu.wait_change)(pid, window_id, timeout, notifications)
 
     @app.tool()
-    def register_points(window_id: int, points: list[dict], pixel: bool = False) -> dict:
+    def register_points(window_id: int, points: list[dict], pixel: bool = False,
+                        max_dimension: int | None = None) -> dict:
         """登记模型看图得到的坐标，返回可 act 的 v* 编号。
 
         points 每项：{"x":,"y":,"role":"button|textfield|text|icon|...","label":,"width":,"height":}。
         pixel=True 表示 x/y 是按截图像素给的（原点窗口左上），服务端换算成逻辑坐标。
+        pixel=True 时 max_dimension 必须与当初看图那一档一致，否则 scale 对不上、
+        点偏的距离与缩放比同倍数。
         """
-        return wrap(cu.register_points)(window_id, points, pixel)
+        return wrap(cu.register_points)(window_id, points, pixel, max_dimension)
 
     return app
 

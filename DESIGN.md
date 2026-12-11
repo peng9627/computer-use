@@ -170,6 +170,30 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
   也必须走 ``app_element()``，自己调 ``AXUIElementCreateApplication`` 就拿不到超时，
   卡死应用时会在「登记订阅」这一步无限阻塞
 
+### 5.2.2 定向查询：只裁输出，不裁采集
+
+树动辄几百节点，模型其实只关心「那个叫保存的按钮在哪」。`get_ui_tree(query=...)`
+把这一步下推到服务端，**省的是上下文 token，不是采集耗时**——这是刻意取舍，原因在下面。
+
+语法：自由词（多个即 AND）+ 字段限定 `role=/label=/value=/id=/subrole=`，值可加 `"` `'` `[` `(`
+包裹以容纳空格；大小写无关子串匹配，**不支持正则**（避免调用方给出一条灾难性回溯的表达式）。
+
+裁剪规则：保留命中节点及其完整祖先链（否则 `e12` 会指向一棵没有路径的孤儿），
+以及命中节点自身命中的子节点。三条必须做对的地方：
+
+1. **编号原样保留，绝不重新编号**。`e*` 是句柄，重排会让调用方手里的旧号静默指到别的元素
+2. **`node_count` 保留全量**。它是判断「树有多大 / 该不该转向视觉」的唯一依据，不能被裁剪结果改写
+3. **0 命中要显式说明**，附一条 `note` 指路（放宽词、去看 `channel`、或改 `force_vision`），
+   而不是返回一棵空树让调用方自己猜
+
+**为什么不在采集期按 query 剪枝**：`_Builder.select` 会把表格 `AXCell`/`AXRow` 的子节点文本
+折叠成 label，采集期无法判断「这棵子树里有没有命中」，按角色预剪会静默吞掉命中项。
+（能预剪的只有 `_STOP_SUBTREE_ROLES` 那类「结论与子树无关」的角色，见 5.2.1。）
+
+四通道行为不同：AX / UIA 递归裁剪共用一套；CDP 在 `_flatten` 后是**扁平列表**，
+祖先链概念不存在，只做一层筛选；视觉通道根本没有树，`query` 无法生效，
+结果里写 `query_ignored` 说明，不静默忽略。
+
 ### 5.3 定位优先级
 
 `AXIdentifier` 精确 > `AXTitle` 精确 > `role + title` > `role + 序号`。
@@ -382,6 +406,13 @@ flowchart LR
 单次最多删 20 个（避免在巨大缓存目录里变成长时间遍历），**只删自己产生的 `win*` 文件**——
 `out_dir` 可能被指向公共目录，不能去删别人的文件。
 
+TTL 单独用不够：连续看图的会话里每张图都是「刚刚生成」，600 秒内能攒上百张 Retina 原图。
+所以再加一条**硬水位 `SHOT_MAX_FILES = 200`**：超了就按 mtime 从旧到新删，与 TTL 共用同一个
+单次批量上限。两条实现约束：
+
+1. **全目录扫描，不看前 N 个**。`iterdir` 顺序由文件系统决定，只看头部会让最老的一批永远轮不到被删
+2. **按 mtime 排序再删**，水位清理要的是「最旧优先」，目录顺序不代表年龄
+
 ## 7. 浏览器页面通道（CDP）
 
 Chrome 的网页内容在 AX 树里表现为单个 `AXWebArea`（Windows 上是一个 `Document` 节点），
@@ -480,7 +511,7 @@ flowchart TD
 |---|---|---|
 | `permissions` | 无 | 辅助功能 / 屏幕录制授权状态 |
 | `list_windows` | `include_offscreen?` | `window_id / pid / app / title / bounds` |
-| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?` | 压缩树 + `channel` + `truncated` + `guidance`；视觉降级时为 `[Image, 元数据]` |
+| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?`、`query?` | 压缩树 + `channel` + `truncated` + `guidance`；视觉降级时为 `[Image, 元数据]` |
 | `act` | `element_id`、`action`、`value?`、`allow_risky?`、`verify?`、`quiet?` | 结果 + 通道 + `degraded` + `injected_point` + `change` |
 | `screenshot` | `window_id`、`fmt?` | 路径 + 逻辑 bounds + `scale_check` |
 | `wait_change` | `pid?`、`window_id?`、`timeout?`、`notifications?` | `registered / timed_out / count / changes` |
@@ -598,7 +629,7 @@ computer-use/
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
 | vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，484 项单测通过（共 489 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支） |
+| resolver / dispatcher | 已实现，532 项单测通过（共 537 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、截图硬水位） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |
@@ -607,7 +638,7 @@ computer-use/
 | 可配置危险清单（`policy`） | 已实现，真机验证（配置文件 `words` / `allow` 生效，`sender` 不误伤） |
 | 多屏混合 DPI（`screens`） | 已实现；单屏真机验证，负 origin / 混合 scale 仅单测 |
 | 审计日志（`audit`） | 已实现；写入/脱敏/轮转/只读容错单测，真机验证写入。覆盖 dispatcher 与 CDP 两条路径（attempt / done / blocked / error），含「句柄过期」这类到不了 dispatcher 的拦截 |
-| 截图缓存清理（`prune_shots`） | 已实现；TTL 与批量上限单测，真机验证删除 3 个旧图、不碰外部文件 |
+| 截图缓存清理（`prune_shots`） | 已实现；TTL、硬水位（按 mtime 删最旧）、单次批量上限、不碰外部文件均有单测，真机验证删除 3 个旧图 |
 | 安静模式（`quiet`） | 已实现，真机验证（后台 click/type_text/key_press 全拒且前台未变；press 降级拒绝保留原动作名） |
 | Windows 语义通道（`uia`） | 已实现，真机验证（计算器：`get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `8+8=16`，全程不动前台）。与 AX 并列、只共享 `TreeSnapshot`：AX 是逐属性 IPC 递归，UIA 是一次性取子树再内存重整，裁剪策略不能共用 |
 

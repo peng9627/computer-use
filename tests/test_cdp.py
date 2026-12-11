@@ -479,7 +479,7 @@ def test_non_browser_pid_never_probes_cdp(server, monkeypatch):
     # 走到视觉降级即证明没探 CDP（截图同样用替身）
     fake = _FakeCap()
     monkeypatch.setattr(srv.vision_capture, "capture_window",
-                        lambda wid, d, fmt="png": fake)
+                        lambda wid, d, **kw: fake)
     monkeypatch.setattr(srv.vision_capture, "verify_scale", lambda cap: (True, "ok"))
     out = server.get_ui_tree(window_id=9)
     assert out["degraded_reason"] == str(ErrorCode.PERMISSION_DENIED)

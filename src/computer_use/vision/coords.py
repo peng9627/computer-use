@@ -16,6 +16,29 @@ from ..types import ActionResult, ComputerUseError, ErrorCode, Point, Target
 #: 默认点击间隔（下行 → 上行），过短可能被应用忽略
 CLICK_GAP_SEC = 0.03
 
+# 注入侧的固定延时。全部提成命名常量，理由只有两个：
+# 一是这些数值散在十几处时，改一个忘另一个就会让「点击忽灵忽不灵」；
+# 二是排障时需要能一眼看到「这次注入到底等了多少」。
+# 数值与历史行为完全一致，**改它们会改变真机行为**，不是纯重构。
+
+#: 指针移到目标后、按下之前的稳定期。部分应用要用当前指针位置初始化
+#: 点击/拖拽会话，按下事件里自带的坐标反而被忽略。
+PRE_CLICK_SETTLE_SEC = 0.01
+PRE_DRAG_SETTLE_SEC = 0.02
+PRE_SCROLL_SETTLE_SEC = 0.02
+
+#: 滚轮逐格发送时的间隔。一次性大位移会被应用的阻尼/弹性吃掉。
+SCROLL_TICK_GAP_SEC = 0.012
+
+#: 组合键/按键序列结束后的稳定期：让宿主把这一串当成一次输入处理完。
+KEY_GAP_SEC = 0.02
+
+#: Windows Unicode 逐字注入的间隔。0 会让输入法/搜索框丢字符。
+TYPE_CHUNK_GAP_SEC = 0.01
+
+#: 写入剪贴板后到发 Cmd+V 之间的间隔。太快会粘出上一条内容。
+PASTE_SETTLE_SEC = 0.03
+
 
 def _Quartz():
     from .. import platform as plat
@@ -103,7 +126,7 @@ def _mac_drag(start: Point, end: Point, button: str = "left") -> None:
     # 先把指针移到起点：按下事件理论上会自己带坐标，但指针不在那里时
     # 部分应用会用「当前指针位置」而不是事件坐标来初始化拖拽会话。
     move(start)
-    time.sleep(0.02)
+    time.sleep(PRE_DRAG_SETTLE_SEC)
 
     evt = Q.CGEventCreateMouseEvent(None, down, (start.x, start.y), btn)
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
@@ -294,7 +317,7 @@ def _win_move(point: Point) -> None:
 
 def _win_click(point: Point, button: str = "left", double: bool = False) -> None:
     _win_move(point)
-    time.sleep(0.01)
+    time.sleep(PRE_CLICK_SETTLE_SEC)
     down, up = (
         (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
         if button == "left"
@@ -310,7 +333,7 @@ def _win_click(point: Point, button: str = "left", double: bool = False) -> None
 def _win_drag(start: Point, end: Point, button: str = "left") -> None:
     """与 mac 版同样的约束：先小幅移动，中间用带按键状态的移动，终点抬起。"""
     _win_move(start)
-    time.sleep(0.02)
+    time.sleep(PRE_DRAG_SETTLE_SEC)
     down, up = (
         (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
         if button == "left"
@@ -350,14 +373,14 @@ def _key_input(vk: int, scan: int = 0, flags: int = 0, unicode_char: int = 0) ->
 def _win_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
     """滚轮：正 dy = 向下；Windows 约定正 delta = 向上，所以取反。"""
     _win_move(point)
-    time.sleep(0.02)
+    time.sleep(PRE_SCROLL_SETTLE_SEC)
     ticks = max(1, lines)
     for _ in range(ticks):
         if dy:
             _send(_mouse_input(point.x, point.y, _MOUSEEVENTF_WHEEL, -dy * _WHEEL_DELTA))
         if dx:
             _send(_mouse_input(point.x, point.y, _MOUSEEVENTF_HWHEEL, dx * _WHEEL_DELTA))
-        time.sleep(0.012)
+        time.sleep(SCROLL_TICK_GAP_SEC)
 
 
 #: 仅供 Windows 使用的 VK 码表（与 mac 的硬件键码无关，不能混用）。
@@ -456,7 +479,7 @@ def _win_key_combo(keys: list[str], mods: list[str]) -> None:
         for vk in reversed(mod_vks):
             events.append(_key_input(vk, flags=_KEYEVENTF_KEYUP))
     _send(*events)
-    time.sleep(0.02)
+    time.sleep(KEY_GAP_SEC)
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +594,7 @@ def _win_type_text(text: str) -> None:
             events.append(_key_input(0, unicode_char=code))
             events.append(_key_input(0, unicode_char=code, flags=_KEYEVENTF_KEYUP))
         _send(*events)
-        time.sleep(0.01)
+        time.sleep(TYPE_CHUNK_GAP_SEC)
 
 
 def _surrogates(code: int) -> tuple[int, int]:
@@ -637,7 +660,7 @@ def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
     """
     Q = _Quartz()
     move(point)
-    time.sleep(0.02)
+    time.sleep(PRE_SCROLL_SETTLE_SEC)
 
     ticks = max(1, lines)
     ndy, ndx = dy * _NATIVE_SIGN, dx * _NATIVE_SIGN
@@ -645,7 +668,7 @@ def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
         phase = "began" if i == 0 else "changed"
         evt = _make_scroll_event(Q, ndy, ndx, phase)
         Q.CGEventPost(Q.kCGHIDEventTap, evt)
-        time.sleep(0.012)
+        time.sleep(SCROLL_TICK_GAP_SEC)
     # 结束相位用 delta=0，只负责闭合这次手势
     evt = _make_scroll_event(Q, 0, 0, "ended")
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
@@ -716,7 +739,7 @@ def _mac_type_text(text: str) -> None:
 
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
-        time.sleep(0.03)
+        time.sleep(PASTE_SETTLE_SEC)
         _mac_key_combo(Q, ["v"], flags="cmd")
     finally:
         _restore_pasteboard(snapshot)
@@ -947,7 +970,7 @@ def _mac_key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> 
         # 即便中途 CGEventPost 抛异常，也要把修饰键放开，否则键盘会卡在组合键状态
         for m in reversed(mod_codes):
             _post(m, False)
-    time.sleep(0.02)
+    time.sleep(KEY_GAP_SEC)
 
 
 #: 语义动作在坐标通道上的等价实现（只声明真正有意义的）。

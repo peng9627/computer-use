@@ -184,7 +184,15 @@ def _build_full_offline(monkeypatch, el):
     from computer_use.ax import provider
 
     monkeypatch.setattr(provider, "get_attr", lambda e, attr: e.attrs.get(attr))
+    # 离线替身不是真的 AXUIElement，批量读必然不可用；显式关掉它，
+    # 让 _a 回退到上面这个字典替身（与真机上的降级路径一致）。
+    monkeypatch.setattr(provider, "get_attrs", lambda e, attrs: None)
     monkeypatch.setattr(provider._Builder, "_read_bounds", lambda self, e: None)
+    # 动作列表必须走 AXUIElementCopyActionNames（AXActionNames 作为属性读不到），
+    # 离线替身直接把这个专用查询映射回字典里的同名项。
+    monkeypatch.setattr(
+        provider, "actions_of", lambda e: tuple(e.attrs.get("AXActionNames") or ())
+    )
     return provider._Builder().build_full(el)
 
 

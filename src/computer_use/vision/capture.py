@@ -17,9 +17,20 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..types import ComputerUseError, ErrorCode, Point, Rect, WindowInfo
 from ..windows import get_window
+
+
+def pixel_to_logical(bounds: Rect, scale: float, px: float, py: float) -> Point:
+    """窗口内像素 → 全局逻辑点。``Capture.pixel_to_logical`` 的唯一实现。
+
+    单独抽成函数是为了让「只拿到窗口与 scale、没有截图对象」的路径
+    （``register_points(pixel=True, scale=...)``）复用同一份换算，
+    避免两份除法各自漂移——坐标差 0.5pt 就足以点错相邻控件。
+    """
+    return Point(x=bounds.x + px / scale, y=bounds.y + py / scale)
 
 
 @dataclass
@@ -28,12 +39,23 @@ class Capture:
 
     path: Path
     window: WindowInfo
-    #: 物理像素宽度
+    #: 输出图的像素宽度（若降采样过，这是降采样后的值）
     pixel_width: int
     pixel_height: int
-    #: 物理像素 / 逻辑点
+    #: 输出图像素 / 逻辑点。**永远由实际文件宽反推**，因此降采样后自动变小，
+    #: 换算公式 ``global = origin + pixel / scale`` 对模型看到的那张图恒成立。
     scale: float
     elapsed_ms: float = 0.0
+    #: 降采样前的物理像素尺寸。未降采样时与 ``pixel_width/height`` 相同。
+    #: 分开放是因为两者语义不同：``scale`` 服务于坐标换算，
+    #: ``native_scale`` 才是设备倍率（判断 Retina / 跨屏一致性用它）。
+    native_width: int = 0
+    native_height: int = 0
+    #: 调用方请求的尺寸上限；0 表示没提这个要求。
+    #: 实际是否缩下来了由 ``downscaled`` 判断——两者不等说明这条降采样规则
+    #: 在这条路径上做不到（例如 Windows 的 GDI 路径），此时必须如实告诉调用方，
+    #: 而不是让它以为参数生效了、白白按缩小后的坐标去换算。
+    max_dimension: int = 0
 
     #: 截图原点是窗口左上角（CGWindowID 模式），因此逻辑偏差为零。
     #: 若改用区域截图模式，需在此记录区域 origin。
@@ -42,10 +64,7 @@ class Capture:
 
     def pixel_to_logical(self, px: float, py: float) -> Point:
         """窗口内像素坐标 → 全局逻辑坐标。"""
-        return Point(
-            x=self.window.bounds.x + px / self.scale,
-            y=self.window.bounds.y + py / self.scale,
-        )
+        return pixel_to_logical(self.window.bounds, self.scale, px, py)
 
     def logical_to_pixel(self, x: float, y: float) -> Point:
         return Point(
@@ -53,14 +72,54 @@ class Capture:
             y=(y - self.window.bounds.y) * self.scale,
         )
 
+    @property
+    def downscaled(self) -> bool:
+        return self.native_width > 0 and self.native_width != self.pixel_width
+
+    @property
+    def native_scale(self) -> float:
+        """设备倍率（像素/点）。降采样后仍报告真实设备倍率。"""
+        if self.native_width and self.window.bounds.width > 0:
+            return self.native_width / self.window.bounds.width
+        return self.scale
+
+    @property
+    def max_dimension_applied(self) -> bool:
+        """请求的尺寸约束是否真的成立（不是「有没有缩放」，而是「长边够不够小」）。
+
+        两者分开是因为「窗口本来就只有 800 宽、要求 ≤1280」时没有缩放但约束成立，
+        而「Windows GDI 路径无法缩放、原图 3360 宽」时约束不成立。
+        调用方只需要后者被明确告知。
+        """
+        if not self.max_dimension:
+            return True
+        return max(self.pixel_width, self.pixel_height) <= self.max_dimension
+
     def to_dict(self) -> dict:
-        return {
+        d: dict[str, Any] = {
             "path": str(self.path),
             "window_id": self.window.window_id,
             "bounds": self.window.bounds.to_dict(),
             "pixel_size": {"width": self.pixel_width, "height": self.pixel_height},
             "scale": round(self.scale, 4),
         }
+        # 只有真的动过尺寸才多说两句：默认档位下输出与旧版逐字节相同。
+        if self.downscaled:
+            d["native_pixel_size"] = {
+                "width": self.native_width,
+                "height": self.native_height,
+            }
+            d["native_scale"] = round(self.native_scale, 4)
+        if self.max_dimension:
+            d["max_dimension"] = self.max_dimension
+            d["max_dimension_applied"] = self.max_dimension_applied
+            if not self.max_dimension_applied:
+                # 不静默：调用方按「图最多 1280」估算了坐标，实际拿到的却是原图。
+                d["max_dimension_note"] = (
+                    "这条截图路径无法缩放（Windows GDI 位图、或 macOS 回退到 "
+                    "screencapture 子进程）；pixel_size 仍是原始像素，请按它换算。"
+                )
+        return d
 
 
 def _png_size(path: Path) -> tuple[int, int]:
@@ -169,33 +228,113 @@ SHOT_TTL_SEC = 600.0
 #: 变成一次长时间目录遍历；每张新图只清一小批，累积效果一样。
 SHOT_PRUNE_BATCH = 20
 
+#: 目录里最多保留多少张本报的截图（不看 TTL 的硬水位）。
+#: TTL 单独用不够：看图的会话是连绫的，每张都“刚刚生成”，600 秒内可以
+#: 积累上百张 Retina 原图（单张 2~20MB）。到水位就按 mtime 从旧到新删，
+#: 保证目录大小有上限。200 张对应一般会话的 20 次截图 × 几次重拍。
+SHOT_MAX_FILES = 200
 
-def prune_shots(out_dir: Path | None, ttl: float = SHOT_TTL_SEC) -> int:
-    """删掉 ``out_dir`` 里超过 TTL 的截图，返回删除数量。
+
+def prune_shots(
+    out_dir: Path | None, ttl: float = SHOT_TTL_SEC, max_files: int = SHOT_MAX_FILES
+) -> int:
+    """删掉 ``out_dir`` 里过期或超水位的截图，返回删除数量。
 
     只处理本模块自己产生的文件名（``win<id>_<ms>.<ext>``）：
     如果调用方把 out_dir 指向了一个公共目录，不能去删别人的文件。
+
+    两个必须做对的地方：
+
+    * **全目录扫描而不是只看前 N 个**。``iterdir`` 顺序是文件系统的任意顺序，
+      只看头部会让某一批文件永远轮不到被删（长会话里就是那些最老的）。
+    * **按 mtime 排序后再删**。水位清理要求「从最旧的开始」，
+      而目录顺序不代表年龄。
     """
     if out_dir is None:
         return 0
     cutoff = time.time() - ttl
     removed = 0
     try:
-        entries = list(out_dir.iterdir())
+        entries = [f for f in out_dir.iterdir() if f.is_file() and f.name.startswith("win")]
     except (OSError, FileNotFoundError):
         return 0
-    for f in entries[:SHOT_PRUNE_BATCH * 5]:
-        if removed >= SHOT_PRUNE_BATCH:
-            break
-        if not f.is_file() or not f.name.startswith("win"):
-            continue
+
+    aged: list[tuple[float, Path]] = []
+    for f in entries:
         try:
-            if f.stat().st_mtime < cutoff:
+            aged.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+
+    for mtime, f in aged:
+        if removed >= SHOT_PRUNE_BATCH:
+            return removed
+        if mtime < cutoff:
+            try:
                 f.unlink()
                 removed += 1
+            except OSError:
+                continue
+
+    # TTL 没清够（会话密集且都在 10 分钟内）就按水位删最旧的。
+    # 重新数一次是因为上面可能已经删掉一批。
+    alive = sorted(
+        ((m, f) for m, f in aged if _exists(f)), key=lambda x: x[0]
+    )
+    for _mtime, f in alive[: max(0, len(alive) - max_files)]:
+        if removed >= SHOT_PRUNE_BATCH:
+            break
+        try:
+            f.unlink()
+            removed += 1
         except OSError:
             continue
     return removed
+
+
+def _exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+#: 截图尺寸上限的默认档位（像素）。0 = 不降采样，保持设备原始像素。
+#:
+#: 为什么不设默认值：降采样是**减法**，省带宽与 token 的同时会砍掉细节。
+#: 实测 3360x2050 降到 1280 后小字仍然可读，但对密集表格/IDE 这类界面，
+#: 分辨率就是定位精度。默认关闭，把选择权放在调用方，比悄悄改所有老行为安全。
+DEFAULT_MAX_DIMENSION = 0
+
+#: 上限档位的合法区间。低于下限的图连按钮都糊成一团，等于把失败伪装成成功。
+MIN_MAX_DIMENSION = 64
+
+
+def normalize_max_dimension(value: int | None) -> int:
+    """校验尺寸上限。0/None = 关闭；其余必须是 ≥64 的整数。
+
+    拒绝负数与 0 附近的小值，而不是「钳到最小值」：调用方传 32 时想要的是
+    一张能看清控件的图，静默给 64 会让它以为参数生效了。
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):  # bool 是 int 的子类，必须显式拦掉
+        raise ComputerUseError(ErrorCode.UNRESOLVABLE, f"max_dimension 不是布尔值：{value!r}")
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as e:
+        raise ComputerUseError(
+            ErrorCode.UNRESOLVABLE, f"max_dimension 必须是整数：{value!r}"
+        ) from e
+    if limit == 0:
+        return 0
+    if limit < MIN_MAX_DIMENSION:
+        raise ComputerUseError(
+            ErrorCode.UNRESOLVABLE,
+            f"max_dimension={limit} 太小，图像会糊到无法定位",
+            f"取 ≥{MIN_MAX_DIMENSION}；常用的档位是 1280 / 1600，0 表示不降采样",
+        )
+    return limit
 
 
 #: screencapture 实际支持的输出格式（``-t`` 取值）。
@@ -287,19 +426,28 @@ def capture_window(
     window_id: int,
     out_dir: Path | None = None,
     fmt: str = "png",
+    max_dimension: int | None = None,
 ) -> Capture:
     """按窗口 ID 截图。
 
     使用 -l 参数只截该窗口，截图内容不含桌面其他部分，
     因此像素原点即窗口左上角，换算最直接。
+
+    ``max_dimension`` 限制输出长边（像素）：给多模态模型看图时，原图动辄
+    3000+ 宽，传输带宽与视觉 token 都按面积走。0/None = 不降采样（默认，
+    输出与旧版逐字节相同）。
     """
     from ..permissions import require_screen_recording
 
+    # 两个参数校验都必须在触碰磁盘/子进程之前：非法 fmt 交给 screencapture
+    # 只让人看到「输出为空」，非法 max_dimension 则会先截一张大图再报错。
     fmt = normalize_format(fmt)
+    limit = normalize_max_dimension(max_dimension)
     require_screen_recording()
 
     win = get_window(window_id)
-    target_dir = out_dir or Path(tempfile.mkdtemp(prefix=TEMP_DIR_PREFIX))
+    # 调用方可能传 str：不归一的话下面的 mkdir 会报「'str' has no attribute mkdir」。
+    target_dir = Path(out_dir) if out_dir is not None else Path(tempfile.mkdtemp(prefix=TEMP_DIR_PREFIX))
     target_dir.mkdir(parents=True, exist_ok=True)
     # 先清理旧图再截新的：长时间运行的会话里这一步防止磁盘被慢慢吃满。
     prune_shots(target_dir)
@@ -309,7 +457,7 @@ def capture_window(
     # 否则 GetWindowDC 会失败。所以目标窗口的枚举也在这段里做完（win 已在上面取）。
     started = time.perf_counter()
     try:
-        _shoot(window_id, fmt, out)
+        native = _shoot(window_id, fmt, out, limit)
         pw, ph = _image_size(out)
         if win.bounds.width <= 0 or win.bounds.height <= 0:
             raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, f"窗口 {window_id} 尺寸异常")
@@ -320,7 +468,10 @@ def capture_window(
         drop_shot(out)
         raise
 
+    # scale 必须由**输出文件**的宽反推：降采样后它还乘了缩放系数，
+    # 用设备倍率会让模型给的像素坐标系统性偏小。
     scale = pw / win.bounds.width
+    nw, nh = native or (pw, ph)
 
     return Capture(
         path=out,
@@ -329,6 +480,9 @@ def capture_window(
         pixel_height=ph,
         scale=scale,
         elapsed_ms=(time.perf_counter() - started) * 1000,
+        native_width=nw,
+        native_height=nh,
+        max_dimension=limit,
     )
 
 
@@ -336,6 +490,19 @@ def capture_window(
 #: 与 ``coords._PLATFORM_OVERRIDE`` 同源：单测用替身替换外部命令时，
 #: 必须能强制走某个平台的实现，否则用例在 Windows 上会被分派到 PrintWindow。
 _PLATFORM_OVERRIDE: str | None = None
+
+#: 关掉 macOS 的 CG 直取快路径，强制回到 ``screencapture`` 子进程。
+#: 单测与排障用：两条路径的像素内容实测一致（缩略图逐像素差异 0.00%），
+#: 但出问题时需要能证明「换回老路径是否就好了」。
+_FORCE_CLI_CAPTURE = False
+
+#: 扩展名 → 系统 UTI。CGImageDestination 要的是 UTI，不是扩展名。
+_MAC_UTI = {
+    "png": "public.png",
+    "jpeg": "public.jpeg",
+    "jpg": "public.jpeg",
+    "tiff": "public.tiff",
+}
 
 
 def _is_win() -> bool:
@@ -346,16 +513,164 @@ def _is_win() -> bool:
     return plat.WINDOWS
 
 
-def _shoot(window_id: int, fmt: str, out: Path) -> None:
-    """按平台截图并校验落盘结果；失败全部转成 ``ComputerUseError``。"""
+def _shoot(window_id: int, fmt: str, out: Path, max_dimension: int = 0) -> tuple[int, int] | None:
+    """按平台截图并校验落盘结果；失败全部转成 ``ComputerUseError``。
+
+    返回值是「降采样前的像素尺寸」，未知时为 ``None``（此时输出尺寸即原始尺寸）。
+    只有 macOS 的 CG 路径知道自己拍到了多大一张图；GDI 与 screencapture 子进程
+    都是先落盘、再读文件，没有额外的信息可报。
+    """
     if _is_win():
         _shoot_win(window_id, fmt, out)
-        return
-    _shoot_mac(window_id, fmt, out)
+        return None
+    return _shoot_mac(window_id, fmt, out, max_dimension)
 
 
-def _shoot_mac(window_id: int, fmt: str, out: Path) -> None:
-    """调 ``screencapture``。"""
+def _shoot_mac(
+    window_id: int, fmt: str, out: Path, max_dimension: int = 0
+) -> tuple[int, int] | None:
+    """按窗口截图：优先 CG 直取，失败再退回 ``screencapture`` 子进程。
+
+    两条路径产出**逐像素相同**的图像（同窗口缩略图比对差异 0.00%），
+    差别只在耗时。实测同一台机器、同一个 1680x1025 窗口：
+
+    * ``screencapture -l``：中位 265ms（进程启动 + 编码 + 落盘）
+    * CG 直取 + CGImageDestination：1x 49ms / 2x 147ms
+
+    最后一行是这里选 2x 的理由：1x 靠 ``kCGWindowImageNominalResolution``
+    拿低分辨率，快 3 倍但 Retina 细节丢一半，视觉模型定位精度会下降。
+    保真优先，速度已经够用。
+
+    尺寸上限只有 CG 路径能做（``screencapture`` 的 ``-R`` 裁区域但不能缩放）。
+    回退到子进程时约束不成立，由 ``Capture.max_dimension_applied`` 如实报出。
+    """
+    if not _FORCE_CLI_CAPTURE:
+        native = _shoot_mac_cg(window_id, fmt, out, max_dimension)
+        if native:
+            return native
+    _shoot_mac_cli(window_id, fmt, out)
+    return None
+
+
+def _shoot_mac_cg(
+    window_id: int, fmt: str, out: Path, max_dimension: int = 0
+) -> tuple[int, int] | None:
+    """用公开 API 的 CGWindowListCreateImage 直取窗口位图并编码落盘。
+
+    返回降采样前的像素尺寸；返回 ``None`` 表示「这条路这次不通」，
+    调用方应退回子进程——**不抛异常**。不通的原因都可以正常回退，
+    不该让调用方看见：
+
+    * 窗口不在屏上（最小化 / 已关闭 / 在别的 Space）→ 返回 None
+    * 老系统没有这个 API → ``ImportError`` / ``AttributeError``
+    * 编码失败（磁盘满、UTI 不支持）→ ``CGImageDestinationFinalize`` 为 False
+
+    注意 ``kCGWindowImageBoundsIgnoreFraming``：不加它会连窗口阴影一起拍，
+    像素尺寸比 ``screencapture -l`` 大一圈，``scale = 像素宽 / 逻辑宽`` 会算错。
+
+    缩放用 ``kCGImageDestinationImageMaxPixelSize`` 而不是自己画一遍：实测
+    3360x2050 → 1280 时，手动重绘 156ms，带这个属性 120ms，体积 384KB → 271KB。
+    CGImage 是惰性的（抓图本身 4ms），真正的开销在 ``AddImage`` 触发的光栅化
+    与编码；只有这个属性能同时减掉两端，重绘反而多付一次绘制。
+    """
+    try:
+        import Quartz
+        from Foundation import NSURL
+    except ImportError:
+        return None
+
+    uti = _MAC_UTI.get(fmt)
+    if uti is None:
+        return None
+
+    try:
+        img = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+    except Exception:
+        return None
+    if img is None:
+        return None
+    if _is_blank(img):
+        # 拿到一张纯色图：多半是权限/受保护窗口。别拿它当成功，
+        # 退回子进程让真正的错误（或真正的内容）浮上来。
+        return None
+
+    native: tuple[int, int] | None = None
+    try:
+        native = (int(Quartz.CGImageGetWidth(img)), int(Quartz.CGImageGetHeight(img)))
+    except Exception:
+        native = None
+
+    props = None
+    if max_dimension and native and max(native) > max_dimension:
+        props = {Quartz.kCGImageDestinationImageMaxPixelSize: int(max_dimension)}
+    elif max_dimension and native is None:
+        # 拿不到原始尺寸时仍然交给 ImageIO 自己约束：它按长边缩小，
+        # 比放弃参数、悄悄输出一张巨图更接近调用方的意图。
+        props = {Quartz.kCGImageDestinationImageMaxPixelSize: int(max_dimension)}
+
+    try:
+        dest = Quartz.CGImageDestinationCreateWithURL(
+            NSURL.fileURLWithPath_(str(out)), uti, 1, None
+        )
+        if dest is None:
+            return None
+        Quartz.CGImageDestinationAddImage(dest, img, props)
+        if not Quartz.CGImageDestinationFinalize(dest):
+            return None
+    except Exception:
+        return None
+    finally:
+        # CGImage 是惰性的，不显式释放时它会一直持有底层 IOSurface；
+        # 长会话里每张图都留一份就是几 GB。
+        del img
+
+    # 与子进程路径同一条验收标准：文件真的落了、且不是空壳。
+    try:
+        if out.stat().st_size < 100:
+            return None
+    except OSError:
+        return None
+    return native
+
+
+def _is_blank(img) -> bool:
+    """图像是否整张同一颜色（即「没有真的拍到内容」）。
+
+    为什么不能只看文件大小：纯黑 3360x2050 的 PNG 有 122KB，体积检查形同虚设。
+    macOS 15 起，对未授权或受保护窗口，``CGWindowListCreateImage`` 会返回
+    **尺寸正确但内容空白**的图而不是 nil —— 不拦就会把黑屏交给模型，
+    而回退逻辑永远不触发（这是 fail-open，比慢危险得多）。
+
+    实测：抽样取 4096 个像素只要 0.08ms，相对编码的 ~150ms 可以忽略。
+    真实窗口在前几个采样点就能出现多种颜色，因此遇到第 2 种颜色立即返回。
+
+    代价：整张纯色的窗口（例如刚开的全白文档）会被判为空白并退回子进程，
+    只是多花一次另启进程的时间，结论不变。
+    """
+    try:
+        import Quartz
+
+        data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
+    except Exception:
+        return False  # 拿不到像素就不做结论，宁可当它有事
+    n = len(data)
+    if n < 4:
+        return True
+    base = bytes(data[0:3])
+    step = max(4, (n // 4096) // 4 * 4) or 4
+    for i in range(step, n - 3, step):
+        if bytes(data[i : i + 3]) != base:
+            return False
+    return True
+
+
+def _shoot_mac_cli(window_id: int, fmt: str, out: Path) -> None:
+    """调 ``screencapture``。快路径不通时的兜底，也是权限报错的唯一来源。"""
     try:
         subprocess.run(
             ["/usr/sbin/screencapture", "-x", "-o", "-l", str(window_id), "-t", fmt, str(out)],
