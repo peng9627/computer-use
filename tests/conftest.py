@@ -14,6 +14,34 @@ import os
 import pytest
 
 from computer_use import audit
+from computer_use import platform as plat_mod
+
+
+@pytest.fixture(autouse=True)
+def _fake_macos_capabilities(monkeypatch):
+    """把平台能力裁决钉在 macOS 上。
+
+    这套单测最初是给 macOS 写的：它们用假的 Quartz / ApplicationServices
+    替换真依赖，验证的是「事件序列、降级链、错误码」这些跨平台契约。
+    但真实的 ``sys.platform`` 在 Windows 上是 win32，于是：
+
+    * ``coords`` / ``capture`` 会分派到 SendInput / PrintWindow，替身一次都收不到事件；
+    * ``platform.require_*`` 会以「平台不支持」提前拦下，根本走不到被测代码。
+
+    这里只替换**能力判定**（能不能做），不替换实现层；用例仍然自己决定
+    用哪个替身。想验证真实的 Windows 分支时，用例可以再用 monkeypatch 覆盖。
+    """
+    monkeypatch.setattr(plat_mod, "WINDOWS", False, raising=False)
+    monkeypatch.setattr(plat_mod, "MACOS", True, raising=False)
+    for cap in ("accessibility", "screenshot", "input", "observer", "window_enum"):
+        monkeypatch.setattr(plat_mod, f"can_{cap}", lambda: True)
+
+    from computer_use import windows
+    from computer_use.vision import capture, coords
+
+    monkeypatch.setattr(coords, "_PLATFORM_OVERRIDE", "mac", raising=False)
+    monkeypatch.setattr(capture, "_PLATFORM_OVERRIDE", "mac", raising=False)
+    monkeypatch.setattr(windows, "_IMPL_OVERRIDE", "mac", raising=False)
 
 
 @pytest.fixture(autouse=True, scope="session")

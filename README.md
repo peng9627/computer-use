@@ -1,6 +1,6 @@
 # computer-use
 
-macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，视觉截图 + 坐标注入为兜底，两条通道共用同一套 `element_id → action` 抽象。
+桌面自动化的 MCP Server，支持 **macOS 与 Windows**。语义树为主路径（macOS 走 Accessibility / AX，Windows 走 UI Automation / UIA），视觉截图 + 坐标注入为兜底，三条通道共用同一套 `element_id → action` 抽象。
 
 设计文档见 [DESIGN.md](./DESIGN.md)。
 
@@ -14,7 +14,8 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 视觉截图 + 坐标换算 | ✅ 真机验证（3360×2050 像素 → scale 2.0，宽高一致；`png` / `jpeg` / `jpg` / `tiff` 四格式的像素尺寸与逻辑尺寸均正确） |
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
-| Resolver / Dispatcher / 四道安全检查 | ✅ 443 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键） |
+| UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 482 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、真机 WPF InvokePattern） |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -91,9 +92,12 @@ OCR 只能给文字，给不出「哪个是按钮、哪个是输入框」，对�
    走完全相同的流程：危险语义拦截 → 窗口边界校验 → 前台窗口校验 → 坐标注入。
 
 ```text
-AX 正常 → 直接返回 AX 树（channel=ax）
-AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded_from=ax, degraded_reason=...）
-两边都不通 → 抛错，提示里同时写明 AX 侧原因与视觉侧原因
+Windows：can_uia() 为真 → 直接返回 UIA 树（channel=uia）
+        UIA 不可用（缺 window_id / 桥接失败 / 桌面无权限） → 降级（channel=vision, degraded_reason=UIA_FAILED）
+
+macOS：AX 正常 → 直接返回 AX 树（channel=ax）
+        AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded_from=ax, degraded_reason=...）
+两边都不通 → 抛错，提示里同时写明语义侧原因与视觉侧原因
 ```
 
 > [!NOTE]
@@ -103,6 +107,29 @@ AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded
 > [!TIP]
 > 坐标默认按**全局逻辑坐标**给（与 `list_windows` 的 bounds 同系，无需理解 Retina 缩放）。
 > 若模型习惯按截图像素给（原点窗口左上），传 `pixel=true` 由服务换算。
+
+## Windows 语义通道（UIA）
+
+Windows 没有 AX，但有 **UI Automation**。它与 AX 同级，不是「视觉通道的补丁」：
+`get_ui_tree` 在 `can_uia()` 为真时直接返回 `channel="uia"` 的树，`e*` 编号可直接
+`act(id, 'press')`，全程纯 IPC——**不产生输入事件，也不要求窗口在前台**。
+
+为什么用 PowerShell 桥接而不是 Python COM：UIAutomation 的 COM 接口没有可 `Dispatch` 的
+CoClass 字符串（pywin32 报「无效的类字符串」），手写 vtable 要维护整套接口定义；
+系统自带的 Windows PowerShell 5.1 已封装 `System.Windows.Automation`，零新增依赖。
+代价是每次动作都要重起一次桥接进程（冷启动 200~400ms），因为 `AutomationElement` 是
+COM 对象，不能跨进程持有。
+
+### 踩到的坑（均已写入单测）
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| 树是扁平的，`e*` 编号全指到第一个控件 | `FindAll(Descendants)` 不返回父子关系 | 改用 `ControlViewWalker` 前序 DFS，每项输出 `depth`；`tree.build` 用 `levels` 列表还层级，`flat` 与输入等长同序 |
+| 复选框、标签页报「元素不支持该模式」 | 只试了 `InvokePattern` | `press` 依次 try Invoke → Toggle → SelectionItem，并在 `detail` 里回报实际命中的模式 |
+| 换语言后按 label 找不到控件 | `label` 是本地化文本（中文「八」/ 英文「Eight」） | 定位键用 `AutomationId`，无 ID 才回退 `Name`；两边都空就报 `STALE_ELEMENT`，不拿 label 顶上（同名控件会点错且不报错） |
+| WinForms 控件整片消失 | 它们暴露为 `ControlType.Pane`，被当成布局容器折叠了 | 只有「既无 AutomationId 又无 Name」的 Pane 才折叠 |
+| UIA 动作失败后报「动作 click 需要前台」 | 降级链把 `press` 换成 `click` 后才过闸门 | 闸门判断前置到换名之前，错误消息保留原动作名 |
+| `json.loads` 报 `Unexpected UTF-8 BOM` | PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM | 读的时候用 `utf-8-sig` |
 
 ## 真实 AX 采集里踩到的坑（已修复，均写入单测）
 
@@ -438,3 +465,6 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - `sips` 采样对受保护内容（视频/DRM）可能挂住，硬超时 8s，超时按 `unknown` 上报
 - 多屏只在单屏真机上验证过；负 origin 与混合 scale 仅单测覆盖
 - 滚动只验证过浏览器长页面与原生可滚视图，未覆盖触控板式惯性动画会反向回弹的应用
+- UIA 每次动作都要重起一次 PowerShell 桥接进程（冷启动 200~400ms）：`AutomationElement` 是 COM 对象，无法跨进程持有，这不是可优化点
+- UIA 采集上限 4000 节点（`truncated` 会置真）；超大列表应先用 `set_value` 设过滤条件再取树
+- UIA 的 `press` 是进程序调用，与真实鼠标点击有差异：不移动光标、不产生 hover/focus 副作用，部分自定义控件只监听鼠标事件时会无视 `InvokePattern`

@@ -27,6 +27,12 @@ A_FOCUSED = "AXFocused"
 
 
 def _AS():
+    from .. import platform as plat
+
+    # 先做能力判定再 import：在 Windows 上 ``import ApplicationServices`` 失败，
+    # 直接把 ImportError 翻成「pip install pyobjc」会让调用方以为装个包就能用，
+    # 而这里根本没有可用的 AX 实现（Windows 的辅助功能是另一套 UIA）。
+    plat.require_accessibility()
     from .provider import _AS as _inner
 
     return _inner()

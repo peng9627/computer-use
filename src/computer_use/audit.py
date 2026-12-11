@@ -23,8 +23,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import paths
+
 #: 审计文件默认位置。与截图缓存同目录，便于一起打包取证。
-_DEFAULT_PATH = Path.home() / ".cache" / "computer-use" / "audit.jsonl"
+#: 每次调用重新解析：环境变量 ``COMPUTER_USE_HOME`` 对测试与多实例隔离生效。
+_DEFAULT_PATH_NAME = "audit.jsonl"
 
 #: 单个文件上限（字节）。超过就轮转成 ``audit.jsonl.1``（覆盖旧的历史）。
 MAX_BYTES = 8 * 1024 * 1024
@@ -55,7 +58,9 @@ def _disabled() -> bool:
 
 def audit_path() -> Path:
     custom = os.environ.get(ENV_PATH)
-    return Path(custom).expanduser() if custom else _DEFAULT_PATH
+    if custom:
+        return Path(custom).expanduser()
+    return paths.home() / _DEFAULT_PATH_NAME
 
 
 def _rotate(path: Path) -> None:

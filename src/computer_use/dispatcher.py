@@ -219,18 +219,18 @@ class Dispatcher:
         degraded_from_ax: bool,
         degrade_note: str | None,
     ) -> ActionResult:
-        # 1) 语义动作优先走 AX
-        #    注意排除「AX 侧没有对应实现」的动作：type_text / key_press / activate
+        # 1) 语义动作优先走语义通道（AX / UIA）
+        #    注意排除「语义通道侧没有对应实现」的动作：type_text / key_press / activate
         #    只能走坐标/键盘通道。早期版本没排除，调用方对 AX 元素直接打字会在
         #    这里被拦下报「动作 type_text 与通道 ax 不匹配」——但元素本身是 AX
         #    只是动作不是语义动作，报错文本给了完全错误的排查方向。
         if action in SEMANTIC_ACTIONS and target.kind == "ax":
             origin = action  # 降级前的动作名，错误/说明文本必须用它
-            # verify 对 AX 语义动作同样有效：set_value / press 也会改界面，
+            # verify 对语义动作同样有效：set_value / press 也会改界面，
             # 而调用方传了 verify=true 却拿到 ``change=None`` 会以为「没变化」，
             # 实际是校验根本没做（早期版本在这里直接 return，静默丢了 verify）。
             baseline = self._take_baseline(window_id, verify)
-            res = self._try_ax(target, action, value)
+            res = self._try_semantic(target, action, value, window_id)
             if res.ok:
                 self._apply_change(res, window_id, baseline, verify)
                 res.elapsed_ms = (time.perf_counter() - started) * 1000
@@ -305,6 +305,28 @@ class Dispatcher:
         )
 
     # ------------------------------------------------------------------
+
+    def _try_semantic(
+        self, target: Target, action: str, value: str | None, window_id: int | None
+    ) -> ActionResult:
+        """按通道分派语义动作。
+
+        AX 与 UIA 是两套完全不同的 IPC：AX 拿 ``AXUIElement`` 引用直接发消息，
+        UIA 每回都要重新起一个 PowerShell 桥接进程、用 AutomationId 重新定位。
+        两者返回值形状一致（都是 ``ActionResult``），所以分叉只在这一层，
+        上面的降级链、闸门、审计全不用改。
+        """
+        if target.channel == "uia":
+            if window_id is None:
+                raise ComputerUseError(
+                    ErrorCode.UNRESOLVABLE,
+                    f"UIA 动作 {action} 需要 window_id 才能定位控件",
+                    "传 window_id（先用 list_windows 取）或重新 get_ui_tree 以重新绑定作用域",
+                )
+            from .uia import actions as uia_actions
+
+            return uia_actions.execute(target, action, value, int(window_id))
+        return self._try_ax(target, action, value)
 
     def _try_ax(self, target: Target, action: str, value: str | None) -> ActionResult:
         from .ax import actions as ax_actions
@@ -400,6 +422,15 @@ class Dispatcher:
         try:
             screen_mod.display_at(point)
         except ComputerUseError as e:
+            if e.code is not ErrorCode.OUT_OF_BOUNDS:
+                # 枚举本身失败（缺 pyobjc、平台不支持）不是「点越界」：
+                # 把它改写成 OUT_OF_BOUNDS 会把一个环境问题伪装成坐标错误，
+                # 调用方会去重取窗口、挪坐标点，而真正缺的是显示器枚举能力。
+                raise ComputerUseError(
+                    e.code,
+                    f"无法校验目标点 ({point.x:.1f}, {point.y:.1f}) 是否在显示器上：{e.message}",
+                    e.hint or "确认当前平台可枚举显示器",
+                ) from e
             raise ComputerUseError(
                 ErrorCode.OUT_OF_BOUNDS,
                 f"目标点 ({point.x:.1f}, {point.y:.1f}) 不在任何显示器上：{e.message}",
@@ -434,6 +465,12 @@ class Dispatcher:
             try:
                 screen_mod.display_at(end)
             except ComputerUseError as e:
+                if e.code is not ErrorCode.OUT_OF_BOUNDS:
+                    raise ComputerUseError(
+                        e.code,
+                        f"无法校验拖拽终点 ({end.x:.1f}, {end.y:.1f}) 是否在显示器上：{e.message}",
+                        e.hint or "确认当前平台可枚举显示器",
+                    ) from e
                 raise ComputerUseError(
                     ErrorCode.OUT_OF_BOUNDS,
                     f"拖拽终点 ({end.x:.1f}, {end.y:.1f}) 不在任何显示器上：{e.message}",

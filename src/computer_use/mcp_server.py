@@ -15,17 +15,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, permissions, screens, windows as win_mod
+from . import audit, paths, permissions, platform as plat, screens, windows as win_mod
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
-from .resolver import Resolver, refresh_ax
+from .resolver import Resolver, refresh_ax, refresh_uia
 from .types import Action, ComputerUseError, ErrorCode, Rect
 from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
 from .vision import multimodal
 
-_DEFAULT_OUT_DIR = Path.home() / ".cache" / "computer-use" / "shots"
+_DEFAULT_OUT_DIR_NAME = "shots"
+
+
+def _default_out_dir() -> Path:
+    return paths.home() / _DEFAULT_OUT_DIR_NAME
 
 #: 元素句柄的有效期。与 ``Resolver`` 的 TTL 保持一致：`e*`/`v*` 由 resolver 判过期，
 #: `c*` 走另外一条路（DOM 句柄不走 resolver），必须在这里单独判——否则
@@ -41,9 +45,13 @@ _CDP_ACTIONS: frozenset[str] = frozenset(
     {"press", "click", "focus", "right_click", "double_click", "scroll", "type_text"}
 )
 
-#: 采集时分配的 ID 形态：e*（AX）/ v*（视觉登记）/ c*（CDP）。
+#: 采集时分配的 ID 形态：e*（AX / UIA）/ v*（视觉登记）/ c*（CDP）。
 #: 用它区分「参数没给全」和「快照过期」——两者都表现为查不到，但修法完全不同。
 _ID_PATTERN = re.compile(r"^[evc]\d+$")
+
+#: 降级来源通道在人读文案里的名字。写成短名而不是「AX 语义通道」：
+#: 它要拼进「{X} 与视觉通道都不可用」，长名会把句子拗口化。
+_CHANNEL_LABEL = {"ax": "AX", "uia": "UIA"}
 
 
 def _looks_like_id(element_id: str) -> bool:
@@ -68,7 +76,8 @@ class ComputerUse:
     def __init__(self, screenshot_dir: Path | None = None) -> None:
         self.resolver = Resolver()
         self.dispatcher = Dispatcher(self.resolver)
-        self.screenshot_dir = screenshot_dir or _DEFAULT_OUT_DIR
+        # 每次构造时重新解析：导入期算成常量会让 ``COMPUTER_USE_HOME`` 改了也不生效。
+        self.screenshot_dir = screenshot_dir or _default_out_dir()
         #: element_id → (pid, window_id)。多窗口应用必须精确绑定窗口：
         #: 同一个 e3 在访达的「下载」窗口和「简介」窗口里指两个不同元素。
         #: 值里的时间戳用于按 TTL 清理，避免长时间运行后只增不减。
@@ -79,6 +88,9 @@ class ComputerUse:
         self._cdp_seq = 0
         #: element_id → CDP 句柄 {port, backend_node_id}。act 时用它走 DOM 层动作
         self._cdp_refs: dict[str, dict[str, Any]] = {}
+        #: 最近一次 UIA 采集失败的原因。只用于填 ``degraded_reason``：
+        #: 让「UIA 不可用」不是凭空出现，错了什么、错在哪一步都能看到。
+        self._uia_reason: str | None = None
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
@@ -159,14 +171,15 @@ class ComputerUse:
         window_id: int | None = None,
         force_vision: bool = False,
     ) -> dict[str, Any]:
-        """采集压缩树。**AX 树优先，视觉兜底**。
+        """采集压缩树。**语义树优先（AX / UIA），视觉兜底**。
 
-        正常路径：AX 树。只有当 AX 不可用（无权限 / 树为空 / 树过瘦）时才自动
-        降级到视觉通道，把截图交给调用方的多模态模型。
-        视觉通道每次都要截图，所以不在 AX 健康时浪费这一次开销。
+        正常路径：macOS 走 AX 树，Windows 走 UIA 树，两者对调用方都是
+        ``channel`` + ``e*`` 编号的同一形状。只有当语义通道不可用（无权限 /
+        树为空 / 桥接进程失败）时才自动降级到视觉通道，把截图交给调用方的
+        多模态模型。视觉通道每次都要截图，所以不在语义树健康时浪费这次开销。
 
-        `force_vision=True` 跳过 AX 直接看画面（用于调试或 AX 明明有树但
-        调用方不信的情况）。
+        ``force_vision=True`` 跳过语义树直接看画面（用于调试，或语义树明明有
+        内容但调用方不信的情况）。
         """
         adopt = False
         if pid is None:
@@ -190,6 +203,30 @@ class ComputerUse:
 
         if force_vision:
             return self._vision_tree(pid, window_id, reason="force_vision")
+
+        # UIA 优先于视觉：Windows 没有 AX 树，但有 UI Automation。
+        # 早于 ``can_accessibility`` 判定——那条路在 Windows 上恒为 False，
+        # 会把这台机器直接钉死在视觉通道上，UIA 永远没机会跑。
+        if plat.can_uia():
+            uia_out = self._try_uia(pid, window_id)
+            if uia_out is not None:
+                return uia_out
+
+        # 平台没有 Accessibility 树时不要先去试探（Windows）：直接走视觉通道，
+        # 并且换个 reason，不要伪装成「AX 树为空」。
+        # 如果 UIA 刚失败过，reason 必须说 UIA 失败而不是「平台没有语义通道」——
+        # 后者会让调用方以为这台机器本来就不支持，不会去查桌面/权限。
+        if not plat.can_accessibility():
+            if self._uia_reason:
+                return self._vision_fallback(
+                    pid, window_id, reason="UIA_FAILED",
+                    ax_hint=f"UI Automation 采集失败：{self._uia_reason}",
+                    degraded_from="uia",
+                )
+            return self._vision_fallback(
+                pid, window_id, reason="PLATFORM_NO_AX",
+                degraded_from="uia" if plat.WINDOWS else "ax",
+            )
 
         # CDP 优先于 AX：网页内容在 AX 里只是单个 AXWebArea，
         # 内部节点拿不到；CDP 能给出与 AX 同构的真实语义树。
@@ -239,9 +276,12 @@ class ComputerUse:
 
     #: 已知会暴露 WebArea 的浏览器。只在这些进程上探测 CDP，
     #: 避免每次 get_ui_tree 都去扫 9222 等端口。
+    #: 后半段是 Windows 的可执行文件名（``windows.py`` 里 ``app`` 取自进程名，
+    #: 不含扩展名且大小写不固定，所以匹配时统一转小写）。
     _BROWSER_APPS = (
         "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser",
         "Safari", "Arc", "Vivaldi", "Firefox",
+        "chrome", "msedge", "brave", "firefox", "vivaldi", "opera", "360se", "qqbrowser",
     )
 
     def _pid_is_browser(self, pid: int) -> bool:
@@ -249,7 +289,8 @@ class ComputerUse:
             wins = win_mod.list_windows_by_pid(pid)
         except ComputerUseError:
             return False
-        return any(w.app in self._BROWSER_APPS for w in wins)
+        known = {name.lower() for name in self._BROWSER_APPS}
+        return any(w.app.lower() in known for w in wins)
 
     def _try_cdp(self, window_id: int) -> dict[str, Any] | None:
         """尝试走 CDP。端口不通 / 没有页面 / 采集失败都返回 None（不报错）。
@@ -454,21 +495,66 @@ class ComputerUse:
             "重新调用 get_ui_tree 获取新的 c* 编号",
         )
 
+    # -- UIA 通道 -----------------------------------------------------------
+
+    def _try_uia(self, pid: int, window_id: int | None) -> dict[str, Any] | None:
+        """采集 UIA 树。拿不到就返回 ``None`` 让调用方继续降级。
+
+        为什么把错误吞成 ``None``：UIA 失败的原因很杂（目标窗口在另一张桌面、
+        桥接进程超时、应用不暴露 UIA 树），但它们对调用方只意味着同一件事——
+        这条路走不通。真正的诊断信息写在 ``degraded_reason`` 里，既不让调用方
+        去处理一堆 Windows 专有错误码，也不隐藏原因。
+        """
+        if window_id is None:
+            self._uia_reason = "缺少 window_id，UIA 需要按窗口定位"
+            return None
+        self._uia_reason = None
+        scope = self._infer_scope(pid, window_id)
+        try:
+            snap = refresh_uia(self.resolver, pid, window_id)
+        except ComputerUseError as e:
+            self._uia_reason = f"{e.code}: {e.message}"
+            return None
+        except Exception as e:  # noqa: BLE001 - 桥接进程的异常类型不可穷举
+            self._uia_reason = f"{type(e).__name__}: {e}"
+            return None
+
+        self._bind(scope, snap)
+        out = snap.to_dict()
+        out["window_id"] = window_id
+        out["pid"] = pid
+        out["guidance"] = (
+            "UIA 语义通道：e* 编号可直接 act(id,'press')，走 IPC 不产生输入事件、"
+            "不要求窗口在前台。定位优先 AutomationId；label 是本地化文本仅供参考。"
+            "元素 ID 有 30 秒有效期。"
+        )
+        return out
+
     def _vision_fallback(
-        self, pid: int, window_id: int | None, reason: str, ax_hint: str = "",
+        self,
+        pid: int,
+        window_id: int | None,
+        reason: str,
+        ax_hint: str = "",
+        degraded_from: str = "ax",
     ) -> dict[str, Any]:
-        """AX 不可用时自动落到视觉通道，并在结果里写明为什么降级。"""
+        """语义通道不可用时自动落到视觉通道，并在结果里写明为什么降级。
+
+        ``degraded_from`` 必须跟着实际通道走：UIA 失败却标成 ``ax``，
+        调用方会照着去查辅功能权限，而这条路在 Windows 上根本不存在。
+        """
         try:
             out = self._vision_tree(pid, window_id, reason=reason)
         except ComputerUseError as e:
             # 连截图都不行（无屏幕录制权限 / 没有 window_id）时，才把错误抛给调用方。
             # 提示里要同时说明两条路都不通，否则调用方会以为是参数写错了。
+            label = _CHANNEL_LABEL.get(degraded_from, degraded_from.upper())
             raise ComputerUseError(
                 e.code,
-                f"AX 与视觉通道都不可用：{e.message}",
-                f"AX 侧原因 {reason}；{ax_hint or ''} 视觉侧：{e.hint or ''}".strip(),
+                f"{label} 与视觉通道都不可用：{e.message}",
+                f"{label} 侧原因 {reason}；{ax_hint or ''} 视觉侧：{e.hint or ''}".strip(),
             ) from e
-        out["degraded_from"] = "ax"
+        out["degraded_from"] = degraded_from
         out["degraded_reason"] = reason
         if ax_hint:
             out["ax_hint"] = ax_hint
@@ -706,14 +792,28 @@ class ComputerUse:
 def build_server():  # pragma: no cover - 需要 mcp 依赖
     from mcp.server.mcpserver import MCPServer
 
+    platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"
+    platform_instructions = (
+        "以 Accessibility 树为主路径操作 macOS 界面。"
+        "先调用 list_windows 找到目标窗口，再 get_ui_tree 拿带 e 编号的节点树，"
+        "最后用 act 按 element_id 执行动作。元素 ID 有 30 秒有效期，过期需重新取树。"
+        if plat.MACOS
+        else (
+            "Windows 上的主路径是 UI Automation 语义通道：list_windows 找窗口 → "
+            "get_ui_tree（can_uia() 为真时自动返回 channel=\"uia\" 的节点树）→ "
+            "act 按 e* 编号执行 press / set_value / focus / increment / decrement。"
+            "UIA 动作是纯 IPC，不会把鼠标键盘投进系统事件流，也不要求窗口在前台。"
+            "UIA 采集失败时 get_ui_tree 会自动降级为视觉通道（截图 + 坐标系说明），"
+            "此时用 register_points 登记位置、拿 v* 编号点击/输入。"
+            "浏览器页面优先走 CDP（需开 --remote-debugging-port）。"
+            "元素 ID 有 30 秒有效期，过期需重新取树。"
+        )
+    )
+
     app = MCPServer(
         name="computer-use",
-        title="macOS 桌面自动化",
-        instructions=(
-            "以 Accessibility 树为主路径操作 macOS 界面。"
-            "先调用 list_windows 找到目标窗口，再 get_ui_tree 拿带 e 编号的节点树，"
-            "最后用 act 按 element_id 执行动作。元素 ID 有 30 秒有效期，过期需重新取树。"
-        ),
+        title=platform_title,
+        instructions=platform_instructions,
     )
     cu = ComputerUse()
 

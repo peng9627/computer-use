@@ -1,15 +1,20 @@
 """窗口截图与像素 ↔ 逻辑坐标换算。
 
-核心难点：screencapture 输出物理像素（Retina 下为 2x），
-CGEvent 注入使用逻辑坐标。必须用截图实际宽度反推 scale，
-不能假设固定倍数。
+核心难点：截图是**物理像素**，而坐标注入用的是平台坐标系：
+
+* macOS：screencapture 输出物理像素（Retina 下为 2x），CGEvent 注入用逻辑 point；
+* Windows：PrintWindow 输出物理像素，SendInput 也用物理像素，scale 恒为 1。
+
+两者都不假设固定倍率：一律用截图实际宽度反推 scale。
 """
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,13 +75,46 @@ def _png_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
+def _tiff_size(data: bytes) -> tuple[int, int] | None:
+    """读 TIFF 头里的 ImageWidth(256) / ImageLength(257)。
+
+    Windows 图片与文档打印可能直接给 TIFF，而 Windows 上没有 ImageIO，
+    这里只解析 IFD 找两个尺寸标签，不解码像素。
+    """
+    if len(data) < 8 or data[:2] not in (b"II", b"MM"):
+        return None
+    endian = "<" if data[:2] == b"II" else ">"
+    ifd_off = struct.unpack_from(endian + "I", data, 4)[0]
+    if ifd_off + 2 > len(data):
+        return None
+    count = struct.unpack_from(endian + "H", data, ifd_off)[0]
+    width = height = None
+    for i in range(count):
+        base = ifd_off + 2 + i * 12
+        if base + 12 > len(data):
+            break
+        tag, typ, _n = struct.unpack_from(endian + "HHI", data, base)
+        if typ == 3:  # SHORT
+            value = struct.unpack_from(endian + "H", data, base + 8)[0]
+        elif typ == 4:  # LONG
+            value = struct.unpack_from(endian + "I", data, base + 8)[0]
+        else:
+            continue
+        if tag == 256:
+            width = value
+        elif tag == 257:
+            height = value
+    if width and height:
+        return int(width), int(height)
+    return None
+
+
 def _image_size(path: Path) -> tuple[int, int]:
     """读任意格式图像的像素尺寸。
 
     工具面开放了 ``fmt`` 参数，传 jpeg/tiff 时若仍走 PNG 空头解析会直接报
-    「不是有效 PNG」——文件明明已经生成好了。PNG 优先走零依赖的快路径，
-    其余格式交给系统 ImageIO（``CGImageSourceCopyPropertiesAtIndex`` 只读元数据，
-    不解码整张图，开销很小）。
+    「不是有效 PNG」——文件明明已经生成好了。PNG 与 TIFF 走零依赖的头部解析，
+    其余格式在 macOS 上交给系统 ImageIO（只读元数据，不解码整张图）。
     """
     try:
         return _png_size(path)
@@ -84,19 +122,27 @@ def _image_size(path: Path) -> tuple[int, int]:
         pass
 
     try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise ComputerUseError(ErrorCode.INTERNAL, f"无法读取截图文件：{path}") from e
+    tiff = _tiff_size(data)
+    if tiff is not None:
+        return tiff
+
+    try:
         import Quartz
         from Foundation import NSURL
     except ImportError as e:
         raise ComputerUseError(
-            ErrorCode.INTERNAL, "缺少 pyobjc-framework-Quartz", "pip install pyobjc-framework-Quartz"
+            ErrorCode.INTERNAL,
+            f"无法识别图像格式：{path.name}",
+            "本平台只支持 png / tiff 的尺寸解析，请改用 fmt=png",
         ) from e
 
     url = NSURL.fileURLWithPath_(str(path))
     src = Quartz.CGImageSourceCreateWithURL(url, None)
     if src is None:
-        raise ComputerUseError(
-            ErrorCode.INTERNAL, f"无法识别图像格式：{path}", "检查 screencapture 输出是否为空"
-        )
+        raise ComputerUseError(ErrorCode.INTERNAL, f"无法识别图像格式：{path}", "更换 fmt=png 后重试")
     props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, 0, None) or {}
     width = props.get(Quartz.kCGImagePropertyPixelWidth)
     height = props.get(Quartz.kCGImagePropertyPixelHeight)
@@ -201,8 +247,22 @@ def drop_shot(path: str | Path) -> None:
             pass  # 别人往这个目录里放了东西，删不掉是对的
 
 
+#: 各平台的截图实现真正能产出的格式。
+#: macOS 交给 screencapture 的 ``-t``，四种都行；Windows 用 GDI 取位图后自己编码，
+#: 只实现了 PNG（jpeg/tiff 要引入编码器，BMP 无法作为 MCP Image 返回）。
+WIN_FORMATS: frozenset[str] = frozenset({"png"})
+
+
+def _platform_formats() -> frozenset[str]:
+    return WIN_FORMATS if _is_win() else ALLOWED_FORMATS
+
+
 def normalize_format(fmt: str | None) -> str:
-    """校验并归一化截图格式。非法值直接报错，不做「尽量猜一个」。"""
+    """校验并归一化截图格式。非法值直接报错，不做「尽量猜一个」。
+
+    平台差异在这里就拦下，而不是等到 GDI 位图都取完才发现编不出来：
+    早失败几毫秒，错误也落在离调用方更近的地方。
+    """
     value = (fmt or "png").strip().lower()
     if value not in ALLOWED_FORMATS:
         hint = "可选：png / jpeg / jpg / tiff"
@@ -212,6 +272,13 @@ def normalize_format(fmt: str | None) -> str:
             ErrorCode.UNRESOLVABLE,
             f"不支持的截图格式：{fmt!r}",
             hint,
+        )
+    allowed = _platform_formats()
+    if value not in allowed:
+        raise ComputerUseError(
+            ErrorCode.UNRESOLVABLE,
+            f"当前平台不支持截图格式 {value}",
+            f"改用 {sorted(allowed)[0]}；Windows 走 GDI 取位图后自行编码，未引入 jpeg/tiff 编码器",
         )
     return value
 
@@ -238,6 +305,8 @@ def capture_window(
     prune_shots(target_dir)
     out = target_dir / f"win{window_id}_{int(time.time() * 1000)}.{fmt}"
 
+    # 窗口 ID 是 Win32 HWND，若它是输入桌面上的句柄，必须在那个桌面存活期间截图，
+    # 否则 GetWindowDC 会失败。所以目标窗口的枚举也在这段里做完（win 已在上面取）。
     started = time.perf_counter()
     try:
         _shoot(window_id, fmt, out)
@@ -263,8 +332,30 @@ def capture_window(
     )
 
 
+#: 截图实现的选择：``"win"`` / ``"mac"`` / ``None``（跟随平台）。
+#: 与 ``coords._PLATFORM_OVERRIDE`` 同源：单测用替身替换外部命令时，
+#: 必须能强制走某个平台的实现，否则用例在 Windows 上会被分派到 PrintWindow。
+_PLATFORM_OVERRIDE: str | None = None
+
+
+def _is_win() -> bool:
+    if _PLATFORM_OVERRIDE is not None:
+        return _PLATFORM_OVERRIDE == "win"
+    from .. import platform as plat
+
+    return plat.WINDOWS
+
+
 def _shoot(window_id: int, fmt: str, out: Path) -> None:
-    """调 ``screencapture`` 并校验落盘结果；失败全部转成 ``ComputerUseError``。"""
+    """按平台截图并校验落盘结果；失败全部转成 ``ComputerUseError``。"""
+    if _is_win():
+        _shoot_win(window_id, fmt, out)
+        return
+    _shoot_mac(window_id, fmt, out)
+
+
+def _shoot_mac(window_id: int, fmt: str, out: Path) -> None:
+    """调 ``screencapture``。"""
     try:
         subprocess.run(
             ["/usr/sbin/screencapture", "-x", "-o", "-l", str(window_id), "-t", fmt, str(out)],
@@ -286,6 +377,154 @@ def _shoot(window_id: int, fmt: str, out: Path) -> None:
             ErrorCode.PERMISSION_DENIED,
             "截图输出为空，通常是屏幕录制权限未授予",
             "在「系统设置 → 隐私与安全性 → 屏幕录制」中授权后重启进程",
+        )
+
+
+def _pixel_bgra_to_png(width: int, height: int, bgra: bytes, out: Path) -> None:
+    """BGRA 像素（PrintWindow 的原生布局）→ PNG 文件。
+
+    不引入 Pillow：PNG 的非压缩部分只比「每行加一个 filter 字节」多一个头和一个
+    CRC 块，用 zlib 就能写出几乎所有查看器都认的图。
+    用 filter 类型 2（Up）：相邻行差值通常比原始值熵低，竖直渐变/纯色区域的
+    压缩率明显好于 filter 0，成本只是多一次减法。
+    """
+    stride = width * 4
+    rows = bytearray()
+    prev = bytes(stride)
+    for y in range(height):
+        line = bgra[y * stride : (y + 1) * stride]
+        rows.append(2)  # filter: Up
+        rows.extend((line[i] - prev[i]) & 0xFF for i in range(stride))
+        prev = line
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)  # 8bit RGBA
+    out.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _shoot_win(window_id: int, fmt: str, out: Path) -> None:
+    """Windows 窗口截图：``PrintWindow(PW_RENDERFULLCONTENT)`` → GDI 位图 → PNG。
+
+    为何不用全屏截图后裁切：全屏截图会把窗口上方遮挡的其它窗口一起拍进来，
+    而视觉模型看到的内容和实际点击的对象必须是同一个。
+
+    ``PW_RENDERFULLCONTENT`` 是 Win8.1+ 的旗标，让 DWM 把 DirectComposition
+    渲染的内容（Chrome/Edge、Electron 应用）也画进我们的 DC；缺了它，
+    现代应用的截图会是全黑或只剩标题栏。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    from ..windows import _ensure_dpi_aware, _window_rect
+
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    user32.GetWindowDC.argtypes = [wintypes.HWND]
+    user32.GetWindowDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.PrintWindow.restype = wintypes.BOOL
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+    bounds = _window_rect(window_id)
+    if bounds is None:
+        raise ComputerUseError(
+            ErrorCode.WINDOW_NOT_FOUND, f"窗口 {window_id} 已不存在", "调用 list_windows 重新枚举"
+        )
+    width, height = int(bounds.width), int(bounds.height)
+    # 屏幕 DC 必须先声明为 MM_TEXT 不必要，但必须用 GetDC(0) 作为参照：
+    # 用窗口自身 DC 作为参照会在某些主题下得到 1bpp 位图。
+    screen_dc = user32.GetDC(0)
+    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    old = gdi32.SelectObject(mem_dc, bitmap)
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", ctypes.c_long),
+            ("biHeight", ctypes.c_long),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", ctypes.c_long),
+            ("biYPelsPerMeter", ctypes.c_long),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    try:
+        # PW_RENDERFULLCONTENT = 2
+        if not user32.PrintWindow(wintypes.HWND(window_id), mem_dc, 2):
+            raise ComputerUseError(
+                ErrorCode.INTERNAL,
+                f"PrintWindow 失败（窗口 {window_id}）",
+                "窗口可能已最小化或被系统保护；先调用 activate 让窗口可见再重试",
+            )
+        info = _BITMAPINFOHEADER()
+        info.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.biWidth = width
+        info.biHeight = -height  # 负高 = 自上而下，省一次翻转
+        info.biPlanes = 1
+        info.biBitCount = 32
+        info.biCompression = 0  # BI_RGB
+        buf = ctypes.create_string_buffer(width * height * 4)
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+        lines = gdi32.GetDIBits(
+            mem_dc, bitmap, 0, height, buf, ctypes.byref(info), 0
+        )
+        if lines == 0:
+            raise ComputerUseError(ErrorCode.INTERNAL, "读取截图像素失败", "重试或改用 fmt=png")
+    finally:
+        gdi32.SelectObject(mem_dc, old)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(0, screen_dc)
+
+    data = buf.raw
+    if fmt != "png":
+        # 正常情况下 normalize_format 已经在入口拦掉；留这一层是为了防止
+        # 有人绕过它直接调 _shoot_win，而不是把位图当成 PNG 写出去。
+        raise ComputerUseError(
+            ErrorCode.UNRESOLVABLE,
+            f"Windows 截图不支持 {fmt}，仅支持 png",
+            "改用 fmt=png",
+        )
+    _pixel_bgra_to_png(width, height, data, out)
+
+    if not out.exists() or out.stat().st_size < 100:
+        raise ComputerUseError(
+            ErrorCode.INTERNAL, "截图输出为空", "窗口可能位于另一张桌面或被系统保护"
         )
 
 

@@ -59,22 +59,20 @@ class Change:
 
 
 def _AS():
-    try:
-        import ApplicationServices as AS
-    except ImportError as e:
-        raise ComputerUseError(
-            ErrorCode.INTERNAL,
-            "缺少 pyobjc-framework-ApplicationServices",
-            "pip install pyobjc-framework-ApplicationServices",
-        ) from e
+    from .. import platform as plat
+
+    plat.require_observer()
+    import ApplicationServices as AS
+
     return AS
 
 
 def _CF():
-    try:
-        import CoreFoundation as CF
-    except ImportError as e:
-        raise ComputerUseError(ErrorCode.INTERNAL, "缺少 pyobjc-framework-CoreFoundation") from e
+    from .. import platform as plat
+
+    plat.require_observer()
+    import CoreFoundation as CF
+
     return CF
 
 
@@ -233,6 +231,9 @@ def wait_change(
 
     返回值刻意做成可序列化的 dict，直接给 MCP 调用方用。
     """
+    from .. import platform as plat
+
+    plat.require_observer()
     with Observer(pid, notifications or NOTIFICATIONS) as ob:
         if element is None:
             registered = ob.add_app()

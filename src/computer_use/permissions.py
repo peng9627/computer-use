@@ -1,6 +1,9 @@
-"""TCC 权限探测。
+"""平台权限/能力探测（macOS 的 TCC；Windows 无 TCC）。
 
 必须在主流程开始前显式检查，不要静默降级成"空树"。
+Windows 没有「辅助功能」「屏幕录制」这两道授权关卡，但也没有 AX：
+所以 Windows 的 ``accessibility`` 恒为 False，这是**能力缺失**而非权限拒绝，
+调用方应据此转走视觉通道，而不是提示用户去设置里授权。
 """
 
 from __future__ import annotations
@@ -22,25 +25,46 @@ SCREEN_RECORDING_HINT = (
     "授权后需要完全退出并重启该进程才生效。"
 )
 
+WINDOWS_NO_AX_NOTE = (
+    "Windows 没有 macOS 的 Accessibility 树；本项目暂未实现 UIA。"
+    "请使用视觉通道：get_ui_tree(force_vision=true) → register_points → act。"
+)
+
 
 @dataclass
 class PermissionState:
     accessibility: bool
     screen_recording: bool
+    #: 非 macOS 平台的能力说明；macOS 上为空字符串。
+    note: str = ""
 
     @property
     def ok(self) -> bool:
         return self.accessibility and self.screen_recording
 
-    def to_dict(self) -> dict[str, bool]:
-        return {
+    def to_dict(self) -> dict:
+        from . import platform as plat
+
+        out: dict = {
             "accessibility": self.accessibility,
             "screen_recording": self.screen_recording,
+            "platform": plat.name(),
         }
+        if self.note:
+            out["note"] = self.note
+        return out
 
 
 def check_accessibility() -> bool:
-    """AXIsProcessTrusted 只反映当前进程，且不会弹出授权对话框。"""
+    """是否能用 Accessibility 树。
+
+    ``AXIsProcessTrusted`` 只反映当前进程，且不会弹出授权对话框。
+    Windows 侧恒为 False：不是没授权，而是根本没有这套接口。
+    """
+    from . import platform as plat
+
+    if not plat.MACOS:
+        return False
     try:
         import ApplicationServices as AS
     except ImportError:
@@ -49,11 +73,16 @@ def check_accessibility() -> bool:
 
 
 def check_screen_recording() -> bool:
-    """没有直接 API。用一次极小区域截图，检查是否输出纯黑画面。
+    """是否有截屏能力。
 
-    更可靠的做法是结合 CGPreflightScreenCaptureAccess（macOS 10.15+），
-    这里优先用它，失败再退回截图探测。
+    macOS 没有直接 API：先用 ``CGPreflightScreenCaptureAccess``（10.15+），
+    失败再退回截图探测。Windows 的 PrintWindow 不需要额外授权，只要 GDI 可用。
     """
+    from . import platform as plat
+
+    if plat.WINDOWS:
+        return plat.can_screenshot()
+
     try:
         import Quartz  # noqa: F401
     except ImportError:
@@ -143,25 +172,50 @@ def _has_rich_content(path: Path) -> bool:
 
 
 def require_accessibility() -> None:
-    if not check_accessibility():
+    """要求 AX 可用；不可用时区分「平台不支持」与「未授权」。"""
+    if check_accessibility():
+        return
+    from . import platform as plat
+
+    if not plat.can_accessibility():
         raise ComputerUseError(
-            ErrorCode.PERMISSION_DENIED,
-            "缺少辅助功能权限，无法读取 Accessibility 树或注入事件",
-            ACCESSIBILITY_HINT,
+            ErrorCode.PLATFORM_UNSUPPORTED,
+            f"当前平台（{plat.name()}）无法提供 Accessibility 树",
+            WINDOWS_NO_AX_NOTE,
         )
+    raise ComputerUseError(
+        ErrorCode.PERMISSION_DENIED,
+        "缺少辅助功能权限，无法读取 Accessibility 树或注入事件",
+        ACCESSIBILITY_HINT,
+    )
 
 
 def require_screen_recording() -> None:
-    if not check_screen_recording():
+    if check_screen_recording():
+        return
+    from . import platform as plat
+
+    if plat.WINDOWS:
         raise ComputerUseError(
-            ErrorCode.PERMISSION_DENIED,
-            "缺少屏幕录制权限，截图将为空",
-            SCREEN_RECORDING_HINT,
+            ErrorCode.PLATFORM_UNSUPPORTED,
+            "当前环境无法使用 GDI 截图（PrintWindow 不可用）",
+            "确认不是在无图形界面的会话中运行",
         )
+    raise ComputerUseError(
+        ErrorCode.PERMISSION_DENIED,
+        "缺少屏幕录制权限，截图将为空",
+        SCREEN_RECORDING_HINT,
+    )
 
 
 def inspect() -> PermissionState:
+    from . import platform as plat
+
+    note = ""
+    if not plat.MACOS:
+        note = WINDOWS_NO_AX_NOTE if plat.WINDOWS else "当前平台没有 Accessibility 树，请使用视觉通道。"
     return PermissionState(
         accessibility=check_accessibility(),
         screen_recording=check_screen_recording(),
+        note=note,
     )

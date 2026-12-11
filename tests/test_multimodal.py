@@ -129,18 +129,21 @@ class _FakeCap:
         self.pixel_width = int(window.bounds.width * scale)
         self.pixel_height = int(window.bounds.height * scale)
         #: 真实 Capture 一定有 path（视觉降级靠它把图交给 MCP Image）
-        self.path = Path("/dev/null")
+        self.path = Path("placeholder.png")
 
     def pixel_to_logical(self, x: float, y: float) -> Point:
         return Point(self.window.bounds.x + x / self.scale, self.window.bounds.y + y / self.scale)
 
     def to_dict(self):
-        return {"path": "/dev/null", "scale": self.scale}
+        return {"path": str(self.path), "scale": self.scale}
 
 
 @pytest.fixture()
 def server(monkeypatch):
     monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
+    # ``_pid_is_browser`` 会在进 AX 前按 pid 枚举窗口；不替换的话
+    # 用例会去调真实的窗口枚举（Windows 上是 User32，属真机操作）。
+    monkeypatch.setattr(win_mod, "list_windows_by_pid", lambda pid: [WIN])
     # capture_window 内部自己调 get_window 反查窗口，两个模块都要替身
     monkeypatch.setattr(cap_mod, "get_window", lambda wid: WIN)
     fake_cap = _FakeCap(WIN)
@@ -279,7 +282,7 @@ def test_vision_tree_carries_image_path_for_transport(server):
     设计承诺「把截图交给多模态模型」；只给坐标不给图，模型根本无从定位。
     """
     out = server.get_ui_tree(window_id=7, force_vision=True)
-    assert out["image_path"] == "/dev/null"
+    assert out["image_path"] == "placeholder.png"
 
 
 def test_vision_tree_reports_screen_context(server, monkeypatch):

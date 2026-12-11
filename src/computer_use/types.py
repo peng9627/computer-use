@@ -57,7 +57,7 @@ class Rect:
 # 通道与元素
 # ---------------------------------------------------------------------------
 
-Channel = Literal["ax", "vision", "cdp"]
+Channel = Literal["ax", "vision", "cdp", "uia"]
 
 #: 走语义动作（不产生系统级输入事件），风险最低
 SEMANTIC_ACTIONS = ("press", "set_value", "focus", "increment", "decrement")
@@ -266,6 +266,11 @@ class ErrorCode(StrEnum):
     #: 与 NOT_FRONT_WINDOW 的区别：后者是「调用方需要自己激活窗口后重试」，
     #: 前者是「这个动作在安静模式下根本没有合法实现」，重试也没用。
     NOT_QUIET_CAPABLE = "NOT_QUIET_CAPABLE"
+    #: 当前平台根本没有这项能力（不是参数写错、也不是没授权）。
+    #: 单独一个错误码是为了让调用方能把「换个参数重试」与「这条路在本机走不通、
+    #: 必须改走别的通道」区分开：把所有平台缺失都报成 INTERNAL / PERMISSION_DENIED，
+    #: 调用方会去查权限、改坐标，而真正缺的是实现。
+    PLATFORM_UNSUPPORTED = "PLATFORM_UNSUPPORTED"
     TIMEOUT = "TIMEOUT"
     INTERNAL = "INTERNAL"
 

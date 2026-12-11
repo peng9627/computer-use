@@ -140,6 +140,15 @@ def _tiff_luma(raw: bytes, max_pixels: int) -> list[int]:
 
 
 def _sample_pixels(path: Path, size: int) -> list[int]:
+    """把截图降采样成 ``size*size`` 个亮度采样值。"""
+    from .. import platform as plat
+
+    if plat.WINDOWS:
+        return _sample_pixels_win(path, size)
+    return _sample_pixels_mac(path, size)
+
+
+def _sample_pixels_mac(path: Path, size: int) -> list[int]:
     """用 sips 把 PNG 降采样成 size×size TIFF，再取亮度采样。
 
     为什么不是直接 ``sips -s format png``：还要再解 PNG。转 TIFF（未压缩、
@@ -167,6 +176,112 @@ def _sample_pixels(path: Path, size: int) -> list[int]:
         out.unlink(missing_ok=True)
 
     return _tiff_luma(raw, size * size)
+
+
+def _png_rows(data: bytes) -> tuple[int, int, int, list[bytes]]:
+    """解 PNG 到「未压缩行」，返回 (宽, 高, 通道数, 行列表)。
+
+    只支持 8bit 非隔行的 RGB/RGBA/灰度——本模块只处理我们自己用 PrintWindow 写
+    出的图，可控。遇到其它形态直接报错，而不是猜一个像素格式得到垃圾采样。
+    """
+    import zlib
+
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ComputerUseError(ErrorCode.INTERNAL, "截图不是有效 PNG")
+    pos = 8
+    width = height = bitdepth = colortype = interlace = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos : pos + 4], "big")
+        ctype = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width = int.from_bytes(body[0:4], "big")
+            height = int.from_bytes(body[4:8], "big")
+            bitdepth = body[8]
+            colortype = body[9]
+            interlace = body[12]
+        elif ctype == b"IDAT":
+            idat.extend(body)
+        elif ctype == b"IEND":
+            break
+    if not width or not height:
+        raise ComputerUseError(ErrorCode.INTERNAL, "PNG 缺少 IHDR")
+    if bitdepth != 8 or interlace != 0 or colortype not in (0, 2, 4, 6):
+        raise ComputerUseError(
+            ErrorCode.INTERNAL, "截图 PNG 格式不受支持（需 8bit 非隔行）", "改用 fmt=png 重新截图"
+        )
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[colortype]
+
+    raw = zlib.decompress(bytes(idat))
+    stride = width * channels
+    rows: list[bytes] = []
+    prev = bytes(stride)
+    p = 0
+    for _ in range(height):
+        ftype = raw[p]
+        line = bytearray(raw[p + 1 : p + 1 + stride])
+        p += 1 + stride
+        if ftype == 0:
+            pass
+        elif ftype == 1:  # Sub
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                a = line[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        else:
+            raise ComputerUseError(ErrorCode.INTERNAL, f"PNG 行滤波器类型无效：{ftype}")
+        rows.append(bytes(line))
+        prev = bytes(line)
+    return width, height, channels, rows
+
+
+def _sample_pixels_win(path: Path, size: int) -> list[int]:
+    """Windows 上的亮度采样：自己解 PNG，再等距抽稀到 ``size*size``。
+
+    Windows 没有 sips，也不引 Pillow；PNG 的解码只需 zlib + 五种行滤波的逆变换，
+    就在 :func:`_png_rows` 里。降采样用「点采样」而不是区域平均：目标只是判断
+    “有没有变”，点采样对大面积变化（弹窗、文本）完全够用，且不用额外做除法。
+    """
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise ComputerUseError(ErrorCode.INTERNAL, "截图读取失败") from e
+
+    width, height, channels, rows = _png_rows(data)
+
+    def luma_at(x: int, y: int) -> int:
+        line = rows[y]
+        base = x * channels
+        if channels >= 3:
+            # 取 G 通道，与 mac 路径保持一致的口径
+            return line[base + 1]
+        return line[base]
+
+    total = size * size
+    out: list[int] = []
+    for i in range(total):
+        # 目标网格上的等距点
+        gx = i % size
+        gy = i // size
+        x = min(width - 1, (gx * width) // size)
+        y = min(height - 1, (gy * height) // size)
+        out.append(luma_at(x, y))
+    return out
 
 
 def compare_samples(a: list[int], b: list[int], pixel_delta: int = PIXEL_DELTA) -> tuple[float, int]:

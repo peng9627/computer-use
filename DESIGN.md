@@ -553,6 +553,10 @@ computer-use/
 │   │   ├── provider.py        # AX 树采集与裁剪
 │   │   ├── actions.py         # 语义动作
 │   │   └── observer.py        # AXObserver 变更等待
+│   ├── uia/                   # Windows 语义通道（与 ax/ 同级，只共享 TreeSnapshot）
+│   │   ├── win.py             # PowerShell 桥接：snapshot / press / set_value / focus / increment / decrement / read
+│   │   ├── tree.py            # 扁平 UIA 列表（带 depth）→ 压缩树，ControlType → Role
+│   │   └── actions.py         # 语义动作（按 AutomationId 重新定位）
 │   ├── vision/
 │   │   ├── capture.py         # 截图与坐标换算
 │   │   ├── coords.py          # CGEventPost 注入
@@ -583,6 +587,7 @@ computer-use/
 | 审计日志（`audit`） | 已实现；写入/脱敏/轮转/只读容错单测，真机验证写入。覆盖 dispatcher 与 CDP 两条路径（attempt / done / blocked / error），含「句柄过期」这类到不了 dispatcher 的拦截 |
 | 截图缓存清理（`prune_shots`） | 已实现；TTL 与批量上限单测，真机验证删除 3 个旧图、不碰外部文件 |
 | 安静模式（`quiet`） | 已实现，真机验证（后台 click/type_text/key_press 全拒且前台未变；press 降级拒绝保留原动作名） |
+| Windows 语义通道（`uia`） | 已实现，真机验证（计算器：`get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `8+8=16`，全程不动前台）。与 AX 并列、只共享 `TreeSnapshot`：AX 是逐属性 IPC 递归，UIA 是一次性取子树再内存重整，裁剪策略不能共用 |
 
 ## 13. 迭代顺序
 

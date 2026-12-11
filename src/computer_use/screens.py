@@ -13,11 +13,15 @@
 天然正确；会出错的是"按屏幕区域截图"和"模型直接给的全局像素坐标"这两类输入，
 这里提供统一的换算入口。
 
-本模块不依赖任何私有 API，只用 Quartz；没装 pyobjc 时抛明确错误。
+本模块不依赖任何私有 API：macOS 走 Quartz；其他平台（Windows 等）退回系统级
+显示器枚举，只为保证「目标点是否落在某块真实屏幕上」这道安全校验可用——
+Windows 上本来就没有 Quartz，硬依赖会让每一次坐标注入都被误判成「不在任何显示器上」。
 """
 
 from __future__ import annotations
 
+import ctypes
+import sys
 from dataclasses import astuple, dataclass
 
 from .types import ComputerUseError, ErrorCode, Point, Rect
@@ -61,8 +65,104 @@ def _Quartz():
     return Quartz
 
 
+def _has_quartz() -> bool:
+    try:
+        import Quartz  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 非 macOS 回退：Windows 的显示器枚举
+# ---------------------------------------------------------------------------
+
+#: ``GetSystemMetrics`` 的系统度量：屏幕大小与虚拟桌面（含负 origin 的副屏）。
+_SM_CXSCREEN = 0
+_SM_CYSCREEN = 1
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_SM_CMONITORS = 80
+
+#: ``GetDpiForSystem`` 在 Win10 1607+ 才存在；取不到就按 96dpi 处理。
+_DEFAULT_DPI = 96
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+def _windows_displays() -> list[Display]:
+    """用 user32 枚举显示器。
+
+    坐标系与 macOS 约定保持一致：**物理像素**、主屏左上角为原点、
+    放在主屏左边/上边的副屏 origin 为负。Windows 下鼠标注入同样吃物理像素，
+    所以 ``scale`` 恒为 1.0；不做 per-monitor DPI 换算是因为那需要先让进程
+    声明 DPI 感知，否则读到的本来就是被系统缩放过的坐标。
+    """
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    dc = user32.GetDC(0)
+    if not dc:
+        raise ComputerUseError(ErrorCode.INTERNAL, "枚举显示器失败（GetDC 返回空）")
+    try:
+        dpi = _DEFAULT_DPI
+        try:
+            dpi = int(ctypes.windll.user32.GetDpiForSystem()) or _DEFAULT_DPI
+        except (AttributeError, OSError):
+            pass
+        per_px = dpi / _DEFAULT_DPI  # 例如 150% 环境返回 1.5
+        # GetSystemMetrics 报的是逻辑（被缩放过的）单位，乘回去才是物理像素。
+        vx = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN) * per_px)
+        vy = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN) * per_px)
+        vw = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN) * per_px)
+        vh = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN) * per_px)
+    finally:
+        user32.ReleaseDC(0, dc)
+
+    if vw <= 0 or vh <= 0:
+        raise ComputerUseError(ErrorCode.INTERNAL, "枚举显示器失败（虚拟桌面尺寸异常）")
+
+    # 第一块永远是「主屏」：Windows 主屏左上角恒为 (0,0)，其余屏按虚拟桌面框成一块。
+    main_w = int(user32.GetSystemMetrics(_SM_CXSCREEN) * per_px)
+    main_h = int(user32.GetSystemMetrics(_SM_CYSCREEN) * per_px)
+    main = Display(
+        display_id=1,
+        bounds=Rect(x=0.0, y=0.0, width=float(main_w), height=float(main_h)),
+        pixel_width=main_w,
+        pixel_height=main_h,
+        scale=1.0,
+        is_main=True,
+    )
+    # 只有一块屏时就别再造一个「副屏」：虚拟桌面与主屏完全重合说明没有别的屏，
+    # 硬造一块会让 describe_rect 永远报「跨屏」并给出混合 DPI 警告。
+    if (vx, vy, vw, vh) == (0, 0, main_w, main_h):
+        return [main]
+
+    return [
+        main,
+        Display(
+            display_id=0,
+            bounds=Rect(x=float(vx), y=float(vy), width=float(vw), height=float(vh)),
+            pixel_width=vw,
+            pixel_height=vh,
+            scale=1.0,
+            is_main=False,
+        ),
+    ]
+
+
 def list_displays() -> list[Display]:
     """枚举当前活跃的显示器，主屏排在最前。"""
+    if not _has_quartz():
+        return _fallback_displays()
+
     Q = _Quartz()
     err, ids, count = Q.CGGetActiveDisplayList(64, None, None)
     if err != 0 or count == 0:
@@ -92,6 +192,17 @@ def list_displays() -> list[Display]:
         )
     out.sort(key=lambda d: not d.is_main)
     return out
+
+
+def _fallback_displays() -> list[Display]:
+    """没有 Quartz 时的显示器枚举（目前只实现了 Windows）。"""
+    if sys.platform == "win32":
+        return _windows_displays()
+    raise ComputerUseError(
+        ErrorCode.INTERNAL,
+        f"当前平台（{sys.platform}）没有可用的显示器枚举实现",
+        "macOS 请安装 pyobjc-framework-Quartz；Windows 使用系统 API",
+    )
 
 
 def display_at(point: Point, displays: list[Display] | None = None) -> Display:

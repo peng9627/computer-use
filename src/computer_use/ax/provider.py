@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .. import platform as plat
 from ..types import (
     ComputerUseError,
     ErrorCode,
@@ -101,14 +102,13 @@ A_WINDOWS = "AXWindows"
 
 
 def _AS():
-    try:
-        import ApplicationServices as AS
-    except ImportError as e:
-        raise ComputerUseError(
-            ErrorCode.INTERNAL,
-            "缺少 pyobjc-framework-ApplicationServices",
-            "pip install pyobjc-framework-ApplicationServices",
-        ) from e
+    from .. import platform as plat
+
+    # 能力判定在 import 之前：Windows 上没有 ApplicationServices 这个包，
+    # 按「缺依赖」报会让调用方去 pip install pyobjc——装完依然没有 AX 树。
+    plat.require_accessibility()
+    import ApplicationServices as AS
+
     return AS
 
 
@@ -136,6 +136,7 @@ def _ax_ok(code) -> bool:
 def get_bounds(el) -> Rect | None:
     """AXPosition/AXSize 是 AXValue 包装，必须解包成 CGPoint/CGSize。"""
     AS = _AS()
+    plat.require_accessibility()
     import Quartz
 
     pos = get_attr(el, A_POSITION)
@@ -560,7 +561,7 @@ def _raise_for_unmatched(win: WindowInfo, wins: list) -> None:
     )
     raise ComputerUseError(
         ErrorCode.WINDOW_NOT_FOUND,
-        f"CG 窗口 {win.window_id}（{win.title or 'untitled'}）在 AX 侧找不到对应窗口，"
+        f"窗口 {win.window_id}（{win.title or 'untitled'}）在 AX 侧找不到对应窗口，"
         f"当前 AXWindows: [{listed}]",
         "窗口可能刚被移动/最小化；重新 list_windows 后再试",
     )
@@ -585,6 +586,9 @@ def snapshot(
     才回退到只扫该窗口的兄弟，避免空树。
     """
     started = time.perf_counter()
+    # 采集入口先判能力：没有 AX 的平台（Windows）应当拿到明确的
+    # PLATFORM_UNSUPPORTED，而不是在某个深层属性读取里冒出一个 ImportError。
+    plat.require_accessibility()
     app = app_element(pid)
     menu_bar = get_attr(app, A_MENU_BAR)
 

@@ -19,7 +19,7 @@
 配置文件位置（后者覆盖前者的同名字段，列表则合并）：
 
 1. 包内置默认表（本文件 ``DEFAULT_RULES``，不可关闭，防止被静默清空）
-2. ``~/.config/computer-use/risky.json``
+2. ``$COMPUTER_USE_HOME/config/risky.json``（macOS 为 ``~/Library/Application Support/computer-use/config/risky.json``）
 3. ``$COMPUTER_USE_RISKY_FILE`` 指向的文件
 4. 构造时显式传入的 dict（单测与调用方直接注入）
 """
@@ -29,9 +29,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .paths import home
 from .types import ComputerUseError, ErrorCode
 
 
@@ -61,8 +63,22 @@ DEFAULT_RULES: dict = {
 }
 
 
+def config_dir() -> Path:
+    """用户配置文件目录。
+
+    macOS/Linux 保留 ``~/.config``（XDG 惯例，用户已有的文件不能失效）；
+    Windows 上 ``~/.config`` 不是任何工具的惯例，改用 ``%APPDATA%`` 下的产品目录。
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "computer-use"
+        return home() / "config"
+    return Path.home() / ".config" / "computer-use"
+
+
 def _default_config_paths() -> list[Path]:
-    p = [Path.home() / ".config" / "computer-use" / "risky.json"]
+    p = [config_dir() / "risky.json"]
     env = os.environ.get("COMPUTER_USE_RISKY_FILE")
     if env:
         p.append(Path(env))

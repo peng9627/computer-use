@@ -1,4 +1,4 @@
-"""坐标注入：CGEventPost。
+"""坐标注入：macOS 走 CGEventPost，Windows 走 SendInput。
 
 这是兜底路径的执行层，属于系统级输入注入，风险高于语义动作。
 所有调用都必须先通过 dispatcher 的安全校验（前台窗口 + 点在窗口内）。
@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import time
+from ctypes import wintypes
+from typing import Any
 
 from ..types import ActionResult, ComputerUseError, ErrorCode, Point, Target
 
@@ -15,16 +18,39 @@ CLICK_GAP_SEC = 0.03
 
 
 def _Quartz():
+    from .. import platform as plat
+
+    plat.require_input()
     try:
         import Quartz
-    except ImportError as e:
-        raise ComputerUseError(
-            ErrorCode.INTERNAL, "缺少 pyobjc-framework-Quartz", "pip install pyobjc-framework-Quartz"
-        ) from e
+    except ImportError as e:  # pragma: no cover - require_input 已拦截
+        raise ComputerUseError(ErrorCode.INTERNAL, "缺少 Quartz") from e
     return Quartz
 
 
+#: 测试与嵌入方可显式指定实现，覆盖 ``platform.WINDOWS`` 的判定结果。
+#: 取值 ``"win"`` / ``"mac"`` / ``None``（跟随平台）。为什么需要它：单测在
+#: Windows 上跑时，``sys.platform`` 是真的 win32，而用例喂进来的是模拟
+#: Quartz 的替身 —— 只按平台分派会让替身永远收不到事件。
+_PLATFORM_OVERRIDE: str | None = None
+
+
+def _is_win() -> bool:
+    if _PLATFORM_OVERRIDE is not None:
+        return _PLATFORM_OVERRIDE == "win"
+    from .. import platform as plat
+
+    return plat.WINDOWS
+
+
 def click(point: Point, button: str = "left", double: bool = False) -> None:
+    if _is_win():
+        _win_click(point, button, double)
+        return
+    _mac_click(point, button, double)
+
+
+def _mac_click(point: Point, button: str = "left", double: bool = False) -> None:
     Q = _Quartz()
     btn = Q.kCGMouseButtonLeft if button == "left" else Q.kCGMouseButtonRight
     down = Q.kCGEventLeftMouseDown if button == "left" else Q.kCGEventRightMouseDown
@@ -49,6 +75,14 @@ DRAG_STEP_GAP_SEC = 0.012
 
 
 def drag(start: Point, end: Point, button: str = "left") -> None:
+    """按下 → 沿直线移动 → 抬起，完成一次拖拽。"""
+    if _is_win():
+        _win_drag(start, end, button)
+        return
+    _mac_drag(start, end, button)
+
+
+def _mac_drag(start: Point, end: Point, button: str = "left") -> None:
     """按下 → 沿直线移动 → 抬起，完成一次拖拽。
 
     三个必须遵守的约束（都是合成事件的常见失效点）：
@@ -89,9 +123,460 @@ def drag(start: Point, end: Point, button: str = "left") -> None:
 
 
 def move(point: Point) -> None:
+    if _is_win():
+        _win_move(point)
+        return
     Q = _Quartz()
     evt = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (point.x, point.y), Q.kCGMouseButtonLeft)
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
+
+
+# ---------------------------------------------------------------------------
+# Windows：SendInput
+# ---------------------------------------------------------------------------
+
+_ULONG_PTR = ctypes.c_size_t
+
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_MIDDLEDOWN = 0x0020
+_MOUSEEVENTF_MIDDLEUP = 0x0040
+_MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x1000
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+
+#: 一格滚轮的 delta。Windows 固定 120/格，与鼠标驱动无关。
+_WHEEL_DELTA = 120
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def _user32() -> Any:
+    from ..windows import _ensure_dpi_aware
+
+    _ensure_dpi_aware()
+    return ctypes.windll.user32  # type: ignore[attr-defined]
+
+
+def _send(*inputs: _INPUT) -> None:
+    """一次发一批输入事件。
+
+    必须成批发：按下与抬起拆成两次 ``SendInput`` 时，中间可能插入真实用户
+    的鼠标移动，应用会看到一条被扭曲的轨迹；成批发送能保证这一组事件在
+    事件队列里连续。
+    """
+    if not inputs:
+        return
+    from .. import platform as plat
+
+    plat.require_input()
+    user32 = _user32()
+    user32.SendInput.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+    user32.SendInput.restype = ctypes.c_uint
+    arr = (_INPUT * len(inputs))(*inputs)
+    sent = user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT))
+    if sent != len(inputs):
+        err = _last_error()
+        raise ComputerUseError(
+            ErrorCode.PERMISSION_DENIED,
+            f"SendInput 只注入 {sent}/{len(inputs)} 个事件（Win32 错误 {err}）",
+            _inject_hint(err),
+        )
+
+
+def _last_error() -> int:
+    """取最近一次 Win32 错误。
+
+    必须用 ``GetLastError()`` 而不是 ``ctypes.get_last_error()``：后者只有在
+    ``use_last_error=True`` 加载的 DLL 上才有意义，而 ``windll`` 不是。
+    """
+    try:
+        return int(ctypes.GetLastError())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _inject_hint(err: int) -> str:
+    """把 SendInput 的失败原因翻译成可执行的建议。
+
+    错误码不能一概而论：5(ACCESS_DENIED) 在普通桌面权限不足与“进程跑在非输入
+    桌面的隔离会话里”两种情况下的修法完全不同，混在一起会让调用方白试。
+    """
+    if err == 5:
+        return (
+            "ERROR_ACCESS_DENIED：本进程的桌面会话不允许注入输入事件。"
+            "常见于：本程序被限制在隔离桌面（如沙箱/服务化会话）中运行，"
+            "或目标窗口以更高完整性级别运行。"
+            "请在正常登录的用户桌面（交互式会话）中启动本程序；"
+            "纯浏览器自动化的场景可以改用 CDP 通道，不需要系统输入注入。"
+        )
+    if err == 0:
+        return (
+            "SendInput 被系统静默丢弃（未设置错误码），通常是被 UIPI 拦截。"
+            "请以与目标应用相同的完整性级别运行；"
+            "纯浏览器自动化的场景可以改用 CDP 通道，不需要系统输入注入。"
+        )
+    return "检查目标窗口是否已被销毁，以及本进程是否被安全软件限制注入。"
+
+
+def _mouse_input(x: float, y: float, flags: int, data: int = 0) -> _INPUT:
+    return _INPUT(
+        type=_INPUT_MOUSE,
+        u=_INPUTUNION(
+            mi=_MOUSEINPUT(
+                dx=int(round(x)),
+                dy=int(round(y)),
+                mouseData=data & 0xFFFFFFFF,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+
+
+def _move_input(point: Point) -> _INPUT:
+    # MOUSEEVENTF_ABSOLUTE 的坐标空间是 0..65535（归一化到主屏幕），
+    # 直接用像素值会被当成相对位移，指针随机飞。这里用 SM_CXSCREEN/CYSCREEN
+    # 换算成归一化坐标。
+    user32 = _user32()
+    vx = int(round(point.x * 65535 / max(1, user32.GetSystemMetrics(0))))
+    vy = int(round(point.y * 65535 / max(1, user32.GetSystemMetrics(1))))
+    return _mouse_input(vx, vy, _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE)
+
+
+def _win_move(point: Point) -> None:
+    try:
+        from ..windows import _ensure_input_desktop
+
+        _ensure_input_desktop()
+    except Exception:  # noqa: BLE001 - 切桌面失败只影响注入能否生效，交由调用方判定
+        pass
+    # SetCursorPos 比 SendInput 的绝对移动更直接，且不会触发额外的 hover 序列。
+    _user32().SetCursorPos(int(round(point.x)), int(round(point.y)))
+
+
+def _win_click(point: Point, button: str = "left", double: bool = False) -> None:
+    _win_move(point)
+    time.sleep(0.01)
+    down, up = (
+        (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
+        if button == "left"
+        else (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
+    )
+    events: list[_INPUT] = []
+    for _ in range(2 if double else 1):
+        events.append(_mouse_input(point.x, point.y, down))
+        events.append(_mouse_input(point.x, point.y, up))
+    _send(*events)
+
+
+def _win_drag(start: Point, end: Point, button: str = "left") -> None:
+    """与 mac 版同样的约束：先小幅移动，中间用带按键状态的移动，终点抬起。"""
+    _win_move(start)
+    time.sleep(0.02)
+    down, up = (
+        (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
+        if button == "left"
+        else (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
+    )
+    _send(_mouse_input(start.x, start.y, down))
+    time.sleep(CLICK_GAP_SEC)
+
+    steps = max(2, DRAG_STEPS)
+    for i in range(1, steps + 1):
+        t = i / steps
+        x = start.x + (end.x - start.x) * t
+        y = start.y + (end.y - start.y) * t
+        # 带 MOUSEEVENTF_MOVE 且按键仍处于按下状态 = 拖拽帧
+        _send(_mouse_input(x, y, _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE))
+        _user32().SetCursorPos(int(round(x)), int(round(y)))
+        time.sleep(DRAG_STEP_GAP_SEC)
+
+    _send(_mouse_input(end.x, end.y, up))
+
+
+def _key_input(vk: int, scan: int = 0, flags: int = 0, unicode_char: int = 0) -> _INPUT:
+    return _INPUT(
+        type=_INPUT_KEYBOARD,
+        u=_INPUTUNION(
+            ki=_KEYBDINPUT(
+                wVk=vk,
+                wScan=unicode_char if unicode_char else scan,
+                dwFlags=flags | (_KEYEVENTF_UNICODE if unicode_char else 0),
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+
+
+def _win_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
+    """滚轮：正 dy = 向下；Windows 约定正 delta = 向上，所以取反。"""
+    _win_move(point)
+    time.sleep(0.02)
+    ticks = max(1, lines)
+    for _ in range(ticks):
+        if dy:
+            _send(_mouse_input(point.x, point.y, _MOUSEEVENTF_WHEEL, -dy * _WHEEL_DELTA))
+        if dx:
+            _send(_mouse_input(point.x, point.y, _MOUSEEVENTF_HWHEEL, dx * _WHEEL_DELTA))
+        time.sleep(0.012)
+
+
+#: 仅供 Windows 使用的 VK 码表（与 mac 的硬件键码无关，不能混用）。
+_VK_CHARS: dict[str, int] = {
+    **{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"},
+    **{str(i): 0x30 + i for i in range(10)},
+    " ": 0x20, "=": 0xBB, "-": 0xBD, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+    ";": 0xBA, "'": 0xDE, "[": 0xDB, "]": 0xDD, "\\": 0xDC, "`": 0xC0,
+    "+": 0xBB, "<": 0xBC, ">": 0xBE, "?": 0xBF, ":": 0xBA, '"': 0xDE,
+    "{": 0xDB, "}": 0xDD, "|": 0xDC, "~": 0xC0, "!": 0x31, "@": 0x32,
+    "#": 0x33, "$": 0x34, "%": 0x35, "^": 0x36, "&": 0x37, "*": 0x38,
+    "(": 0x39, ")": 0x30, "_": 0xBD,
+}
+
+#: 需要按住 Shift 才能打出的字符（与上表重复项以此为准）。
+_VK_SHIFTED: dict[str, int] = {
+    "!": 0x31, "@": 0x32, "#": 0x33, "$": 0x34, "%": 0x35, "^": 0x36,
+    "&": 0x37, "*": 0x38, "(": 0x39, ")": 0x30, "_": 0xBD, "+": 0xBB,
+    "{": 0xDB, "}": 0xDD, "|": 0xDC, "~": 0xC0, ":": 0xBA, '"': 0xDE,
+    "<": 0xBC, ">": 0xBE, "?": 0xBF,
+}
+
+_VK_NAMED: dict[str, int] = {
+    "return": 0x0D, "enter": 0x0D, "tab": 0x09, "space": 0x20, "backspace": 0x08,
+    "delete": 0x2E, "escape": 0x1B, "esc": 0x1B, "left": 0x25, "up": 0x26,
+    "right": 0x27, "down": 0x28, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22, "insert": 0x2D,
+}
+
+#: Windows 的修饰键：cmd 映射到 Win 键，但 **cmd 不提供应用快捷键语义**。
+#: 因此 `cmd+c` 在 Windows 上会变成 Win+C（开始菜单），不是复制。执行层不做
+#: 语义翻译（那属于调用方的责任），这里只列真实存在且在 Windows 语义下
+#: 能直接生效的修饰键：ctrl / alt / shift / win。
+_VK_MODIFIERS: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "shift": 0x10,
+    "alt": 0x12,
+    "option": 0x12,
+    "opt": 0x12,
+    "win": 0x5B,
+    "cmd": 0x11,  # 平台口径差异：mac 的 cmd 在 Windows 上等价于 ctrl
+    "command": 0x11,
+}
+
+
+def _vk_for(k: str) -> tuple[int, bool]:
+    """字符/命名键 → (VK 码, 是否需要 Shift)。"""
+    name = k.strip().lower()
+    if name in _VK_NAMED:
+        return _VK_NAMED[name], False
+    if len(name) == 1:
+        if name in _VK_SHIFTED:
+            return _VK_SHIFTED[name], True
+        if name in _VK_CHARS:
+            base = _VK_CHARS[name]
+            # 大写字母需 Shift
+            return base, name.isupper()
+    raise ComputerUseError(
+        ErrorCode.ACTION_UNSUPPORTED,
+        f"不支持的按键：{k!r}",
+        "可用修饰键：ctrl / shift / alt / win；多字符文本请用 type_text",
+    )
+
+
+def _win_key_combo(keys: list[str], mods: list[str]) -> None:
+    """Windows 版 key_combo。与 mac 版同样的「先全部按下、逆序释放」约束。"""
+    mod_vks: list[int] = []
+    for f in mods:
+        vk = _VK_MODIFIERS.get(f.strip().lower())
+        if vk is None:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"未知的修饰键：{f!r}（Windows 可用 ctrl / shift / alt / win）",
+                "在 Windows 上 cmd 等价于 ctrl，但请直接写 ctrl",
+            )
+        if vk not in mod_vks:
+            mod_vks.append(vk)
+
+    resolved = [_vk_for(k) for k in keys]
+    if not resolved:
+        raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "key_combo 没有主键")
+
+    events: list[_INPUT] = [_key_input(vk) for vk in mod_vks]
+    try:
+        for vk, need_shift in resolved:
+            if need_shift and 0x10 not in mod_vks:
+                events.append(_key_input(0x10))  # Shift down
+                events.append(_key_input(vk))
+                events.append(_key_input(vk, flags=_KEYEVENTF_KEYUP))
+                events.append(_key_input(0x10, flags=_KEYEVENTF_KEYUP))
+            else:
+                events.append(_key_input(vk))
+                events.append(_key_input(vk, flags=_KEYEVENTF_KEYUP))
+    finally:
+        for vk in reversed(mod_vks):
+            events.append(_key_input(vk, flags=_KEYEVENTF_KEYUP))
+    _send(*events)
+    time.sleep(0.02)
+
+
+# ---------------------------------------------------------------------------
+# Windows 剪贴板（ctypes 直调，不引第三方库）
+# ---------------------------------------------------------------------------
+
+_CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+
+
+def _clipboard_snapshot() -> str | None:
+    """快照剪贴板文本；不是文本或读不到时返回 None。"""
+    user32 = _user32()
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if not user32.OpenClipboard(0):
+        return None
+    try:
+        if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+            return None
+        handle = user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _clipboard_set(text: str) -> bool:
+    """写入剪贴板文本，成功返回 True。"""
+    user32 = _user32()
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+
+    # 剪贴板句柄同样是指针宽度，不声明 argtypes 会在 64 位下被当 int 截断。
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    buf = ctypes.create_unicode_buffer(text)
+    size = ctypes.sizeof(buf)
+    handle = kernel32.GlobalAlloc(_GMEM_MOVEABLE, size)
+    if not handle:
+        return False
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        return False
+    ctypes.memmove(ptr, buf, size)
+    kernel32.GlobalUnlock(handle)
+
+    if not user32.OpenClipboard(0):
+        kernel32.GlobalFree(handle)
+        return False
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        # SetClipboardData 成功后所有权归系统，不能再 GlobalFree
+        return bool(user32.SetClipboardData(_CF_UNICODETEXT, handle))
+    finally:
+        user32.CloseClipboard()
+
+
+def _win_type_text(text: str) -> None:
+    """Windows 文本输入。
+
+    优先用 ``KEYEVENTF_UNICODE`` 逐字符注入：它绕过键盘布局与输入法，中文/emoji
+    也能直接输入，且**不碰剪贴板**——于是没有「用户的图片剪贴板被换成文本」
+    这个副作甧。单批 64 字符发一次，避免一次性几万个事件撑爆输入队列。
+    """
+    encoded = text
+    if not encoded:
+        return
+    chunk = 64
+    for i in range(0, len(encoded), chunk):
+        part = encoded[i : i + chunk]
+        events: list[_INPUT] = []
+        for ch in part:
+            if ch == "\n":
+                events.append(_key_input(0x0D))
+                events.append(_key_input(0x0D, flags=_KEYEVENTF_KEYUP))
+                continue
+            if ch == "\t":
+                events.append(_key_input(0x09))
+                events.append(_key_input(0x09, flags=_KEYEVENTF_KEYUP))
+                continue
+            code = ord(ch)
+            if code > 0xFFFF:
+                # 超 BMP 字符要拆成两个 UTF-16 代理项，每个发一次
+                hi, lo = _surrogates(code)
+                for unit in (hi, lo):
+                    events.append(_key_input(0, unicode_char=unit))
+                    events.append(_key_input(0, unicode_char=unit, flags=_KEYEVENTF_KEYUP))
+                continue
+            events.append(_key_input(0, unicode_char=code))
+            events.append(_key_input(0, unicode_char=code, flags=_KEYEVENTF_KEYUP))
+        _send(*events)
+        time.sleep(0.01)
+
+
+def _surrogates(code: int) -> tuple[int, int]:
+    code -= 0x10000
+    return 0xD800 | (code >> 10), 0xDC00 | (code & 0x3FF)
 
 
 #: 滚轮单位。macOS 的 line 单位约 10px/格，一格 wheel delta = 1 line。
@@ -129,7 +614,15 @@ def scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
     """在 ``point`` 处滚动。
 
     ``dy > 0`` 向下（内容上移），``dy < 0`` 向上；``dx`` 同向对应水平滚动。
-    坐标必须给，否则事件会落到当前鼠标位置——而那个位置是调用方无法预测的。
+    """
+    if _is_win():
+        _win_scroll(point, dy=dy, dx=dx, lines=lines)
+        return
+    _mac_scroll(point, dy=dy, dx=dx, lines=lines)
+
+
+def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
+    """macOS 滚动，详见下方实现要点。
 
     实现要点：
 
@@ -200,9 +693,20 @@ def _restore_pasteboard(items) -> None:
 
 
 def type_text(text: str) -> None:
-    """文本输入走剪贴板粘贴。
+    """文本输入。
 
-    键盘事件模拟无法处理中文/emoji/复杂输入法，粘贴是唯一稳的方式。
+    macOS 走剪贴板粘贴（键盘事件模拟无法处理中文/emoji/复杂输入法）；
+    Windows 走 Unicode 字符注入，不碰剪贴板。
+    """
+    if _is_win():
+        _win_type_text(text)
+        return
+    _mac_type_text(text)
+
+
+def _mac_type_text(text: str) -> None:
+    """macOS 文本输入走剪贴板粘贴。
+
     代价：会短暂占用剪贴板；结束后按快照还原（含图片、文件等非文本类型）。
     """
     import subprocess
@@ -213,7 +717,7 @@ def type_text(text: str) -> None:
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
         time.sleep(0.03)
-        key_combo(Q, ["v"], flags="cmd")
+        _mac_key_combo(Q, ["v"], flags="cmd")
     finally:
         _restore_pasteboard(snapshot)
 
@@ -226,7 +730,26 @@ def activate_native(target: Target, allow_click: bool = True) -> None:
 
     ``allow_click=False``（安静模式）时**绝不**退到点击：AXRaise 失败就如实失败。
     否则一个本该「不打扰」的 activate 会静默变成鼠标注入，落到前台应用身上。
+
+    Windows 没有 AX，也不存在「不打扰地置焦」这个操作：直接用点击就是切台。
+    因此安静模式下直接拒绝，而不是默默点击。
     """
+    if _is_win():
+        if not allow_click:
+            raise ComputerUseError(
+                ErrorCode.NOT_QUIET_CAPABLE,
+                f"Windows 上元素 {target.element_id} 无法在不产生输入事件的前提下置焦",
+                "传 quiet=false 走点击路径，或改用 CDP 通道连接浏览器",
+            )
+        if target.bounds is None:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"元素 {target.element_id} 缺少 bounds，无法点击",
+                "重新调用 get_ui_tree 获取坐标",
+            )
+        click(target.bounds.center)
+        return
+
     native = target.native
     if native is not None:
         AS = _AppServices()
@@ -348,7 +871,28 @@ def normalize_flags(mods: list[str]) -> str:
     return "+".join(m for m in _MODIFIER_ORDER if m in seen)
 
 
+def _normalize_combo_args(
+    keys: list[str], flags: list[str] | str | None
+) -> tuple[list[str], list[str]]:
+    """把 ``flags`` 的两种写法收敛成 (主键列表, 修饰键列表)。"""
+    if isinstance(flags, str):
+        mods, extra = parse_combo(flags)
+        return [*keys, *extra], mods
+    return list(keys), [str(f).strip().lower() for f in (flags or []) if str(f).strip()]
+
+
 def key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> None:
+    """按平台分派：mac 走 CGEvent，Windows 走 SendInput。"""
+    keys, mods = _normalize_combo_args(keys, flags)
+    if _is_win():
+        _win_key_combo(keys, mods)
+        return
+    if Q is None:
+        Q = _Quartz()
+    _mac_key_combo(Q, keys, flags=mods)
+
+
+def _mac_key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> None:
     """按下并释放一组键。
 
     ``keys`` 是**要按下的主键**（可多个，按顺序连按），``flags`` 是修饰键，
@@ -365,13 +909,9 @@ def key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> None:
     另外：主键解析与修饰键校验都在**按下任何键之前**完成。一旦修饰键已经按下，
     中途抛异常会让修饰键卡在按下状态，整个系统都用不了——除非用户手动按一下。
     """
-    if isinstance(flags, str):
-        mods, extra = parse_combo(flags)
-        keys = list(keys) + extra
-    else:
-        mods = [str(f).strip().lower() for f in (flags or []) if str(f).strip()]
-
     # ——— 全部校验前置，任何一步失败都还没产生事件 ———
+    keys, mods = _normalize_combo_args(keys, flags)
+
     mod_codes: list[int] = []
     mask = 0
     for f in mods:
@@ -540,7 +1080,7 @@ def execute(
         )
     elif action == "activate":
         activate_native(target, allow_click=allow_click_fallback)
-        detail = f"AXRaise {target.element_id}"
+        detail = f"AXRaise {target.element_id}" if not _is_win() else f"activate {target.element_id}"
     elif action == "type_text":
         if value is None:
             raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "type_text 需要 value")
@@ -551,7 +1091,7 @@ def execute(
             raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "key_press 需要 value")
         # value 形如 "cmd+shift+t" / "cmd+t" / "return"
         mods, keys = parse_combo(value)
-        key_combo(_Quartz(), keys, flags=mods)
+        key_combo(None, keys, flags=mods)
         detail = f"key {normalize_flags(mods) or '(none)'}+{'+'.join(keys)}"
     else:
         raise ComputerUseError(

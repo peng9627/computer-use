@@ -135,10 +135,12 @@ def test_take_before_returns_none_when_capture_fails(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def _patch_capture(monkeypatch, colors):
+def _patch_capture(monkeypatch, colors, root: Path):
     """colors 是依次返回的颜色列表，用完后重复最后一个。
 
     每张图都写到**不同路径**，因为采样替身靠路径区分两次截图。
+    输出目录由调用方给：写死 ``/tmp`` 在 Windows 上会解析成当前盘符根目录
+    下的 ``\\tmp``，那里不保证存在，测试会以 FileNotFoundError 而非断言失败告终。
     """
     seq = list(colors)
     n = 0
@@ -146,14 +148,14 @@ def _patch_capture(monkeypatch, colors):
     def fake(wid, out_dir=None):
         nonlocal n
         c = seq.pop(0) if len(seq) > 1 else seq[0]
-        p = Path(f"/tmp/cu-diff-{n}.png")
+        p = root / f"cu-diff-{n}.png"
         n += 1
         return type("C", (), {"path": _write_png(p, c)})()
 
     monkeypatch.setattr("computer_use.vision.capture.capture_window", fake)
 
 
-def test_diff_window_detects_change(monkeypatch):
+def test_diff_window_detects_change(monkeypatch, tmp_path):
     # 采样值按「读的是哪个路径」区分：同一张图稳定，不同图必不同。
     # 不能用文件字节做种子——两张 PNG 都以固定魔数开头，首字节是一样的。
     # 也不能用 path.name：同名文件会复写，必须区分**每次调用**。
@@ -162,16 +164,16 @@ def test_diff_window_detects_change(monkeypatch):
         diff, "_sample_pixels",
         lambda path, size: [next(counter) * 200] * (size * size),
     )
-    _patch_capture(monkeypatch, [(1, 1, 1), (2, 2, 2)])
+    _patch_capture(monkeypatch, [(1, 1, 1), (2, 2, 2)], tmp_path)
     res = diff.diff_window(7, settle_sec=0, size=4)
     assert res.unknown is False
     assert res.changed is True
     assert res.ratio == 1.0
 
 
-def test_diff_window_reports_no_change(monkeypatch):
+def test_diff_window_reports_no_change(monkeypatch, tmp_path):
     monkeypatch.setattr(diff, "_sample_pixels", lambda path, size: [5] * (size * size))
-    _patch_capture(monkeypatch, [(1, 1, 1)])
+    _patch_capture(monkeypatch, [(1, 1, 1)], tmp_path)
     res = diff.diff_window(7, settle_sec=0, size=4)
     assert res.changed is False
     assert res.unknown is False
@@ -205,6 +207,6 @@ def test_unknown_result_marks_flag_in_dict():
     assert d["note"] == "x"
 
 
-def test_cleanup_tolerates_none_and_missing():
+def test_cleanup_tolerates_none_and_missing(tmp_path):
     diff.cleanup(None)
-    diff.cleanup((Path("/tmp/cu-definitely-not-here.png"), []))
+    diff.cleanup((tmp_path / "cu-definitely-not-here.png", []))

@@ -58,7 +58,7 @@ class Resolver:
     # -- 写入 ---------------------------------------------------------------
 
     def load_ax(self, pid: int, window_id: int | None, snap: TreeSnapshot, elements: list) -> None:
-        """写入一次 AX 采集结果。
+        """写入一次语义树采集结果（AX 或 UIA，由 ``snap.channel`` 决定）。
 
         两条不变量，都是踩过的坑：
 
@@ -85,7 +85,11 @@ class Resolver:
 
         base = self._ax_next.get(scope, 0)
         cursor = [base]
-        self._walk(snap.roots, table, refs, elements, cursor)
+        #: 只有语义通道（AX / UIA）才需要记元素引用。视觉与 CDP 的节点
+        #: 不经过这里；把 ``ax`` 写死会让 UIA 节点被标成 AX，随后去取一个
+        #: 根本不存在的 AXUIElement。
+        channel = snap.channel if snap.channel in ("ax", "uia") else "ax"
+        self._walk(snap.roots, table, refs, elements, cursor, channel)
         # 按「本次实际发出的节点数」推进，而不是 ``len(elements)``：
         # 两者在正常采集里相等，但树可能被裁剪/截断，用错会让编号区间重叠。
         self._ax_next[scope] = max(cursor[0], base + 1)
@@ -98,6 +102,7 @@ class Resolver:
         refs: dict[str, Any],
         elements: list,
         cursor: list[int],
+        channel: str = "ax",
     ) -> None:
         """把 provider 分配的 0 基编号重编到会话级单调序列上。
 
@@ -126,17 +131,20 @@ class Resolver:
                 refs[eid] = elements[src_idx]
             table[eid] = _Entry(
                 target=Target(
+                    # kind 描述的是「目标形态」而不是「传输通道」：语义节点
+                    # 可以被语义动作处理，也能降级投影成坐标点击。真正的
+                    # 传输选择在 dispatcher 里按 channel 分流。
                     kind="ax",
                     element_id=eid,
                     role=n.role,
                     label=n.label or n.value or "",
                     bounds=n.bounds,
-                    channel="ax",
+                    channel=channel,
                 ),
                 created_at=now,
             )
             if n.children:
-                self._walk(n.children, table, refs, elements, cursor)
+                self._walk(n.children, table, refs, elements, cursor, channel)
 
     def register_coord(
         self, pid: int, window_id: int, elements: list[tuple[str, Role, str, Rect, float]]
@@ -193,6 +201,8 @@ class Resolver:
 
         self.stats.hits += 1
         if entry.target.kind == "ax":
+            # UIA 也走这条：native 是 ``uia.tree.build`` 里的扁平字典
+            # （含 automation_id），动作层按 channel 决定怎么用它。
             entry.target.native = self._ax_element(scope, element_id)
         return entry.target
 
@@ -242,5 +252,39 @@ def refresh_ax(
     窗口定位失败时应当报错而不是退回全应用采集。
     """
     snap, elements = ax_provider.snapshot(pid, window_id=window_id, adopt_window=adopt_window)
+    resolver.load_ax(pid, window_id, snap, elements)
+    return snap
+
+
+def refresh_uia(resolver: Resolver, pid: int, window_id: int) -> TreeSnapshot:
+    """采集 UIA 树并写入 resolver。
+
+    与 ``refresh_ax`` 并列而不是合并：两者拿数据的方式差别很大（AX 是逐属性
+    IPC 的递归，UIA 是一次性拿整棵子树再在内存里重整），强行抽公共层会把
+    两者的裁剪策略混淆。向上它们只共享一个东西：``TreeSnapshot``。
+
+    ``elements`` 传的是 ``uia.tree.build`` 返回的 ``flat``，它的下标与
+    ``e*`` 编号一一对应。
+    """
+    import time
+
+    from .uia import tree as uia_tree
+    from .uia import win as uia_win
+
+    started = time.perf_counter()
+    elements, truncated = uia_win.snapshot(window_id)
+    roots, flat = uia_tree.build(elements)
+    snap = TreeSnapshot(
+        channel="uia",
+        roots=roots,
+        truncated=truncated,
+        node_count=len(flat),
+        elapsed_ms=(time.perf_counter() - started) * 1000,
+    )
+    # 交给 resolver 的必须是**原始 dict 列表**而不是 ``flat``：
+    # resolver 把 ``refs[eid]`` 原样塞进 ``Target.native``，而 UIA 动作层
+    # 要从里面取 ``automation_id`` 去重新定位控件。传 TreeNode 会在
+    # ``native["automation_id"]`` 处报 ``'TreeNode' object is not subscriptable``。
+    # 两者下标一致（``flat`` 与 ``elements`` 等长同序），所以换过来不影响编号。
     resolver.load_ax(pid, window_id, snap, elements)
     return snap
