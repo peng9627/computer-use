@@ -14,7 +14,7 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 视觉截图 + 坐标换算 | ✅ 真机验证（3360×2050 像素 → scale 2.0，宽高一致） |
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 544（噪音已剔除） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
-| Resolver / Dispatcher / 四道安全检查 | ✅ 335 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击、TIFF 像素定位、安静模式、句柄 TTL） |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 386 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线） |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -26,6 +26,8 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
 | 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
 | 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
+| 动作审计日志 | ✅ `~/.cache/computer-use/audit.jsonl`；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作 |
+| 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件 |
 
 ## 快速开始
 
@@ -217,7 +219,7 @@ CDP 节点的 ID 前缀是 `c*`（区别于 AX 的 `e*` 与视觉的 `v*`）。`
 - **`c*` 同样 30 秒过期**。DOM 句柄绕过 resolver，TTL 在 `_cdp_act` 单独判；
   过期报 `STALE_ELEMENT`，而不是拿旧句柄去点（可能命中已被重建复用的节点且不报错）。
 
-## 坐标注入动作面（`right_click` / `double_click` / `scroll` / 多修饰键）
+## 坐标注入动作面（`right_click` / `double_click` / `scroll` / `drag` / 多修饰键）
 
 语义动作（`press` / `set_value` / `focus` / `activate` …）走 AX 或 CDP；下面这组是**坐标注入**动作，
 需要目标窗口在前台（dispatcher 统一校验）：
@@ -227,11 +229,17 @@ act("v3", "right_click")             # 右键（弹上下文菜单）
 act("v3", "double_click")            # 双击（选词 / 打开项）
 act("v3", "scroll", value="down")    # 方向简写
 act("v3", "scroll", value="up:3")    # 方向:格数，格数 = 一次 scroll() 调用
+act("v3", "drag", value="800,420")   # 从元素中心拖到全局逻辑坐标 (800,420)
 act("e12", "key_press", value="cmd+shift+t")   # 多修饰键，按 + 连接
 act("e12", "key_press", value="cmd++=")        # 字面加号：连续 ++ 之间的空段算一个 +
 ```
 
 滚动的 `value` 支持 `up` / `down` / `left` / `right` 或 `方向:格数`（如 `down:5`），缺省为 `down`。
+
+`drag` 的 `value` 只接受 `"x,y"` 全局逻辑坐标（与 `list_windows` 的 bounds 同系），不提供相对位移：
+拖拽的语义是「从 A 拉到 B」，相对量会随元素尺寸变化指向意外位置，且无法用 bounds 校验。
+**起点与终点都要过窗口与屏幕校验**——只校验起点时，一次「从窗口内拖到屏外空隙」的操作
+会静默丢掉后半段轨迹，结果是元素被拖到半路就松开且不报错。
 
 > [!IMPORTANT]
 > 修饰键必须**同时**设两处才可靠：`CGEventSetFlags`（Chromium/Electron 靠它分发快捷键）
