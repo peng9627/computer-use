@@ -140,12 +140,6 @@ def discover(ports: Iterable[int] = DEFAULT_PORTS) -> list[dict[str, Any]]:
     return out
 
 
-def _port_open(port: int) -> bool:
-    with socket.socket() as s:
-        s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-
-
 # ---------------------------------------------------------------------------
 # 最小 WebSocket 客户端（仅文本帧）
 # ---------------------------------------------------------------------------

@@ -35,6 +35,19 @@ ENV_PATH = "COMPUTER_USE_AUDIT_FILE"
 #: 设为 ``1`` 可彻底关闭审计（仅用于性能敏感的实验）。
 ENV_DISABLE = "COMPUTER_USE_AUDIT_OFF"
 
+#: 这些动作的 ``value`` 是**用户内容**（密码、消息正文），不得进审计日志。
+#: 审计要记「做了什么、对哪个元素」，不需要记「输入了什么」。
+#: 放在这里而不是 dispatcher：CDP 与 dispatcher 两条路径都要用同一份名单，
+#: 分散定义迟早会有一条通道被漏掉。
+SECRET_ACTIONS: frozenset[str] = frozenset({"set_value", "type_text"})
+
+
+def redact(action: str | None, value: str | None) -> str | None:
+    """把携带用户内容的 ``value`` 换成占位符。其它动作原样返回。"""
+    if str(action) in SECRET_ACTIONS:
+        return "<redacted>"
+    return value
+
 
 def _disabled() -> bool:
     return os.environ.get(ENV_DISABLE) == "1"

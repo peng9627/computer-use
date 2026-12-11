@@ -10,13 +10,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from pathlib import Path
 from typing import Any
 
-from . import permissions, screens, windows as win_mod
+from . import audit, permissions, screens, windows as win_mod
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
 from .resolver import Resolver, refresh_ax
@@ -33,6 +32,14 @@ _DEFAULT_OUT_DIR = Path.home() / ".cache" / "computer-use" / "shots"
 #: ``register_points`` 对外承诺的「30 秒过期」对 CDP 就是空话，
 #: 而 `_cdp_refs` 会随每次取树无限增长。
 ID_TTL_SEC = 30.0
+
+#: CDP 通道支持的动作。必须在**解析页面/建连之前**校验：
+#: 早期版本把未知动作的报错放在链末尾，``act('c0','drag')`` 会先去
+#: ``list_targets`` 连一次浏览器，连不上时调用方收到的是「端口上没有页面」，
+#: 而真正的原因是「CDP 不支持 drag」——一个纯参数错误被报成了环境故障。
+_CDP_ACTIONS: frozenset[str] = frozenset(
+    {"press", "click", "focus", "right_click", "double_click", "scroll", "type_text"}
+)
 
 #: 采集时分配的 ID 形态：e*（AX）/ v*（视觉登记）/ c*（CDP）。
 #: 用它区分「参数没给全」和「快照过期」——两者都表现为查不到，但修法完全不同。
@@ -313,8 +320,52 @@ class ComputerUse:
             }
 
     def _cdp_act(self, element_id: str, action: Action, value: str | None) -> dict[str, Any]:
-        """CDP 节点的动作：DOM 层执行，不注入系统级事件。"""
+        """CDP 节点的动作：DOM 层执行，不注入系统级事件。
+
+        审计接线与 dispatcher 一致（attempt → done/blocked/error）：CDP 点击的是
+        真实页面上的真实按钮，
+        “为什么这个表单被提交了”同样需要可追溯，不能因为「没经过系统事件流」就不记。
+        这里不复用 dispatcher 的那套是因为 CDP 句柄不经过 resolver，
+        它连 pid/window_id 都没有（只有 port 与 backendNodeId）。
+        """
         ref = self._cdp_refs[element_id]
+        audit.record(
+            "attempt",
+            element_id=element_id,
+            action=str(action),
+            value=audit.redact(str(action), value),
+            channel="cdp",
+            port=ref.get("port"),
+            target_id=ref.get("target_id"),
+            backend_node_id=ref.get("backend_node_id"),
+        )
+        try:
+            return self._cdp_act_inner(element_id, action, value, ref)
+        except ComputerUseError as e:
+            audit.record(
+                "blocked", element_id=element_id, action=str(action),
+                channel="cdp", error=str(e.code), message=e.message,
+            )
+            raise
+        except Exception as e:  # noqa: BLE001 - 未知异常也要留痕
+            audit.record(
+                "error", element_id=element_id, action=str(action),
+                channel="cdp", error=type(e).__name__, message=str(e),
+            )
+            raise
+
+    def _cdp_act_inner(
+        self, element_id: str, action: Action, value: str | None, ref: dict[str, Any]
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        # 先判动作是否受支持，再碰网络：参数错误不该被报成环境故障。
+        if action not in _CDP_ACTIONS:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"CDP 通道不支持 {action}",
+                "可用：press / click / focus / right_click / double_click / scroll / type_text"
+                "（drag 暂未实现：DOM 层的拖拽需要 pointerdown/move/up 序列，尚未验证）",
+            )
         age = time.time() - ref.get("created_at", 0.0)
         if age > ID_TTL_SEC:
             # 过期句柄不能「尽量试一下」：backendNodeId 可能已被页面重建复用，
@@ -356,18 +407,22 @@ class ComputerUse:
                 raise ComputerUseError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")
             cdp.type_backend(port, ws, backend, value)
             detail = "DOM value + input/change"
-        else:
+        else:  # pragma: no cover - 已被 _CDP_ACTIONS 拦住
             raise ComputerUseError(
-                ErrorCode.ACTION_UNSUPPORTED,
-                f"CDP 通道不支持 {action}",
-                "可用：press / click / focus / right_click / double_click / scroll / type_text",
+                ErrorCode.ACTION_UNSUPPORTED, f"CDP 通道不支持 {action}"
             )
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        audit.record(
+            "done", element_id=element_id, action=str(action), channel="cdp",
+            ok=True, elapsed_ms=round(elapsed_ms, 2), detail=detail,
+        )
         return {
             "ok": True,
             "element_id": element_id,
             "action": action,
             "channel": "cdp",
             "degraded": False,
+            "elapsed_ms": round(elapsed_ms, 1),
             "detail": detail,
         }
 
@@ -603,6 +658,16 @@ class ComputerUse:
             # 能看出「这是一个采集时分配的 ID」，但绑定已经不在表里了。
             # 报 UNRESOLVABLE（「pid 与 window_id 至少提供一个」）会把排查方向
             # 引到参数写法上，而真实原因是快照过期——两张表都是 30 秒。
+            #
+            # 这里必须自己记审计：dispatcher 在下一行之后才接手，
+            # 而这条路径根本到不了它那里。不记的话，「拿着过期句柄去点
+            # 已经关闭的标签页 / 已重建的窗口」就是审计里唯一看不见的一类尝试。
+            audit.record(
+                "blocked", element_id=element_id, action=str(action),
+                value=audit.redact(str(action), value),
+                error=str(ErrorCode.STALE_ELEMENT),
+                message="句柄绑定不存在或已过期",
+            )
             raise ComputerUseError(
                 ErrorCode.STALE_ELEMENT,
                 f"元素 {element_id} 的绑定不存在或已超过 {ID_TTL_SEC:.0f}s",
@@ -610,6 +675,12 @@ class ComputerUse:
             )
         elif pid is None:
             if window_id is None:
+                audit.record(
+                    "blocked", element_id=element_id, action=str(action),
+                    value=audit.redact(str(action), value),
+                    error=str(ErrorCode.UNRESOLVABLE),
+                    message="pid 与 window_id 均未提供",
+                )
                 raise ComputerUseError(
                     ErrorCode.UNRESOLVABLE, "pid 与 window_id 至少提供一个"
                 )
@@ -696,7 +767,10 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         语义动作（走 AX，无系统输入事件，**不需要前台**）：
           press / set_value / focus / increment / decrement
         坐标注入（由前台应用接收，必须目标窗口在前台）：
-          click / right_click / double_click / scroll / type_text / key_press
+          click / right_click / double_click / scroll / drag / type_text / key_press
+
+        鼠标类动作（click / right_click / double_click / scroll / drag）对 e* 与 v* 都可直接用：
+        对 e* 会先投影成坐标目标再注入。控件 AXPress 无响应（自绘 / 被遮挡）时改用它。
 
         quiet（默认 true）：不打扰用户。判据是「这次动作会不会改变当前前台窗口」：
           - 目标已是前台 → 不改变前台 → 放行（用户正在用那个窗口）
@@ -709,6 +783,7 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
           set_value / type_text → 文本
           key_press           → "cmd+shift+t"（修饰键可多个，不识别会报错）
           scroll              → "down" / "up" / "left" / "right" / "down:3"
+          drag                → "x,y" 拖拽终点（**全局逻辑坐标**，与 list_windows 的 bounds 同系）
 
         verify=True 时对坐标注入动作做前后截图 diff，结果放在 change 字段：
         changed=false 且 suspect=no_visible_change 说明点下去了但界面没动
@@ -723,6 +798,9 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
 
         返回顺序：[图片, 元数据]。元数据含窗口逻辑 bounds、像素尺寸、scale，
         模型据此把"图上看到的位置"换算成全局逻辑坐标后传给 register_points。
+
+        fmt 只接受 png / jpeg / jpg / tiff。tiff 会被推断成 application/octet-stream，
+        模型看不到图，仅适合本地留存。
         """
         from mcp.server.mcpserver import Image
 

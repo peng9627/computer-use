@@ -16,7 +16,6 @@ from .types import (
     ActionResult,
     ComputerUseError,
     ErrorCode,
-    INJECTION_ACTIONS,
     Point,
     Role,
     SEMANTIC_ACTIONS,
@@ -42,14 +41,27 @@ COORD_FALLBACK: dict[str, str] = {
     "focus": "activate",
 }
 
-#: 这些动作的 value 是**用户内容**（密码、消息正文），不得进审计日志。
-#: 审计要记「做了什么、对哪个元素」，不需要记「输入了什么」。
-_SECRET_BEARING_ACTIONS: frozenset[str] = frozenset({"set_value", "type_text"})
-
 #: 在 AX 侧没有实现、只能走键盘/剪贴板通道的动作。
 #: 它们对 AX 元素同样合法（例如对 AX TextArea 打字），必须先投影成坐标目标
 #: 再交给键盘通道，否则会落到「动作与通道不匹配」的兜底分支并误导排查方向。
 _KEY_ACTIONS: tuple[str, ...] = ("type_text", "key_press", "activate")
+
+#: 在 AX 侧没有实现、只能往屏幕注入鼠标事件的动作。
+#: 为什么它们对 AX 元素也合法：调用方拿到 AX 节点后完全可能想「用真实鼠标点它」——
+#: 例如 AXPress 在某个控件上无响应，或需要触发 hover/按下态。这与 ``press`` 的区别
+#: 是语义而不是合法性：``press`` 走 IPC（不要前台），``click`` 走事件流（要前台）。
+#: 早期版本没投影，直接报「动作 click 与通道 ax 不匹配」，调用方会以为「这个元素不是 AX 的」，
+#: 于是反复重取树，却永远不会成功。
+_POINTER_ACTIONS: tuple[str, ...] = (
+    "click",
+    "right_click",
+    "double_click",
+    "scroll",
+    "drag",
+)
+
+#: 所有「AX 侧无实现、必须投影成坐标目标」的动作。
+_PROJECT_TO_COORD: frozenset[str] = frozenset(_KEY_ACTIONS) | frozenset(_POINTER_ACTIONS)
 
 #: 一定需要「目标窗口在前台」的动作。
 #:
@@ -145,7 +157,7 @@ class Dispatcher:
             kind=target.kind,
             channel=target.channel,
             action=str(action),
-            value=value if action not in _SECRET_BEARING_ACTIONS else "<redacted>",
+            value=audit.redact(str(action), value),
             label=target.label[:120],
             allow_risky=allow_risky,
             quiet=quiet,
@@ -257,17 +269,19 @@ class Dispatcher:
                 f"AX {origin} 失败，已降级为 {fallback}（元素 {target.element_id}）"
             )
 
-        # 1a) AX 元素 + 键盘动作：投影成坐标目标后交给键盘通道。
+        # 1a) AX 元素 + 只能在坐标/键盘通道实现的动作：投影成坐标目标后继续。
         #     这类动作在 AX 侧没有对应实现，也不是「降级失败」，不该报错。
-        if target.kind == "ax" and action in _KEY_ACTIONS:
-            target = self._degrade_to_coord(target)
-            if target is None:
+        if target.kind == "ax" and action in _PROJECT_TO_COORD:
+            projected = self._degrade_to_coord(target)
+            if projected is None:
                 raise ComputerUseError(
                     ErrorCode.ACTION_UNSUPPORTED,
                     f"动作 {action} 需要窗口坐标校验，但元素 {target.element_id} 无可用边界",
                     "文本类元素通常有边界；若确实缺失，请先 focus 该元素再重试",
                 )
-            degraded_from_ax = False  # 这不是降级，是动作本来就走键盘通道
+            target = projected
+            # 这不是降级：动作本来就走坐标/键盘通道，不标记 degraded。
+            degraded_from_ax = False
 
         # 2) 安静模式闸门：判断「这次动作会不会改变当前前台窗口」。
         #    必须在执行前判定——执行后再看前台就已经打扰过用户了。

@@ -10,7 +10,6 @@ import time
 from typing import Any
 
 from ..types import (
-    Channel,
     ComputerUseError,
     ErrorCode,
     Rect,

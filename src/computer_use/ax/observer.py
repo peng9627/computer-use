@@ -170,8 +170,16 @@ class Observer:
         return ok
 
     def add_app(self) -> int:
-        """订阅整个应用（拿到窗口创建/切换等应用级事件）。"""
-        return self.add(self._AS.AXUIElementCreateApplication(self.pid))
+        """订阅整个应用（拿到窗口创建/切换等应用级事件）。
+
+        必须走 ``provider.app_element()`` 而不是直接 ``AXUIElementCreateApplication``：
+        后者不会设消息超时，而``AXObserverAddNotification`` 会向目标进程发 IPC。
+        应用卡死时这次订阅会无限期阻塞，把 MCP 工作线程卡死；
+        ``wait_change`` 的 ``timeout`` 只约束**事件循环**，约束不了登记阶段。
+        """
+        from .provider import app_element
+
+        return self.add(app_element(self.pid))
 
     # -- 等待 ------------------------------------------------------------
 

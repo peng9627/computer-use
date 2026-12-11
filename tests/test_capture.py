@@ -108,6 +108,46 @@ def _touch(path: Path, age_sec: float) -> Path:
     return path
 
 
+# --------------------------------------------------------------------------
+# fmt 白名单
+# --------------------------------------------------------------------------
+
+
+def test_normalize_format_defaults_to_png():
+    assert capture.normalize_format(None) == "png"
+    assert capture.normalize_format("") == "png"
+
+
+def test_normalize_format_accepts_supported_values():
+    for v in ("png", "jpeg", "jpg", "tiff", "PNG", " JPEG "):
+        assert capture.normalize_format(v) == v.strip().lower()
+
+
+@pytest.mark.parametrize("bad", ["png/../../x", "gif", "webp", ".png", "p ng", ".."])
+def test_normalize_format_rejects_unknown(bad):
+    """fmt 会被拼进文件名。不校验就能把截图写到目标目录之外。"""
+    with pytest.raises(ComputerUseError) as ei:
+        capture.normalize_format(bad)
+    assert "不支持的截图格式" in ei.value.message
+
+
+def test_capture_window_validates_fmt_before_touching_disk(tmp_path, monkeypatch):
+    """非法 fmt 必须在创建目录/调 screencapture 之前就被拦下。
+
+    否则 screencapture 对非法 ``-t`` 只返回 exit=1 且不落盘，
+    调用方会看到「截图输出为空」并被误导去查屏幕录制权限。
+    """
+    import computer_use.vision.capture as cap_mod
+
+    touched = []
+    monkeypatch.setattr(cap_mod, "get_window", lambda wid: touched.append("win"))
+
+    with pytest.raises(ComputerUseError):
+        capture.capture_window(1, out_dir=tmp_path, fmt="png/../../evil")
+    assert touched == []
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_prune_shots_removes_expired_and_keeps_fresh(tmp_path):
     old = _touch(tmp_path / "win141_1.png", capture.SHOT_TTL_SEC + 60)
     new = _touch(tmp_path / "win141_2.png", 5)

@@ -20,15 +20,11 @@
 from __future__ import annotations
 
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..types import ComputerUseError, ErrorCode
-
-#: 临时文件根目录。单测可用 monkeypatch 改到 tmp_path，避免污染系统临时目录。
-TMP_ROOT = Path(tempfile.gettempdir())
 
 #: 降采样后的比对尺寸。48×48 已足够区分「界面变了」与「界面没变」，
 #: 同时让单次比对成本固定在常数级，与窗口大小无关。
@@ -193,12 +189,11 @@ def snapshot(window_id: int, size: int = DEFAULT_SAMPLE, out_dir: Path | None = 
     return cap.path, _sample_pixels(cap.path, size)
 
 
-def _dispose(path: Path, base: Path | None = None) -> None:
-    """删掉采样用过的临时截图。不给 base 就删截图本身。"""
-    try:
-        Path(base or path).unlink(missing_ok=True)
-    except OSError:
-        pass
+def _dispose(path: Path) -> None:
+    """删掉采样用过的临时截图（若躺在我们自建的临时目录里，连目录一起）。"""
+    from .capture import drop_shot
+
+    drop_shot(path)
 
 
 def diff_window(
@@ -214,15 +209,19 @@ def diff_window(
     反而更容易判定为"变了"。0.12s 在实测里能跳过绝大多数 100ms 内的过渡。
     """
     started = time.perf_counter()
+    owns_before = before is None
     try:
         if before is None:
             before = snapshot(window_id, size)
-            owns_before = True
         else:
             time.sleep(settle_sec)
-            owns_before = False
         after = snapshot(window_id, size)
     except ComputerUseError as e:
+        # 第一张拍成了、第二张失败：基准图（及其自建目录）也要收。
+        # 不手的话“每次截图失败漏一份 PNG + 一个目录”，正是这个模块
+        # 一直在清的东西。
+        if owns_before and before is not None:
+            _dispose(before[0])
         return DiffResult(
             changed=False, ratio=0.0, sample=size,
             capture_ms=(time.perf_counter() - started) * 1000,
@@ -252,12 +251,18 @@ def take_before(window_id: int, size: int = DEFAULT_SAMPLE) -> tuple[Path, list[
 
 
 def cleanup(before) -> None:
+    """释放 ``take_before`` 得到的基准图。
+
+    不能只 ``unlink``：``snapshot`` 不传 ``out_dir`` 时每次都 ``mkdtemp``，
+    只删文件会在 ``$TMPDIR`` 里留下一个空目录（真机实测堆到了 69 个）。
+    ``drop_shot`` 只删「系统临时目录下、带我们前缀、且已空」的目录，
+    调用方指定过的目录不会被误删。
+    """
     if before is None:
         return
-    try:
-        Path(before[0]).unlink(missing_ok=True)
-    except OSError:
-        pass
+    from .capture import drop_shot
+
+    drop_shot(before[0])
 
 
 def compare_dumps(path_a: str | Path, path_b: str | Path, size: int = DEFAULT_SAMPLE) -> DiffResult:

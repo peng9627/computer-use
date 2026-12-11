@@ -16,6 +16,7 @@ import pytest
 
 from computer_use import ax as ax_pkg
 from computer_use.ax import observer as obs_mod
+from computer_use.ax import provider as prov_mod
 from computer_use.ax.observer import NOTIFICATIONS, Change, Observer, wait_change
 from computer_use.types import ComputerUseError, ErrorCode
 
@@ -27,6 +28,8 @@ class _FakeAS:
         self.create_err = create_err
         self.add_returns = add_returns or {}
         self.added: list[tuple[object, str]] = []
+        #: 记录 AXUIElementSetMessagingTimeout 的调用，验证「订阅阶段也有超时上限」
+        self.messaging_timeouts: list[tuple[object, float]] = []
 
     def AXObserverCreate(self, pid, cb, ctx):  # noqa: N802 - 模仿 C API
         return self.create_err, (object() if self.create_err == 0 else None)
@@ -37,6 +40,10 @@ class _FakeAS:
 
     def AXUIElementCreateApplication(self, pid):  # noqa: N802
         return ("app", pid)
+
+    def AXUIElementSetMessagingTimeout(self, el, seconds):  # noqa: N802
+        self.messaging_timeouts.append((el, seconds))
+        return 0
 
     def AXObserverGetRunLoopSource(self, observer):  # noqa: N802
         return "source"
@@ -66,6 +73,9 @@ def fake_env(monkeypatch):
     monkeypatch.setattr(obs_mod, "_AS", lambda: fake_as)
     monkeypatch.setattr(obs_mod, "_CF", lambda: fake_cf)
     monkeypatch.setattr(obs_mod, "_wrap_callback", lambda fn: (fn, None))
+    # ``add_app`` 走 ``provider.app_element()``（为了拿到消息超时），
+    # 所以 provider 的 ``_AS`` 也必须指向同一个替身。
+    monkeypatch.setattr(prov_mod, "_AS", lambda: fake_as)
     return fake_as, fake_cf
 
 
@@ -150,6 +160,18 @@ def test_add_app_uses_application_element(fake_env):
     ob = Observer(4242)
     assert ob.add_app() == len(NOTIFICATIONS)
     assert fake_as.added[0][0] == ("app", 4242)
+
+
+def test_add_app_sets_messaging_timeout(fake_env):
+    """订阅阶段同样会发 IPC：卡死应用必须在这个阶段就有上限。
+
+    ``wait_change`` 的 ``timeout`` 只约束事件循环，约束不了「登记订阅」这一次调用。
+    """
+    fake_as, _ = fake_env
+    Observer(4242).add_app()
+    assert fake_as.messaging_timeouts == [(
+        ("app", 4242), prov_mod.AX_MESSAGING_TIMEOUT_SEC
+    )]
 
 
 def test_add_keeps_element_reference(fake_env):

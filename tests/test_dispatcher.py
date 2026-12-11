@@ -241,3 +241,69 @@ def test_injected_point_is_auditable(monkeypatch, front):
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(200, 200, 40, 20), 0.9)])
     res = Dispatcher(r).act(42, 7, "v1", "click")
     assert res.to_dict()["injected_point"] == {"x": 220.0, "y": 210.0}
+
+
+# ---------------------------------------------------------------------------
+# AX 元素 + 鼠标类注入动作
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def screen(monkeypatch):
+    """固定一块 3360×2100（逻辑 1680×1050）的主屏，脏掉真实显示器枚举。"""
+    import computer_use.screens as screens
+
+    class _D:
+        display_id = 1
+        scale = 2.0
+
+    monkeypatch.setattr(screens, "display_at", lambda p, ds=None: _D())
+    return _D()
+
+
+@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "scroll", "drag"])
+def test_ax_target_accepts_pointer_actions(monkeypatch, front, screen, action):
+    """AX 元素 + 鼠标类动作必须投影成坐标目标，不能报「与通道 ax 不匹配」。
+
+    真机上的现实场景：某个控件 ``AXPress`` 无响应（自绘控件 / 被遮挡），
+    调用方自然想改用真实鼠标点它。旧代码把这类请求当成「动作与通道不匹配」，
+    调用方会以为「这个元素不是 AX 的」，反复重取树也永远不会成功。
+    """
+    r = _resolver_with_ax_target(monkeypatch)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    value = "300,300" if action == "drag" else ("down" if action == "scroll" else None)
+
+    res = Dispatcher(r).act(42, 7, "e0", action, value=value, quiet=False)
+    assert res.ok and res.channel == "vision"
+    # 不是降级：动作本来就走注入通道，标记 degraded 会让调用方以为 AX 坏了
+    assert res.degraded is False
+    assert coord.points == [(action, Point(220, 210))]
+
+
+def test_ax_target_pointer_action_without_bounds_raises(monkeypatch, front, screen):
+    """无边界就没坐标可注入，必须报错并指向可用的替代手段。"""
+    r = _resolver_with_ax_target(monkeypatch, bounds=None)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+
+    with pytest.raises(ComputerUseError) as ei:
+        Dispatcher(r).act(42, 7, "e0", "click", quiet=False)
+    assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
+    assert "边界" in ei.value.message
+    assert coord.points == []
+
+
+def test_ax_target_pointer_action_does_not_call_ax(monkeypatch, front, screen):
+    """鼠标类动作不能在 AX 侧先试一次：``press`` 与 ``click`` 副作用不同，
+    拿 AXPress 顶替 click 会改变行为（例如只高亮不弹出菜单）。"""
+    from computer_use.ax import actions as ax_actions
+
+    r = _resolver_with_ax_target(monkeypatch)
+    ax = FakeAx(True)
+    monkeypatch.setattr(ax_actions, "execute", ax.execute)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+
+    Dispatcher(r).act(42, 7, "e0", "click", quiet=False)
+    assert ax.calls == []

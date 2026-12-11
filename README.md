@@ -14,7 +14,7 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 视觉截图 + 坐标换算 | ✅ 真机验证（3360×2050 像素 → scale 2.0，宽高一致） |
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 544（噪音已剔除） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
-| Resolver / Dispatcher / 四道安全检查 | ✅ 386 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线） |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 426 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描） |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -26,8 +26,8 @@ macOS 桌面自动化的 MCP Server。以 **Accessibility 树为主路径**，�
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
 | 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
 | 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
-| 动作审计日志 | ✅ `~/.cache/computer-use/audit.jsonl`；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作 |
-| 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件 |
+| 动作审计日志 | ✅ `~/.cache/computer-use/audit.jsonl`；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
+| 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件；`fmt` 走白名单（`png/jpeg/jpg/tiff`）；自建的 `computer-use-*` 临时目录用后即删（三条判据同时成立才 `rmdir`，调用方给的目录不碰） |
 
 ## 快速开始
 
@@ -240,6 +240,16 @@ act("e12", "key_press", value="cmd++=")        # 字面加号：连续 ++ 之间
 拖拽的语义是「从 A 拉到 B」，相对量会随元素尺寸变化指向意外位置，且无法用 bounds 校验。
 **起点与终点都要过窗口与屏幕校验**——只校验起点时，一次「从窗口内拖到屏外空隙」的操作
 会静默丢掉后半段轨迹，结果是元素被拖到半路就松开且不报错。
+
+这组动作对 **AX 元素（`e*`）同样可用**，不必先登记成视觉点：拿到 `e12` 后直接
+`act("e12", "click")` 会把它投影成坐标目标再注入。典型场景是某个控件 `AXPress` 无响应
+（自绘控件 / 被遮挡），需要改用真实鼠标。反过来 `press` 不会退化成 `click`——前者是 IPC
+（不需前台），后者是事件流（要前台），副作用不同。
+
+> [!WARNING]
+> 鼠标注入动作对 `e*` 可用，但仍受**安静模式**约束：目标窗口不在前台且需要系统事件流时
+> 会报 `NOT_QUIET_CAPABLE`。想对后台窗口「静默点一下」在 macOS 上做不到，`quiet=false`
+> 只是显式放弃这个限制。
 
 > [!IMPORTANT]
 > 修饰键必须**同时**设两处才可靠：`CGEventSetFlags`（Chromium/Electron 靠它分发快捷键）

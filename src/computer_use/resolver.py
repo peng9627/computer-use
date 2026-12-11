@@ -13,7 +13,6 @@ from typing import Any
 
 from .ax import provider as ax_provider
 from .types import (
-    Channel,
     ComputerUseError,
     ErrorCode,
     Rect,

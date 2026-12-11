@@ -137,6 +137,10 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
   `AXUIElementSetMessagingTimeout(2.0)`，该属性**按元素生效并向下继承**，一次设置覆盖整棵子树。
   2s 的取值依据：正常应用单属性往返 < 10ms，留两个数量级余量；卡死应用则快速失败并把
   「应用无响应」如实报给调用方，而不是让对方等到超时也不知道发生了什么
+- **超时必须覆盖订阅阶段**：``wait_change`` 的 ``timeout`` 只约束事件循环，
+  约束不了 ``AXObserverAddNotification`` 这一次 IPC。所以 ``Observer.add_app()``
+  也必须走 ``app_element()``，自己调 ``AXUIElementCreateApplication`` 就拿不到超时，
+  卡死应用时会在「登记订阅」这一步无限阻塞
 
 ### 5.3 定位优先级
 
@@ -444,6 +448,19 @@ flowchart TD
 `act` 的 `action`：`press / set_value / focus / increment / decrement`（语义）与
 `click / right_click / double_click / scroll / drag / type_text / key_press`（注入）。
 
+> [!IMPORTANT]
+> `screenshot` 的 `fmt` 是**白名单**：`png / jpeg / jpg / tiff`。`fmt` 会被拼进输出文件名，
+> `png/../../x` 这类值能把图写到目录之外，而 screencapture 对非法 `-t` 只返回 exit=1 且不落盘
+> （错误信息为空），调用方会看到「截图输出为空」并被误导去查屏幕录制权限。
+> 另注意 `tiff` 作为 MCP `Image` 会被推断成 `application/octet-stream`，模型看不到图，
+> 只适合本地留存。
+
+`action` 与通道的关系不是「元素是什么通道就只能用什么动作」：`click` / `drag` / `scroll` 这类
+**鼠标注入动作对 AX 元素同样合法**（典型场景：某个控件 `AXPress` 无响应，需改用真实鼠标点），
+实现上会先投影成坐标目标再走注入通道，且**不标记 `degraded`**——那是「AX 坏了」的意思，
+而这里只是动作本来就不在 AX 实现。反过来，`press` 与 `click` 不会互相顶替：前者走 IPC
+（不需前台、不产生事件），后者走事件流（需前台），副作用不同。
+
 注入类动作的参数约定：
 
 | action | value | 说明 |
@@ -531,8 +548,8 @@ computer-use/
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪） |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键）；`drag` 与 `fmt=jpeg/tiff` 仅离线验证 |
-| resolver / dispatcher | 已实现，386 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验） |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键）；`drag` 与 `fmt=jpeg/tiff` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
+| resolver / dispatcher | 已实现，426 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |
@@ -540,7 +557,7 @@ computer-use/
 | 注入后变化校验（`verify`） | 已实现，真机验证（打字 0.00477 / 放大 0.01302 / 静帧 0.0 / 点偏 0.0）；AX 语义动作同样生效 |
 | 可配置危险清单（`policy`） | 已实现，真机验证（配置文件 `words` / `allow` 生效，`sender` 不误伤） |
 | 多屏混合 DPI（`screens`） | 已实现；单屏真机验证，负 origin / 混合 scale 仅单测 |
-| 审计日志（`audit`） | 已实现；写入/脱敏/轮转/只读容错单测，真机验证写入 |
+| 审计日志（`audit`） | 已实现；写入/脱敏/轮转/只读容错单测，真机验证写入。覆盖 dispatcher 与 CDP 两条路径（attempt / done / blocked / error），含「句柄过期」这类到不了 dispatcher 的拦截 |
 | 截图缓存清理（`prune_shots`） | 已实现；TTL 与批量上限单测，真机验证删除 3 个旧图、不碰外部文件 |
 | 安静模式（`quiet`） | 已实现，真机验证（后台 click/type_text/key_press 全拒且前台未变；press 降级拒绝保留原动作名） |
 
@@ -569,6 +586,28 @@ computer-use/
     - 新增 `drag`（端点同样过窗口/屏幕校验）
     - 审计日志（attempt / done / blocked / error，敏感 value 脱敏，8MB 轮转）
     - 截图缓存 TTL 清理（只删自己的 `win*`）
+12. ~~边界收紧：参数注入、通道误报、审计盲区~~ ✅
+    - `fmt` 白名单（`png / jpeg / jpg / tiff`）：脏值会拼进输出文件名把图写到目录外，
+      而 screencapture 对非法 `-t` 只返回 exit=1 且不落盘，调用方会被误导去查屏幕录制权限
+    - AX 元素 + 鼠标类动作（`click` / `right_click` / `double_click` / `scroll` / `drag`）
+      投影成坐标目标，不再报「动作 click 与通道 ax 不匹配」；不标记 `degraded`（本来就走注入通道）
+    - CDP 动作接入审计（attempt / done / blocked / error），脱敏名单收敛到 `audit.SECRET_ACTIONS`
+      一处（两条通道共用，分开定义迟早漏一条）
+    - `act` 在到达 dispatcher **之前**的两种拒绝（句柄过期 / pid 与 window_id 都没给）也补审计
+    - CDP 动作支持性校验前置到建连之前：`act('c0','drag')` 不再先去 `list_targets` 连浏览器，
+      否则参数错误会被报成「端口上没有页面」
+    - `Observer.add_app()` 改用 `provider.app_element()`：订阅阶段同样有 IPC，
+      `wait_change` 的 timeout 约束不了它
+    - 清理死导入（`dispatcher` 的 `INJECTION_ACTIONS`、`provider` 的 `Channel`、`mcp_server` 的 `json`）
+    - 临时截图目录不再泄漏：`capture_window(out_dir=None)` 每次都 `mkdtemp` 一个
+      `computer-use-*`，而清理只 `unlink` 图片、从不 `rmdir` —— 真机 `$TMPDIR`
+      实测堆了 69 个空目录（764K，只增不减）。新增 `capture.drop_shot()`：
+      「父目录 = 系统临时目录 + 带我们前缀 + 已空」三条全满足才 `rmdir`，
+      调用方指定的 `out_dir` 永不会被删；失败路径也一并收敛（不留空目录）
+    - `diff_window` 的「基准图拍成了、第二张失败」分支也不再漏：旧写法直接
+      `return unknown=True`，而基准图既没交给调用方也没删，PNG + 目录双漏
+    - 死代码清理：`cdp._port_open`（先探测端口再连，实际一直是 `list_targets` 自己超时）
+      与 `diff._dispose` 的双参数形态（只有一个参数在传）
 
 ## 14. 未决问题
 

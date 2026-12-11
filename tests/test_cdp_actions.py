@@ -356,5 +356,77 @@ def test_click_backend_does_not_focus_as_fallback(monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# CDP 动作审计
+# --------------------------------------------------------------------------
+
+
+def _audit_rows():
+    from computer_use import audit
+
+    path = audit.audit_path()
+    if not path.exists():
+        return []
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+def _clear_audit():
+    from computer_use import audit
+
+    audit.audit_path().unlink(missing_ok=True)
+
+
+def test_cdp_action_writes_attempt_and_done(server, monkeypatch):
+    """CDP 点击不留痕是审计的漏洞：页面上的按钮被点了，事后无法追溯。"""
+    _prep(monkeypatch)
+    server.get_ui_tree(window_id=9)
+    _ws(monkeypatch)
+    monkeypatch.setattr(cdp, "click_backend", lambda *a, **kw: None)
+    _clear_audit()
+    server.act("c0", "click")
+    events = [r["event"] for r in _audit_rows() if r.get("element_id") == "c0"]
+    assert events == ["attempt", "done"], events
+
+
+def test_cdp_type_text_redacts_value(server, monkeypatch):
+    """移植自 dispatcher 的脱敏规则：审计记「做了什么」，不记「输入了什么」。"""
+    _prep(monkeypatch, role=Role.TEXT_FIELD)
+    server.get_ui_tree(window_id=9)
+    _ws(monkeypatch)
+    monkeypatch.setattr(cdp, "type_backend", lambda *a, **kw: None)
+    _clear_audit()
+    server.act("c0", "type_text", value="hunter2-my-password")
+    rows = [r for r in _audit_rows() if r.get("action") == "type_text"]
+    assert rows, "type_text 必须留痕"
+    attempt = next(r for r in rows if r["event"] == "attempt")
+    assert attempt["value"] == "<redacted>"
+    # 要从整份日志层面确认：明文绝不能出现在任何一行（包括 done / 异常消息）
+    assert "hunter2" not in json.dumps(_audit_rows(), ensure_ascii=False)
+
+
+def test_cdp_unsupported_action_is_recorded_as_blocked(server, monkeypatch):
+    """被拒的动作同样要留痕——「尝试过但被拦下」与「执行成功」同等重要。"""
+    _prep(monkeypatch)
+    server.get_ui_tree(window_id=9)
+    _clear_audit()
+    with pytest.raises(ComputerUseError):
+        server.act("c0", "drag", value="50,50")
+    rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
+    assert [r["event"] for r in rows] == ["attempt", "blocked"]
+    assert rows[-1]["error"] == str(ErrorCode.ACTION_UNSUPPORTED)
+
+
+def test_cdp_stale_handle_is_recorded_as_blocked(server, monkeypatch):
+    _prep(monkeypatch)
+    server.get_ui_tree(window_id=9)
+    server._cdp_refs["c0"]["created_at"] = 0.0
+    _clear_audit()
+    with pytest.raises(ComputerUseError):
+        server.act("c0", "click")
+    rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
+    assert rows[-1]["event"] == "blocked"
+    assert rows[-1]["error"] == str(ErrorCode.STALE_ELEMENT)
+
+
+# --------------------------------------------------------------------------
 # c* 句柄必须绑定到具体页面：多标签页不许把动作打到错的页面
 # --------------------------------------------------------------------------
