@@ -11,12 +11,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from computer_use import mcp_server as srv
+from computer_use import permissions as perm_mod
 from computer_use import platform as plat_mod
 from computer_use import windows as win_mod
-from computer_use.types import ComputerUseError, ErrorCode, Point, Rect, WindowInfo
-from computer_use.vision import capture, coords
+from computer_use.types import (
+    ComputerUseError,
+    ErrorCode,
+    Point,
+    Rect,
+    Role,
+    TreeNode,
+    WindowInfo,
+)
+from computer_use.vision import capture, cdp, coords
 
 WIN = WindowInfo(window_id=4321, pid=88, app="chrome", title="t", bounds=Rect(0, 0, 800, 600))
 
@@ -183,3 +195,99 @@ def test_inject_hint_mentions_next_step(err):
     assert hint
     # 两种错误都要给出「换一条路」，而不是让调用方反复重试同一个动作
     assert ("桌面" in hint) or ("CDP" in hint) or ("权限" in hint)
+
+
+# ---------------------------------------------------------------------------
+# 通道优先级：CDP 必须在「平台没有 AX → 直接视觉」之前
+# ---------------------------------------------------------------------------
+
+
+class _FakeCap:
+    """视觉通道的替身：只给降级路径需要的字段。"""
+
+    def __init__(self, window: WindowInfo = WIN, scale: float = 2.0):
+        self.window = window
+        self.scale = scale
+        self.pixel_width = int(window.bounds.width * scale)
+        self.pixel_height = int(window.bounds.height * scale)
+        self.path = Path("/dev/null")
+
+    def pixel_to_logical(self, x, y):
+        return Point(self.window.bounds.x + x / self.scale,
+                     self.window.bounds.y + y / self.scale)
+
+    def to_dict(self):
+        return {"path": "/dev/null", "scale": self.scale}
+
+
+def test_windows_reaches_cdp_before_visual_fallback(on_windows, monkeypatch):
+    """Windows 上 ``can_accessibility()`` 恒假，CDP 不能被那个分支截走。
+
+    这是真 bug 的回归锁：曾经的顺序是「UIA → 没有 AX 就返回视觉」，而
+    Windows 恰恰永远没有 AX，于是开 ``--remote-debugging-port`` 的浏览器
+    也只能拿到一张截图。CDP 是绕开桌面边界（注入要前台、截图要看得见桌面）
+    的唯一通道，丢了它不是性能问题而是功能缺失。
+    """
+    monkeypatch.setattr(plat_mod, "can_uia", lambda: True)
+    monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
+    chrome = WindowInfo(9, 77, "Google Chrome", "t", Rect(0, 0, 800, 600))
+    monkeypatch.setattr(win_mod, "list_windows_by_pid", lambda pid: [chrome])
+    monkeypatch.setattr(
+        cdp, "available", lambda ports=cdp.DEFAULT_PORTS: {
+            "available": True, "ports": [9222], "targets": [],
+        }
+    )
+    nodes = [TreeNode(element_id="", role=Role.BUTTON, label="搜索",
+                      elements_ref={"backendNodeId": 11, "nodeId": "2"})]
+    monkeypatch.setattr(
+        cdp, "snapshot_tree",
+        lambda p, tid=None, timeout=8.0: (
+            nodes, {"port": p, "node_count": len(nodes), "target_id": "TAB-1"}),
+    )
+    monkeypatch.setattr(
+        srv.vision_capture, "capture_window",
+        lambda *a, **kw: pytest.fail("CDP 可用时不该先截图"),
+    )
+
+    out = srv.ComputerUse().get_ui_tree(window_id=9)
+    assert out["channel"] == "cdp"
+    assert out["roots"][0]["id"] == "c0"
+
+
+# ---------------------------------------------------------------------------
+# 权限自述：``ok`` 必须在 Windows 上表达「UIA 或截图任一可用」
+# ---------------------------------------------------------------------------
+
+
+def test_permissions_ok_on_windows_counts_uia(on_windows, monkeypatch):
+    """只靠 UIA 就该判定「能开工」。
+
+    ``accessibility`` 在 Windows 上永远是 False（系统没这套接口），沿用
+    macOS 的 ``accessibility and screen_recording`` 会让 ``ok`` 恒假，
+    而 ``permissions`` 工具的返回值正是靠它告诉调用方能不能开工。
+    """
+    monkeypatch.setattr(perm_mod, "check_accessibility", lambda: False)
+    monkeypatch.setattr(perm_mod, "check_screen_recording", lambda: False)
+    monkeypatch.setattr(plat_mod, "can_uia", lambda: True)
+
+    state = perm_mod.inspect()
+    assert state.ok is True
+    assert "UI Automation" in state.note
+    assert "暂未实现 UIA" not in state.note
+
+
+def test_permissions_ok_on_windows_needs_one_channel(on_windows, monkeypatch):
+    monkeypatch.setattr(perm_mod, "check_accessibility", lambda: False)
+    monkeypatch.setattr(perm_mod, "check_screen_recording", lambda: False)
+    monkeypatch.setattr(plat_mod, "can_uia", lambda: False)
+
+    assert perm_mod.inspect().ok is False
+
+
+def test_permissions_ok_on_macos_is_unchanged(monkeypatch):
+    """macOS 判定不能被 Windows 分支带着跑偏：两条通道缺一不可。"""
+    monkeypatch.setattr(perm_mod, "check_accessibility", lambda: True)
+    monkeypatch.setattr(perm_mod, "check_screen_recording", lambda: False)
+    state = perm_mod.inspect()
+    assert state.ok is False
+    assert state.note == ""

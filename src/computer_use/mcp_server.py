@@ -204,6 +204,21 @@ class ComputerUse:
         if force_vision:
             return self._vision_tree(pid, window_id, reason="force_vision")
 
+        # CDP 优先于语义树（AX / UIA）：网页内容在 AX 里只是单个 AXWebArea，
+        # 在 UIA 里只是单个 Document 节点，内部的按钮、输入框都拿不到；
+        # CDP 能给出与 AX 同构的真实语义树。只有浏览器开了
+        # --remote-debugging-port 才有，拿不到就静静回到 AX / UIA。
+        #
+        # 位置很关键：必须在 ``can_uia`` / ``can_accessibility`` 两个平台判定
+        # **之前**。Windows 上 ``can_accessibility`` 恒为 False，后面那段会直接
+        # return 到视觉通道，CDP 永远没机会跑；而 CDP 恰是绕开 Windows 桌面
+        # 边界（注入要求目标窗口在前台、截图要求那块桌面可见）的唯一通道，
+        # 丢了它就只能拿到一张截图当树。
+        if self._pid_is_browser(pid):
+            cdp_out = self._try_cdp(window_id)
+            if cdp_out is not None:
+                return cdp_out
+
         # UIA 优先于视觉：Windows 没有 AX 树，但有 UI Automation。
         # 早于 ``can_accessibility`` 判定——那条路在 Windows 上恒为 False，
         # 会把这台机器直接钉死在视觉通道上，UIA 永远没机会跑。
@@ -227,14 +242,6 @@ class ComputerUse:
                 pid, window_id, reason="PLATFORM_NO_AX",
                 degraded_from="uia" if plat.WINDOWS else "ax",
             )
-
-        # CDP 优先于 AX：网页内容在 AX 里只是单个 AXWebArea，
-        # 内部节点拿不到；CDP 能给出与 AX 同构的真实语义树。
-        # 但只有浏览器开了 --remote-debugging-port 才有，拿不到就静静回到 AX。
-        if self._pid_is_browser(pid):
-            cdp_out = self._try_cdp(window_id)
-            if cdp_out is not None:
-                return cdp_out
 
         # AX 主路径。无权限时不要直接抛给调用方——视觉通道不需要辅助功能权限，
         # 正好是这条路的兜底，唯一代价是要有屏幕录制权限。

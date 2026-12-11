@@ -1,6 +1,6 @@
 # computer-use 设计文档
 
-macOS 桌面自动化 MCP Server。核心思路：**以 Accessibility 树为主路径，视觉截图 + 坐标注入为兜底路径，两者共用同一套 `element_id → action` 抽象。**
+macOS 与 Windows 桌面自动化 MCP Server。核心思路：**以语义树为主路径（macOS 走 Accessibility，Windows 走 UI Automation），视觉截图 + 坐标注入为兜底路径，两者共用同一套 `element_id → action` 抽象。**
 
 ## 1. 设计目标
 
@@ -11,7 +11,12 @@ macOS 桌面自动化 MCP Server。核心思路：**以 Accessibility 树为主�
 | 安全收敛 | 坐标注入属于高风险动作，默认受更严格约束 |
 | 可观测 | 每次操作返回"用了哪条路径、命中了哪个节点、耗时多少" |
 
-非目标：通用 GUI 万能代理、跨平台（Windows/Linux）、游戏反检测对抗。
+非目标：通用 GUI 万能代理、Linux 桌面（没有 AX 也没有 UIA，只有视觉通道）、游戏反检测对抗。
+
+> [!NOTE]
+> Windows 不是非目标：它的语义通道由 `uia/` 提供，与 `ax/` 并列。两者共用
+> `TreeSnapshot` 与 `element_id → action` 抽象，但采集方式完全不同（AX 是逐属性
+> IPC 递归，UIA 是一次性取子树再内存重整），所以裁剪策略不能互相复用。
 
 ## 2. 分层架构
 
@@ -356,13 +361,21 @@ flowchart LR
 跨屏且 scale 不同时明确警告「边界处会有误差，建议分窗口操作」——单一 scale 在混合 DPI 下永远错一半。
 
 **审计日志**（`audit.py`）。桌面上没有 shell history：注入的 CGEvent 不留任何痕迹。
-一旦出现「谁把订单提交了」，没有持久记录就只能靠猜。因此每个写操作都落一行 JSONL（`~/.cache/computer-use/audit.jsonl`）：
+一旦出现「谁把订单提交了」，没有持久记录就只能靠猜。因此每个写操作都落一行 JSONL：
+
+- macOS：`~/Library/Caches/computer-use/audit.jsonl`
+- Windows：`%LOCALAPPDATA%\computer-use\audit.jsonl`
+- 任何平台都可用 `COMPUTER_USE_HOME` 整体改写缓存根目录（审计、截图、规则副本都在它下面）
 
 - `attempt` 在分发**前**写入：被安全闸门拒绝的动作同样要留痕，「尝试过但被拦下」在合规审计里与「执行成功」同等重要
 - 结果补记为 `done` / `blocked`（`ComputerUseError`）/ `error`（未预期异常）
 - `set_value` / `type_text` 的 `value` 一律写 `<redacted>`：审计要记「做了什么、对哪个元素」，不记「输入了什么」
 - **记账不能影响动作**：任何写入异常都被吞掉（目录只读、磁盘满、编码错误）；
   8MB 轮转为 `.1` 只保留一代，不做归档压缩
+
+早期版本写死在 `~/.cache/computer-use/`（XDG 惯例）：它在 macOS 上违反平台惯例，
+在 Windows 上更会在用户目录里硬造一个隐藏的 `.cache` 文件夹。迁移后旧目录里的历史
+记录不会自动搬过来，需要时手动合并。
 
 **截图缓存**。每张 Retina 窗口图动辄 2~20MB，默认目录只有一个，不清就只增不减。
 `capture_window` 每次截图前先调 `prune_shots`：TTL 600s（远长于 `v*` 句柄的 30s 生命周期）、
@@ -371,8 +384,8 @@ flowchart LR
 
 ## 7. 浏览器页面通道（CDP）
 
-Chrome 的网页内容在 AX 树里表现为单个 `AXWebArea`，内部节点读不到。此时走 CDP，
-优先级 **`cdp > ax > vision`**：
+Chrome 的网页内容在 AX 树里表现为单个 `AXWebArea`（Windows 上是一个 `Document` 节点），
+内部节点读不到。此时走 CDP，优先级 **`cdp > uia > ax > vision`**：
 
 | 通道 | 能力 |
 |---|---|
@@ -389,7 +402,12 @@ Chrome 的网页内容在 AX 树里表现为单个 `AXWebArea`，内部节点读
 - WebSocket 握手的 `Host` 头对 IPv6 **必须带方括号**：`Host: [::1]:9222`。
   写成 `Host: ::1:9222` 会得到 `HTTP/1.1 500 Internal Server Error`。
 
-端口全部不通时 **静默退回 AX**，不让 `get_ui_tree` 失败——浏览器没开调试端口是常态。
+端口全部不通时 **静默退回语义树**，不让 `get_ui_tree` 失败——浏览器没开调试端口是常态。
+
+CDP 的优先级位置比「先 AX 后兜底」更重要：Windows 上 `can_accessibility()` 恒为假，
+若把 CDP 判定放在「平台没有 AX → 返回视觉」之后，它永远跑不到（开调试端口的浏览器
+也只能拿到一张截图）。而 CDP 恰恰是绕开 Windows 桌面边界（注入要求前台、截图要求
+那块桌面可见）的唯一通道，所以这一步必须在两个平台判定**之前**。
 
 ### 7.2 树还原的两个降级
 
@@ -532,6 +550,10 @@ macOS 14 需要两项 TCC 授权：
 
 启动时主动探测（`permissions.inspect()`）并明确报错，不静默降级。
 
+Windows 没有 TCC：`accessibility` 恒为 false 表示**系统没有这套接口**，不是未授权。
+所以这里的 `ok` 按平台分开算——macOS 是「AX 且截图」，Windows 是「UIA 或截图」，
+否则一个恒假值会把 Windows 判成完全不可用。
+
 > [!IMPORTANT]
 > TCC 授权绑定二进制路径。更换 Python 解释器、重建 venv、或升级依赖导致解释器路径变化，都会**重置授权**，需重新在系统设置中勾选。系统自带 `/usr/bin/python3` 已内置 pyobjc，调试阶段直接用它可避开这个问题。
 
@@ -576,7 +598,7 @@ computer-use/
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
 | vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，443 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键） |
+| resolver / dispatcher | 已实现，484 项单测通过（共 489 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |

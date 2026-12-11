@@ -2,8 +2,9 @@
 
 最重要的一条：**测试绝不许写用户的真实审计日志**。
 
-`dispatcher.dispatch` 现在每次动作都会落一行审计记录，而审计默认路径是
-``~/.cache/computer-use/audit.jsonl``。不加隔离的话，跑一次测试就往用户的
+`dispatcher.dispatch` 现在每次动作都会落一行审计记录，而审计默认路径是平台缓存目录
+（macOS `~/Library/Caches/computer-use/audit.jsonl`，Windows `%LOCALAPPDATA%`）。不加隔离的话，
+跑一次测试就往用户的
 取证文件里塞几百行假记录，真实的操作痕迹被淹没，等于把审计做废了。
 """
 

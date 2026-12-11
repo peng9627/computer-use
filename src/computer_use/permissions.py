@@ -2,8 +2,9 @@
 
 必须在主流程开始前显式检查，不要静默降级成"空树"。
 Windows 没有「辅助功能」「屏幕录制」这两道授权关卡，但也没有 AX：
-所以 Windows 的 ``accessibility`` 恒为 False，这是**能力缺失**而非权限拒绝，
-调用方应据此转走视觉通道，而不是提示用户去设置里授权。
+所以 Windows 的 ``accessibility`` 恒为 False，这是**能力缺失**而非权限拒绝。
+它的语义通道是 UI Automation（``platform.can_uia()``）——同样是语义树，
+只是另一套 IPC 与元素模型，所以这个字段为 False 并不意味着只能看图。
 """
 
 from __future__ import annotations
@@ -26,8 +27,19 @@ SCREEN_RECORDING_HINT = (
 )
 
 WINDOWS_NO_AX_NOTE = (
-    "Windows 没有 macOS 的 Accessibility 树；本项目暂未实现 UIA。"
-    "请使用视觉通道：get_ui_tree(force_vision=true) → register_points → act。"
+    "Windows 没有 macOS 的 Accessibility（AX）树；语义通道是 UI Automation（UIA）："
+    "can_uia() 为真时 get_ui_tree 会直接返回 channel=\"uia\" 的树，e* 编号可直接 act，"
+    "走 IPC 不产生输入事件。只有 UIA 也不可用时才退到视觉通道："
+    "get_ui_tree(force_vision=true) → register_points → act。"
+)
+
+#: UIA 就位时给调用方的自述。与上面分开写：这句会落进 ``permissions`` 的 ``note``，
+#: 调用方照它决定「先试语义树还是直接看图」。写成「暂未实现 UIA」会让模型一上来
+#: 就放弃语义树去登记坐标——那条路更慢、更脆，桌面不可见时根本走不通。
+WINDOWS_UIA_NOTE = (
+    "Windows 没有 AX，语义通道是 UI Automation（UIA）：accessibility=false 表示"
+    "「系统没有这套接口」而非「未授权」，不需要去系统设置里勾选任何东西。"
+    "UIA 采集失败时才会降级为视觉通道（截图 + register_points）。"
 )
 
 
@@ -40,6 +52,18 @@ class PermissionState:
 
     @property
     def ok(self) -> bool:
+        """这台机器是否至少有一条可用的操作通道。
+
+        macOS 要求 AX 与屏幕录制都就位：语义动作走 AX，视觉校验与兜底走截图。
+        Windows 没有 AX（``accessibility`` 恒为 False），判据必须换成
+        「UIA 可用 或 能截图」——沿用 macOS 的公式会让 ``ok`` 在这里永远是
+        False，而 ``permissions`` 工具的返回正是靠它告诉调用方「能不能开工」，
+        一个恒假的值等于把 Windows 判定成完全不可用。
+        """
+        from . import platform as plat
+
+        if plat.WINDOWS:
+            return plat.can_uia() or self.screen_recording
         return self.accessibility and self.screen_recording
 
     def to_dict(self) -> dict:
@@ -178,10 +202,13 @@ def require_accessibility() -> None:
     from . import platform as plat
 
     if not plat.can_accessibility():
+        # 平台不支持时 hint 要给「下一步走哪条路」：Windows 上 UIA 在位就指 UIA，
+        # UIA 也不在位才谈视觉兜底。两者都写着「用视觉」会让调用方跳过语义树。
+        hint = WINDOWS_UIA_NOTE if plat.can_uia() else WINDOWS_NO_AX_NOTE
         raise ComputerUseError(
             ErrorCode.PLATFORM_UNSUPPORTED,
             f"当前平台（{plat.name()}）无法提供 Accessibility 树",
-            WINDOWS_NO_AX_NOTE,
+            hint,
         )
     raise ComputerUseError(
         ErrorCode.PERMISSION_DENIED,
@@ -212,8 +239,11 @@ def inspect() -> PermissionState:
     from . import platform as plat
 
     note = ""
-    if not plat.MACOS:
-        note = WINDOWS_NO_AX_NOTE if plat.WINDOWS else "当前平台没有 Accessibility 树，请使用视觉通道。"
+    if plat.WINDOWS:
+        # UIA 装上了就说 UIA，装不上才谈视觉兜底；两种情况的说辞不能混用。
+        note = WINDOWS_UIA_NOTE if plat.can_uia() else WINDOWS_NO_AX_NOTE
+    elif not plat.MACOS:
+        note = "当前平台没有 Accessibility 树，请使用视觉通道。"
     return PermissionState(
         accessibility=check_accessibility(),
         screen_recording=check_screen_recording(),

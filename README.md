@@ -15,7 +15,7 @@
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
 | UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
-| Resolver / Dispatcher / 四道安全检查 | ✅ 482 项单测通过（含降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、真机 WPF InvokePattern） |
+| Resolver / Dispatcher / 四道安全检查 | ✅ 484 项单测通过（共 489 项，另 5 项为 Windows 专属用例，macOS 上自动跳过：需 PowerShell 5.1 与真 WPF 窗口）；覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -27,7 +27,7 @@
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
 | 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
 | 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
-| 动作审计日志 | ✅ `~/.cache/computer-use/audit.jsonl`；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
+| 动作审计日志 | ✅ 默认落在平台缓存目录：macOS `~/Library/Caches/computer-use/audit.jsonl`、Windows `%LOCALAPPDATA%\computer-use\audit.jsonl`（`COMPUTER_USE_HOME` 可整体覆盖）；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
 | 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件；`fmt` 走白名单（`png/jpeg/jpg/tiff`）；自建的 `computer-use-*` 临时目录用后即删（三条判据同时成立才 `rmdir`，调用方给的目录不碰） |
 
 ## 快速开始
@@ -99,6 +99,10 @@ macOS：AX 正常 → 直接返回 AX 树（channel=ax）
         AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded_from=ax, degraded_reason=...）
 两边都不通 → 抛错，提示里同时写明语义侧原因与视觉侧原因
 ```
+
+浏览器窗口在这之前先探一次 CDP：开 `--remote-debugging-port` 就直接给真实 DOM 树，
+不开就静默放过。这一步必须在两个平台判定之前——Windows 上 `can_accessibility()` 恒假，
+放在它后面就永远跑不到，而 CDP 是绕开桌面边界（注入要前台、截图要看得见桌面）的唯一通道。
 
 > [!NOTE]
 > 登记而不是直接点击，是为了保留可审计性与可重试性：模型说「点 (500, 300)」我们记录成节点，
@@ -219,8 +223,9 @@ resolve_window(pid=..., window_id=...)  # 二选一收敛成确定窗口，都�
 
 ## 浏览器页面通道（CDP）
 
-网页在 AX 里就是一整块 `AXWebArea`，标签页内部的按钮/链接全都读不到。所以浏览器窗口走
-**Chrome DevTools Protocol** 作为第三条通道，优先级 `cdp > ax > vision`。
+网页在 AX 里就是一整块 `AXWebArea`（Windows 的 UIA 里是一个 `Document` 节点），标签页内部的
+按钮/链接全都读不到。所以浏览器窗口走 **Chrome DevTools Protocol** 作为第三条通道，
+优先级 `cdp > uia > ax > vision`。
 
 **前提**：浏览器必须以调试端口启动（现成实例不行）：
 
