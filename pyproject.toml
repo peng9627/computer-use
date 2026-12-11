@@ -1,0 +1,35 @@
+[project]
+name = "computer-use"
+version = "0.1.0"
+description = "macOS 桌面自动化 MCP Server：AX 树主路径 + 视觉坐标兜底"
+requires-python = ">=3.11"
+dependencies = [
+    # pyobjc 系列必须锁到同一大版本：framework 包与 core 的 C API 结构体
+    # 严格绑定，跨版本混装会报 "Wrong struct-size of PyObjC C API"。
+    "pyobjc-core==13.1",
+    "pyobjc-framework-Cocoa==13.1",
+    "pyobjc-framework-ApplicationServices==13.1",
+    "pyobjc-framework-Quartz==13.1",
+    # Intel Mac + 内网环境：该版本有 cp311-abi3 universal2 wheel，
+    # 可避免回退到需要 Rust 工具链的源码编译。
+    "cryptography==48.0.1",
+    # mcp 2.x：FastMCP 已更名为 mcp.server.mcpserver.MCPServer
+    "mcp>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+computer-use = "computer_use.mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

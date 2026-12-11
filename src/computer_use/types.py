@@ -1,0 +1,317 @@
+"""核心数据类型与错误码。
+
+这一层不依赖任何平台 API，可被所有模块引用，便于离线单测。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Literal, Protocol
+
+
+# ---------------------------------------------------------------------------
+# 基础几何
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Point:
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
+class Size:
+    width: float
+    height: float
+
+
+@dataclass(frozen=True)
+class Rect:
+    """逻辑坐标矩形（非 Retina 物理像素）。
+
+    macOS 多屏环境下 origin 可能为负数，禁止假设 (0, 0) 是主屏左上角。
+    """
+
+    x: float
+    y: float
+    width: float
+    height: float
+
+    @property
+    def center(self) -> Point:
+        return Point(self.x + self.width / 2, self.y + self.height / 2)
+
+    def contains(self, p: Point, margin: float = 0.0) -> bool:
+        return (
+            self.x - margin <= p.x <= self.x + self.width + margin
+            and self.y - margin <= p.y <= self.y + self.height + margin
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+
+# ---------------------------------------------------------------------------
+# 通道与元素
+# ---------------------------------------------------------------------------
+
+Channel = Literal["ax", "vision", "cdp"]
+
+#: 走语义动作（不产生系统级输入事件），风险最低
+SEMANTIC_ACTIONS = ("press", "set_value", "focus", "increment", "decrement")
+
+#: 必须落到坐标注入或键盘模拟的高风险动作
+INJECTION_ACTIONS = ("click", "type_text", "key_press")
+
+Action = Literal[
+    "press",
+    "set_value",
+    "focus",
+    "increment",
+    "decrement",
+    "click",
+    "type_text",
+    "key_press",
+]
+
+
+class Role(StrEnum):
+    """对外暴露的精简角色集合，AX 与视觉通道共用。"""
+
+    BUTTON = "Button"
+    CHECKBOX = "CheckBox"
+    RADIO = "RadioButton"
+    MENU_ITEM = "MenuItem"
+    MENU_BAR_ITEM = "MenuBarItem"
+    TEXT_FIELD = "TextField"
+    TEXT_AREA = "TextArea"
+    LINK = "Link"
+    TEXT = "Text"
+    ICON = "Icon"
+    ROW = "Row"
+    CELL = "Cell"
+    TAB = "Tab"
+    DROP_DOWN = "DropDown"
+    SLIDER = "Slider"
+    TABLE = "Table"
+    WINDOW = "Window"
+    WEB_AREA = "WebArea"
+    UNKNOWN = "Unknown"
+
+
+@dataclass
+class Target:
+    """解析层与执行层之间唯一的契约。
+
+    解析层不关心目标来自 AX、视觉还是 CDP；执行层只对 Target 编程。
+    """
+
+    kind: Literal["ax", "coord"]
+    element_id: str
+    role: Role
+    label: str = ""
+    bounds: Rect | None = None
+    stale: bool = False
+    channel: Channel = "ax"
+    #: AX 通道下的原始引用；坐标通道下为 None
+    native: Any = None
+    #: 坐标通道下的置信度（0~1），AX 通道固定为 1.0
+    confidence: float = 1.0
+    #: 该元素支持的语义动作
+    actions: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "element_id": self.element_id,
+            "role": str(self.role),
+            "label": self.label,
+            "bounds": self.bounds.to_dict() if self.bounds else None,
+            "channel": self.channel,
+            "stale": self.stale,
+            "confidence": self.confidence,
+            "actions": list(self.actions),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 树节点（对外输出的压缩树）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TreeNode:
+    element_id: str
+    role: Role
+    label: str = ""
+    value: str | None = None
+    enabled: bool = True
+    focused: bool = False
+    bounds: Rect | None = None
+    children: list[TreeNode] = field(default_factory=list)
+    #: 上游通道给出的原始角色名（如 AXCell / AXStaticText），
+    #: 用于主路径（AX）与其回投影（vision）之间的关联，不对外输出。
+    real_role: str = ""
+    #: 原始 AXSubrole（如 AXCloseButton / AXIncrementArrow），用于裁剪滚动条等派生控件
+    subrole: str = ""
+    #: 该元素是否暴露了任意语义动作（AXPress 等）。无名但可动的按钮靠它保留下来
+    has_action: bool = False
+    #: 采集阶段持有的原始元素引用（AXUIElement / 视觉节点），同样不对外输出
+    elements_ref: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": self.element_id,
+            "role": str(self.role),
+            "label": self.label,
+        }
+        if self.value is not None:
+            d["value"] = self.value
+        if not self.enabled:
+            d["enabled"] = False
+        if self.focused:
+            d["focused"] = True
+        if self.bounds:
+            d["bounds"] = self.bounds.to_dict()
+        if self.children:
+            d["children"] = [c.to_dict() for c in self.children]
+        return d
+
+
+@dataclass
+class TreeSnapshot:
+    """一次采集的完整结果。"""
+
+    channel: Channel
+    roots: list[TreeNode]
+    truncated: bool = False
+    node_count: int = 0
+    #: 采集耗时（毫秒），便于诊断性能
+    elapsed_ms: float = 0.0
+    #: 按 pid 采集时 CG 侧报告的窗口在 AX 侧不存在（应用已最小化/无响应）。
+    #: 此时退回全应用采集，调用方应提示用户恢复窗口。
+    ghost_window: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {
+            "channel": self.channel,
+            "truncated": self.truncated,
+            "node_count": self.node_count,
+            "elapsed_ms": round(self.elapsed_ms, 1),
+            "roots": [r.to_dict() for r in self.roots],
+        }
+        if self.ghost_window is not None:
+            d["ghost_window"] = {
+                "window_id": self.ghost_window.window_id,
+                "title": self.ghost_window.title,
+            }
+        return d
+
+
+# ---------------------------------------------------------------------------
+# 窗口
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WindowInfo:
+    window_id: int
+    pid: int
+    app: str
+    title: str
+    bounds: Rect
+    layer: int = 0
+    on_screen: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "window_id": self.window_id,
+            "pid": self.pid,
+            "app": self.app,
+            "title": self.title,
+            "bounds": self.bounds.to_dict(),
+            "layer": self.layer,
+            "on_screen": self.on_screen,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 错误码
+# ---------------------------------------------------------------------------
+
+
+class ErrorCode(StrEnum):
+    PERMISSION_DENIED = "PERMISSION_DENIED"
+    WINDOW_NOT_FOUND = "WINDOW_NOT_FOUND"
+    STALE_ELEMENT = "STALE_ELEMENT"
+    UNRESOLVABLE = "UNRESOLVABLE"
+    ACTION_UNSUPPORTED = "ACTION_UNSUPPORTED"
+    RISKY_BLOCKED = "RISKY_BLOCKED"
+    OUT_OF_BOUNDS = "OUT_OF_BOUNDS"
+    NOT_FRONT_WINDOW = "NOT_FRONT_WINDOW"
+    TIMEOUT = "TIMEOUT"
+    INTERNAL = "INTERNAL"
+
+
+class ComputerUseError(Exception):
+    def __init__(self, code: ErrorCode, message: str, hint: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"error": str(self.code), "message": self.message}
+        if self.hint:
+            d["hint"] = self.hint
+        return d
+
+
+# ---------------------------------------------------------------------------
+# 动作结果
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ActionResult:
+    ok: bool
+    element_id: str
+    action: str
+    channel: Channel
+    elapsed_ms: float = 0.0
+    #: 是否发生过通道降级（AX → 视觉）
+    degraded: bool = False
+    detail: str = ""
+    #: 坐标通道下的实际注入点，便于审计与复盘
+    injected_point: Point | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "ok": self.ok,
+            "element_id": self.element_id,
+            "action": self.action,
+            "channel": self.channel,
+            "elapsed_ms": round(self.elapsed_ms, 1),
+            "degraded": self.degraded,
+        }
+        if self.detail:
+            d["detail"] = self.detail
+        if self.injected_point:
+            d["injected_point"] = {"x": self.injected_point.x, "y": self.injected_point.y}
+        return d
+
+
+# ---------------------------------------------------------------------------
+# 执行器接口
+# ---------------------------------------------------------------------------
+
+
+class Executor(Protocol):
+    """执行层契约。新增通道只需实现此协议。"""
+
+    channel: Channel
+
+    def can_handle(self, target: Target, action: str) -> bool: ...
+
+    def execute(self, target: Target, action: str, value: str | None) -> ActionResult: ...

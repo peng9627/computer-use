@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+
+# 测试
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地产物
+shots/
+*.png
+
+# 临时脚本
+.scratch/
+
+# macOS
+.DS_Store

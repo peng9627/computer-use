@@ -1,0 +1,607 @@
+"""AX 树采集与裁剪。
+
+AX 树相当于原生应用的 DOM：按角色/标题/标识定位，不依赖像素。
+浏览器网页内容在此处表现为单个 AXWebArea，内部不展开，交由 CDP 通道。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..types import (
+    Channel,
+    ComputerUseError,
+    ErrorCode,
+    Rect,
+    Role,
+    TreeSnapshot,
+    TreeNode,
+    WindowInfo,
+)
+
+# 深度与节点上限。树过大会拖垮 IPC，必须提前截断。
+MAX_DEPTH = 40
+MAX_NODES = 3000
+
+#: 对外输出的角色白名单。AXGroup / AXLayoutArea 等透明容器不输出，
+#: 但其子节点会被提升到上层。
+#: 注意顺序：AXMenuBarItem 必须排在 AXMenuItem 之前；
+#: 旧式精确匹配不受影响，但后续若要加前缀匹配（AXMenuItem*），顺序就决定正确性。
+ROLE_RULES: tuple[tuple[str, Role], ...] = (
+    ("AXButton", Role.BUTTON),
+    ("AXCheckBox", Role.CHECKBOX),
+    ("AXRadioButton", Role.RADIO),
+    ("AXMenuBarItem", Role.MENU_BAR_ITEM),
+    ("AXMenuItem", Role.MENU_ITEM),
+    ("AXTextField", Role.TEXT_FIELD),
+    ("AXTextArea", Role.TEXT_AREA),
+    ("AXLink", Role.LINK),
+    ("AXStaticText", Role.TEXT),
+    ("AXRow", Role.ROW),
+    ("AXCell", Role.CELL),
+    ("AXTab", Role.TAB),
+    ("AXPopUpButton", Role.DROP_DOWN),
+    ("AXSlider", Role.SLIDER),
+    ("AXTable", Role.TABLE),
+    ("AXOutline", Role.TABLE),
+    ("AXWindow", Role.WINDOW),
+    ("AXWebArea", Role.WEB_AREA),
+)
+
+#: macOS 13+ 的扁平化/新角色名，以及部分应用（Electron / SwiftUI）上报的变体。
+#: 不做别名会让这些节点全部退化成 Unknown，浪费白名单。
+ROLE_ALIASES: dict[str, Role] = {
+    "AXHeading": Role.TEXT,
+    "AXImage": Role.ICON,
+    "AXLabel": Role.TEXT,
+    "AXToggle": Role.CHECKBOX,
+    "AXCheckBox": Role.CHECKBOX,  # 新版统一为 AXCheckBox，AXSwitch 已废弃
+    "AXSearchField": Role.TEXT_FIELD,
+    "AXComboBox": Role.DROP_DOWN,
+    "AXGrid": Role.TABLE,
+    "AXList": Role.TABLE,
+}
+
+ROLE_MAP: dict[str, Role] = {**dict(ROLE_RULES), **ROLE_ALIASES}
+
+#: 这些角色自身无信息量，只保留其子树
+TRANSPARENT_ROLES = {
+    "AXGroup",
+    "AXLayoutArea",
+    "AXLayoutItem",
+    "AXUnknown",
+    "AXSplitGroup",
+    "AXScrollArea",
+    "AXGenericElement",
+}
+
+# 常用 AX 属性名（避免各处硬编码字符串拼错）
+A_ROLE = "AXRole"
+A_SUBROLE = "AXSubrole"
+A_ACTIONS_LIST = "AXActionNames"  # 实例上的可读属性
+A_TITLE = "AXTitle"
+A_DESC = "AXDescription"
+A_ID = "AXIdentifier"
+A_VALUE = "AXValue"
+A_ENABLED = "AXEnabled"
+A_FOCUSED = "AXFocused"
+A_POSITION = "AXPosition"
+A_SIZE = "AXSize"
+A_CHILDREN = "AXChildren"
+A_ACTIONS = "AXActions"  # 应用级属性；元素级请用 AXUIElementCopyActionNames
+A_MENU_BAR = "AXMenuBar"
+A_EXTRAS_MENU_BAR = "AXExtrasMenuBar"
+A_WINDOWS = "AXWindows"
+
+
+def _AS():
+    try:
+        import ApplicationServices as AS
+    except ImportError as e:
+        raise ComputerUseError(
+            ErrorCode.INTERNAL,
+            "缺少 pyobjc-framework-ApplicationServices",
+            "pip install pyobjc-framework-ApplicationServices",
+        ) from e
+    return AS
+
+
+def get_attr(el, attr: str) -> Any:
+    """读取失败返回 None。属性不存在是常态，不应抛异常。
+
+    单次 IPC 在本机访达上实测约 8ms（跨进程往返），因此调用方应该
+    用 _Builder._a 做缓存，不要对同一元素重复读取。
+    """
+    AS = _AS()
+    try:
+        err, val = AS.AXUIElementCopyAttributeValue(el, attr, None)
+    except Exception:
+        return None
+    return val if _ax_ok(err) else None
+
+
+def _ax_ok(code) -> bool:
+    try:
+        return int(code) == 0
+    except Exception:
+        return False
+
+
+def get_bounds(el) -> Rect | None:
+    """AXPosition/AXSize 是 AXValue 包装，必须解包成 CGPoint/CGSize。"""
+    AS = _AS()
+    import Quartz
+
+    pos = get_attr(el, A_POSITION)
+    size = get_attr(el, A_SIZE)
+    if pos is None or size is None:
+        return None
+
+    ok_p, pt = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+    ok_s, sz = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+    if not (ok_p and ok_s):
+        return None
+
+    return Rect(
+        x=float(Quartz.CGPointMake(pt.x, pt.y).x),
+        y=float(pt.y),
+        width=float(sz.width),
+        height=float(sz.height),
+    )
+
+
+def _label(el, want_value: bool = True) -> tuple[str, str | None]:
+    """返回 (label, value)。label 取 title，回退 description。
+
+    `want_value=False` 时完全不读 AXValue：纯文本叶子、无子节点的
+    装饰性图标都拿不到 value，省一次 IPC。
+    """
+    title = get_attr(el, A_TITLE)
+    label = str(title) if title else ""
+    if not label:
+        desc = get_attr(el, A_DESC)
+        label = str(desc) if desc else ""
+
+    val: str | None = None
+    if want_value:
+        value = get_attr(el, A_VALUE)
+        if isinstance(value, (str, int, float)):
+            val = str(value)
+    return label, val
+
+
+#: 这些角色永远不会被点击/置焦，enabled 不需要惰读
+_STATIC_ROLES = {Role.TEXT, Role.ICON, Role.WINDOW, Role.TABLE, Role.WEB_AREA}
+
+#: 不需要为「是否有动作」付 IPC 的角色：纯文本/图标/窗口/表格容器。
+#: 其余角色在 build_full 阶段查一次动作列表（实测单个元素约 0.1ms）。
+_NO_ACTION_PROBE_ROLES = _STATIC_ROLES | {Role.ROW, Role.CELL}
+
+#: 有交互语义的角色。只有它们才值得为"无名"节点去探子节点的文本
+#: （标题栏的关闭/最小化/全屏按钮实测没有任何 title/description）。
+_INTERACTIVE_ROLES = {
+    Role.BUTTON,
+    Role.CHECKBOX,
+    Role.RADIO,
+    Role.MENU_ITEM,
+    Role.MENU_BAR_ITEM,
+    Role.LINK,
+    Role.TAB,
+    Role.DROP_DOWN,
+    Role.SLIDER,
+}
+
+#: 滚动条及其按钮/指示器。它们既没有可用名字，也不该交给模型去点
+#: （滚动请用 AXScrollUpByPage 之类的语义动作），实测一台 2 窗口的访达
+#: 能贡献 50+ 个这样的节点。
+_SCROLL_ROLES = {"AXScrollBar", "AXValueIndicator", "AXSplitter", "AXGrowArea"}
+_SCROLL_BUTTON_SUBROLES = {
+    "AXIncrementArrow",
+    "AXDecrementArrow",
+    "AXIncrementPage",
+    "AXDecrementPage",
+}
+
+
+def _read_flag(el, attr: str, default: bool) -> bool:
+    v = get_attr(el, attr)
+    return default if v is None else bool(v)
+
+
+def _ax_role(el) -> str:
+    r = get_attr(el, A_ROLE)
+    return str(r) if r else ""
+
+
+def _is_menu_bar(el, menu_bar) -> bool:
+    """判断 el 是否为应用根节点的菜单栏。
+
+    AXMenuBar 在应用根节点的 AXChildren 里和窗口并列出现（真实数据确认），
+    展开后动辄 200+ 个 MenuItem，会淹没真正的 UI。
+    这里用根节点的 AXMenuBar 属性做比对，而不是靠角色推测。
+
+    注意：每次读取属性都会重新构造 pyobjc 包装对象，所以必须用 `==`
+    （背后是 CFEqual）而不是 `is`。
+    """
+    if menu_bar is None:
+        return False
+    try:
+        return bool(el == menu_bar)
+    except Exception:
+        return False
+
+
+def _cf_key(el) -> int:
+    """AXUIElement 的 CFEqual 哈希。
+
+    pyobjc 的包装对象每次读取都会重新构造，`id()` 不稳定；
+    而 AXUIElement 的 hash 走 CFHash，同一底层元素哈希一致，
+    正好用来做"共享子树"去重。
+    """
+    try:
+        return hash(el)
+    except Exception:
+        return id(el)
+
+
+class _Builder:
+    """递归采集。负责深度/节点上限与裁剪规则。"""
+
+    def __init__(self, menu_bar=None) -> None:
+        self.count = 0
+        self.truncated = False
+        #: AX 元素 → element_id，供 resolver 反查
+        self.elements: list[Any] = []
+        #: 本次遍历的完整 AX 树（包含被裁剪掉的节点），供选择逻辑使用
+        self.ax_tree: TreeNode | None = None
+        #: 元素标注（accepted 与否的原始白名单判定结果），供选择逻辑复用
+        self.annotations: dict[str, bool] = {}
+        #: 应用根节点的 AXMenuBar，遍历时整棵跳过
+        self._menu_bar = menu_bar
+        #: 元素键 → 已展开（防表格复用元素导致的指数级重复展开）
+        self._children_idx: dict[int, tuple[int, ...]] = {}
+        #: 元素键 → 单次访问的属性缓存（部分应用 AX IPC 极慢，重复读浪费严重）
+        self._attrs: dict[int, dict[str, Any]] = {}
+
+    def _a(self, el, attr: str) -> Any:
+        """带缓存的属性读取。同一元素、同一属性在一次遍历内只付一次 IPC。"""
+        key = id(el)
+        cache = self._attrs.get(key)
+        if cache is None:
+            cache = self._attrs[key] = {}
+        if attr in cache:
+            return cache[attr]
+        val = get_attr(el, attr)
+        cache[attr] = val
+        return val
+
+    def _alloc_id(self) -> tuple[str, int]:
+        idx = len(self.elements)
+        self.elements.append(None)
+        return f"e{idx}", idx
+
+    def _read_bounds(self, el) -> Rect | None:
+        """带缓存的 bounds 读取。AXPosition/AXSize 是两次独立 IPC。"""
+        AS = _AS()
+
+        pos = self._a(el, A_POSITION)
+        size = self._a(el, A_SIZE)
+        if pos is None or size is None:
+            return None
+        try:
+            ok_p, pt = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+            ok_s, sz = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+        except Exception:
+            return None
+        if not (ok_p and ok_s):
+            return None
+        return Rect(x=float(pt.x), y=float(pt.y), width=float(sz.width), height=float(sz.height))
+
+    def build_full(self, el, depth: int = 0) -> TreeNode:
+        """采集完整 AX 树（不做白名单/透明容器裁剪），供选择逻辑使用。
+
+        带两个保护：深度上限、同一元素只展开一次（表格会复用图标/手柄元素）。
+        """
+        node = TreeNode(element_id="", role=Role.UNKNOWN)
+        if depth > MAX_DEPTH:
+            return node
+
+        if _is_menu_bar(el, self._menu_bar):
+            return node
+
+        # 同一 AXUIElement 在一次遍历里只展开一次：
+        # 访达表格会把图标/手柄等元素跨行复用，重复展开是指数级的。
+        key = id(el)
+        if key in self._children_idx:
+            return node
+        self._children_idx[key] = ()
+
+        ax_role = self._a(el, A_ROLE)
+        ax_role = str(ax_role) if ax_role else ""
+        title = self._a(el, A_TITLE)
+        label = str(title) if title else ""
+        if not label:
+            desc = self._a(el, A_DESC)
+            label = str(desc) if desc else ""
+        raw_value = self._a(el, A_VALUE)
+        value = str(raw_value) if isinstance(raw_value, (str, int, float)) else None
+        enabled = self._a(el, A_ENABLED)
+        focused = self._a(el, A_FOCUSED)
+        subrole = self._a(el, A_SUBROLE)
+
+        node.role = ROLE_MAP.get(ax_role) or Role.UNKNOWN
+        node.label = label
+        node.value = value
+        node.bounds = self._read_bounds(el)
+        node.real_role = ax_role
+        node.subrole = str(subrole) if subrole else ""
+        node.has_action = (
+            False
+            if node.role in _NO_ACTION_PROBE_ROLES
+            else bool(self._a(el, A_ACTIONS_LIST))
+        )
+        node.elements_ref = el
+        node.enabled = True if enabled is None else bool(enabled)
+        node.focused = bool(focused)
+
+        kids = self._a(el, A_CHILDREN) or []
+        cc: list[TreeNode] = []
+        for child in kids:
+            if _is_menu_bar(child, self._menu_bar):
+                continue
+            sub = self.build_full(child, depth + 1)
+            if sub.real_role or sub.children:
+                cc.append(sub)
+        node.children = cc
+        return node
+
+    def select(self, full: TreeNode, depth: int = 0) -> list[TreeNode]:
+        """策略层：在完整树上按白名单选择可对外暴露的节点（不碰 IPC）。
+
+        返回该元素贡献出的节点列表：透明容器自身不输出、直接返回提升后的子节点；
+        被丢弃的元素返回空列表。enabled/focused 直接沿用采集阶段读到的值。
+        """
+        if depth > MAX_DEPTH or self.count >= MAX_NODES:
+            self.truncated = True
+            return []
+
+        role = full.role
+
+        # 滚动条/分隔条整棵丢弃：无名字、无信息量，语义上也不该被点击
+        if full.real_role in _SCROLL_ROLES:
+            return []
+        if full.real_role == "AXButton" and full.subrole in _SCROLL_BUTTON_SUBROLES:
+            return []
+
+        # 网页区域不展开，交由 CDP 通道
+        if role is Role.WEB_AREA:
+            return [self._emit(full, [], keep_label=True)]
+
+        children: list[TreeNode] = []
+        for k in full.children:
+            children.extend(self.select(k, depth + 1))
+
+        # 透明容器：自身不输出，子节点提升
+        if role is Role.UNKNOWN and full.real_role in TRANSPARENT_ROLES:
+            return children
+
+        label, value = full.label, full.value
+
+        # 表格单元格自己往往无 title，文本挂在子节点里。
+        # 真实数据（访达表格）显示：Cell 无 title、子节点是一堆 Text。
+        # 这里把子节点文本折叠成 label，否则 Cell 会被当空叶子丢弃，
+        # 父级表格就变成一堆没有名字的 Row。
+        if not label and not value and children and role in (Role.CELL, Role.ROW):
+            folded = " ".join(
+                c.value or c.label for c in children if (c.value or c.label)
+            ).strip()
+            if folded:
+                label = folded[:200]
+
+        # 无名叶子：若自身有动作，就用真实角色名兜底（默认按钮/分组），
+        # 否则整个节点对调用方毫无意义，直接丢弃。
+        if not children and not label and value is None:
+            if role in _INTERACTIVE_ROLES and full.has_action:
+                label = full.real_role or "(unnamed)"
+            else:
+                return []
+
+        if self.count >= MAX_NODES:
+            self.truncated = True
+            return []
+
+        return [self._emit(full, children, label=label)]
+
+    def _emit(self, full: TreeNode, children: list[TreeNode], label: str | None = None,
+              keep_label: bool = False) -> TreeNode:
+        eid, idx = self._alloc_id()
+        self.elements[idx] = full.elements_ref
+        self.count += 1
+        return TreeNode(
+            element_id=eid,
+            role=full.role,
+            label=(full.label if keep_label else label) or ("web content (use CDP)" if keep_label else ""),
+            value=full.value,
+            enabled=full.enabled,
+            focused=full.focused,
+            bounds=full.bounds,
+            children=children,
+        )
+
+    def _children(self, el, depth: int) -> list[TreeNode]:
+        kids = get_attr(el, A_CHILDREN) or []
+        out: list[TreeNode] = []
+        for child in kids:
+            if self.count >= MAX_NODES:
+                self.truncated = True
+                break
+            out.extend(self.build(child, depth + 1))
+        return out
+
+
+def app_element(pid: int):
+    AS = _AS()
+    return AS.AXUIElementCreateApplication(pid)
+
+
+#: 新版 macOS 在 AX 窗口上挂的 CGWindowID。注意：实测 macOS 13+ 上该属性
+#: 经常返回 nil（访达、文本编辑都是），所以只能作为"快速命中"手段，
+#: 主匹配策略是下面的「AXPosition/AXSize 与 CGWindowBounds 精确比对」。
+A_CG_WINDOW_ID = "AXWindowNumber"
+
+
+def _find_ax_window(app, win: WindowInfo):
+    """在应用的 AXWindows 里定位对应的 AX 窗口。按 pid 采集时找不到直接报错。
+
+    匹配顺序：
+    1. AXWindowNumber == CGWindowID（最快，但并非所有应用都提供）
+    2. AXPosition / AXSize 与 CGWindowBounds 完全一致（坐标是逻辑点，可精确比较）
+    匹配窗口而不是"最近窗口"很重要：菜单点开后弹出的无标题面板也会出现在
+    AXWindows 里，误匹配会让整棵树指向错误的窗口。
+    """
+    want = win.bounds
+    wins = get_attr(app, A_WINDOWS) or []
+    for w in wins:
+        wid = get_attr(w, A_CG_WINDOW_ID)
+        if wid is not None and int(wid) == win.window_id:
+            return w
+    for w in wins:
+        b = get_bounds(w)
+        if b is None:
+            continue
+        if (
+            abs(b.x - want.x) <= 1.0
+            and abs(b.y - want.y) <= 1.0
+            and abs(b.width - want.width) <= 1.0
+            and abs(b.height - want.height) <= 1.0
+        ):
+            return w
+    return None
+
+
+def _raise_for_unmatched(win: WindowInfo, wins: list) -> None:
+    """按 pid 采集时窗口对不上、但 AX 侧确实有其它窗口，必须报错。
+
+    这时静默退回全应用采集会把菜单栏和所有窗口都拉一遍（活动监视器实测
+    3000 节点 / 19.7s），而且元素会混进同一 ID 空间。
+    """
+    if not wins:
+        raise ComputerUseError(
+            ErrorCode.WINDOW_NOT_FOUND,
+            f"进程 {win.pid} 的 AXWindows 为空（应用可能已最小化或未响应）",
+            "恢复窗口后重新调用 list_windows，再用 window_id 精确指定",
+        )
+    listed = ", ".join(
+        f"{get_attr(w, A_TITLE) or '(untitled)'}@{get_bounds(w)}" for w in wins[:5]
+    )
+    raise ComputerUseError(
+        ErrorCode.WINDOW_NOT_FOUND,
+        f"CG 窗口 {win.window_id}（{win.title or 'untitled'}）在 AX 侧找不到对应窗口，"
+        f"当前 AXWindows: [{listed}]",
+        "窗口可能刚被移动/最小化；重新 list_windows 后再试",
+    )
+
+
+def snapshot(
+    pid: int,
+    window_id: int | None = None,
+    adopt_window: bool = False,
+) -> tuple[TreeSnapshot, list[Any]]:
+    """采集某个进程的 AX 树。
+
+    返回 (压缩树快照, 与 element_id 下标对齐的 AX 元素列表)。
+    第二个返回值供 resolver 做 id → AXUIElement 反查。
+
+    `window_id` 不为空时只采集该窗口的子树：
+    访达这类多窗口应用，把「下载」「简介」等窗口一起展开会白白十几秒。
+
+    `adopt_window`：调用方只给了 pid（由 mcp_server 先收敛到最靠前的窗口）。
+    这种情况下窗口对不上必须报错——静默退回全树会让 20s 的白活白干，
+    还会把菜单栏混进 ID 空间。窗口内部没有任何可输出节点时（如访达桌面）
+    才回退到只扫该窗口的兄弟，避免空树。
+    """
+    started = time.perf_counter()
+    app = app_element(pid)
+    menu_bar = get_attr(app, A_MENU_BAR)
+
+    root = app
+    ghost: WindowInfo | None = None
+    win = None
+    if window_id is not None:
+        from ..windows import get_window
+
+        target_win = get_window(window_id)
+        win = _find_ax_window(app, target_win)
+        if win is None and adopt_window:
+            if not (get_attr(app, A_WINDOWS) or []):
+                # 应用正处于最小化/无响应：CG 侧报告的是幽灵窗口，按窗口采集
+                # 必然落空。此时退回全应用采集（本次实测 AX 侧本来就很快，
+                # 形如 0.4s/278 节点的窗口），并以 ghost 标注告知调用方。
+                ghost = target_win
+            else:
+                _raise_for_unmatched(target_win, get_attr(app, A_WINDOWS) or [])
+        if win is not None:
+            root = win
+
+    builder = _Builder(menu_bar=menu_bar)
+    full = builder.build_full(root, depth=0)
+    roots: list[TreeNode] = []
+
+    if root is app:
+        for top in full.children:
+            roots.extend(builder.select(top, depth=1))
+    else:
+        roots.extend(builder.select(full, depth=0))
+        if not roots:
+            # 窗口存在但裁剪后为空（例如只剩桌面图标的访达窗口）：
+            # 退一步扫该窗口的兄弟节点，至少给出可操作的界面元素。
+            roots = _select_siblings(builder, app, win, menu_bar)
+
+    elapsed = (time.perf_counter() - started) * 1000
+    snap = TreeSnapshot(
+        channel="ax",
+        roots=roots,
+        truncated=builder.truncated,
+        node_count=builder.count,
+        elapsed_ms=elapsed,
+        ghost_window=ghost,
+    )
+    return snap, builder.elements
+
+
+def _select_siblings(builder: "_Builder", app, win, menu_bar) -> list[TreeNode]:
+    """窗口自身无可用节点时的兜底：只扫应用根下、该窗口以外的兄弟节点。
+
+    只扫一层且跳过菜单栏，避免退回「全量 20s」的老路。
+    """
+    out: list[TreeNode] = []
+    for top in get_attr(app, A_CHILDREN) or []:
+        if top == win or _is_menu_bar(top, menu_bar):
+            continue
+        node = builder.build_full(top, depth=1)
+        out.extend(builder.select(node, depth=1))
+        if builder.count >= MAX_NODES or builder.truncated:
+            break
+    return out
+
+
+def actions_of(el) -> tuple[str, ...]:
+    # 注意：AXActions 不是可读属性，必须用 AXUIElementCopyActionNames 专门查询。
+    AS = _AS()
+    try:
+        err, names = AS.AXUIElementCopyActionNames(el, None)
+    except Exception:
+        return ()
+    if err != 0 or not names:
+        return ()
+    return tuple(str(a) for a in names)
+
+
+def is_empty_tree(snap: TreeSnapshot) -> bool:
+    """权限缺失或应用未暴露无障碍树时为真，触发视觉兜底。"""
+    return snap.node_count == 0
+
+
+def is_too_sparse(snap: TreeSnapshot) -> bool:
+    return snap.node_count < 5
