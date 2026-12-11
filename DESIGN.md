@@ -127,9 +127,32 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 ### 5.2.1 采集实现要点
 
 - 单次 AX 属性读取是跨进程 IPC，实测 0.1~8ms 不等，必须**每个元素每个属性只读一次**（`_Builder._a` 缓存）
+- **元素身份键必须用 `_element_key`，绝不能用 `id()`**。pyobjc 的包装对象每次读属性都会
+  重新构造：实测同一底层元素两次 `AXChildren` 读到的 `id()` 相差数 GB，而 `==` / `hash()` 仍相等。
+  两个受影响的字典：
+  - `_children_idx`（跨父去重）：**真的失效**。同一元素从两个父到达时是两个不同包装，
+    `id()` 不同 → 保护是空的。真机实测本机访达窗口无跨父复用（展开 1805 / 跳过 0），
+    所以尚未被触发，但这是潜在指数爆炸的入口
+  - `_attrs`（属性缓存）：**仍有效**。一次 `AXChildren` 返回的列表在递归里保持同一对象引用，
+    `id(el)` 在单个元素的整个 `build_full` 调用内稳定
+  - **更严重的是地址复用**：包装对象被回收后，新对象的 `id()` 可能落在同一地址上 ——
+    此时 `id()` 键会**错误命中**另一个元素的缓存，把甲的 `AXTitle`/`AXValue` 当成乙的返回。
+    这不是性能问题而是**数据正确性**问题（模型会看到一个张冠李戴的元素）。
+    已用单测钉住：把 `_element_key` 退回 `id()`，`test_cache_does_not_leak_between_elements` 立即失败
+  `_element_key` 直接返回元素本身（dict 先 hash 定位、再用 `==` 确认，碰撞不会误合并），
+  查表代价 6.3us，远低于一次 IPC。不可 hash 的包装退回 `("id", id(el))`。
+  守卫见 `tests/test_ax_element_key.py`
 - 采集分两段：`build_full` 一次性拉取完整树（含 bounds/enabled/focused），`select` 纯内存做白名单裁剪。
   不要"边遍历边裁剪"——被裁掉的祖先仍在遍历路径上，IPC 一分省不掉
-- 表格会跨行复用同一个 `AXUIElement`（图标、手柄），同一元素最多展开一次，否则指数级重复
+- **例外：子树结论已知的角色要在 `build_full` 里就停爬**（`_STOP_SUBTREE_ROLES`）。
+  上一条的「省不掉」只对**祖先**成立：祖先被裁但子节点可能提升上来，必须爬。
+  而 `AXWebArea`（整棵丢弃、只留一个占位节点）与滚动条族（`select` 直接 `return []`）
+  的结论与子内容**无关**，爬了纯浪费。真机：Chrome 单窗口网页区域 5572 个元素
+  （2985 `AXGroup` + 2407 `AXStaticText`）→ 4236ms；停爬后 94ms，输出 24 节点逐字段一致。
+  新加角色入这个集合前必须确认 `select()` 对该角色的结论与子树无关，
+  否则会静默吞掉内容（`tests/test_ax_stop_subtree.py` 里有等价性与容器反向守卫）
+- 表格会跨行复用同一个 `AXUIElement`（图标、手柄），同一元素最多展开一次，否则指数级重复。
+  这条依赖上文的 `_element_key`——用 `id()` 做键时它是空的保护
 - 常量比较统一归一：`int(AXError) == 0`，不要直接和 pyobjc 的 NSObject 包装比较
 - **必须给 AX 调用设超时**：默认的 AX IPC 是**无上限阻塞**的。应用卡死时（活动监视器全树采集
   实测 43s，无响应时更长）会一直占着 MCP 的工作线程（`anyio.to_thread` 每次工具调用一个线程），
@@ -547,9 +570,9 @@ computer-use/
 | 模块 | 状态 |
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
-| ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪） |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键）；`drag` 与 `fmt=jpeg/tiff` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，426 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描） |
+| ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
+| resolver / dispatcher | 已实现，443 项单测（含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |
@@ -608,6 +631,35 @@ computer-use/
       `return unknown=True`，而基准图既没交给调用方也没删，PNG + 目录双漏
     - 死代码清理：`cdp._port_open`（先探测端口再连，实际一直是 `list_targets` 自己超时）
       与 `diff._dispose` 的双参数形态（只有一个参数在传）
+13. ~~采集性能：结论与子树无关的角色空爬~~ ✅
+    - 根因：`select()` 对 `AXWebArea` 只输出占位节点、对滚动条族直接 `return []`，
+      但 `build_full` 已经把子树爬完了。Chrome 单窗口 5572 个元素 / 4236ms → 24 节点
+    - 新增 `_STOP_SUBTREE_ROLES`（`AXWebArea` + `_SCROLL_ROLES`），在 `build_full`
+      读完自身属性后直接返回，不读 `AXChildren`
+    - 真机：Chrome 4236ms → 94ms（同窗口同输出 24 节点）；访达 1609 节点 / 31s 不受影响
+      （那是真节点，不是空爬）
+    - `tests/test_ax_stop_subtree.py`(9)：停爬集合边界、容器反向守卫（`AXScrollArea` 不能停）、
+      停爬前后 `select()` 输出逐字段等价、同级顺序不变、占位节点仍带 `use CDP` 提示
+14. ~~元素身份键：`id(el)` 不稳定，跨父去重是空的保护~~ ✅
+    - 真机实测：同一底层元素两次 `AXChildren` 拿到两个不同包装，
+      `id()` 相差数 GB，但 `==` / `hash()` 均相等（CFEqual / CFHash）
+    - 修复：`_cf_key`（定义但零调用的死代码）换成 `_element_key`，
+      **直接返回元素本身**做 dict 键 —— dict 先 hash 定位再用 `==` 确认，
+      碰撞时不会把两个不同元素误合并（比只取 `hash()` 安全）
+    - 影响面已精确界定：`_children_idx`（跨父去重）真的失效；
+      `_attrs`（属性缓存）仍有效，因为一次 `AXChildren` 的列表在递归里保持同一引用。
+      **但地址复用会造成错误命中**：包装对象回收后，新对象 `id()` 可能落在同一地址，
+      于是把元素甲的 `AXTitle`/`AXValue` 当成元素乙的返回 —— 这是数据正确性问题，
+      不只是性能问题（上文的回归验证：退回 `id()` 后 4 项单测失败）
+    - 真机对照（访达 5777，最易出现复用）：
+      元素键 展开 1805 / 跳过 0 / 输出 1609 / 43.5s
+      `id` 键 展开 1805 / 跳过 0 / 输出 1609 / 44.8s
+      → 本机该窗口**无跨父复用**，所以节点数与输出完全一致；
+      修复的价值是让保护在遇到复用（大表格/多列图标）时真的生效
+    - 其它窗口节点数逐个比对均未变：Chrome 24 / Ghostty 4 / 备忘录 100 /
+      活动监视器 26 / Antigravity 1 / 贝锐向日葵 1
+    - `tests/test_ax_element_key.py`(8)：跨包装去重、不同元素不误合并、
+      不可 hash 退化键、复用图标只展开一次、属性缓存跨包装命中且不串元素
 
 ## 14. 未决问题
 

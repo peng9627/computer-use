@@ -201,6 +201,14 @@ _INTERACTIVE_ROLES = {
 #: （滚动请用 AXScrollUpByPage 之类的语义动作），实测一台 2 窗口的访达
 #: 能贡献 50+ 个这样的节点。
 _SCROLL_ROLES = {"AXScrollBar", "AXValueIndicator", "AXSplitter", "AXGrowArea"}
+
+#: 采集阶段就**不展开子树**的角色：它们在 ``select()`` 里要么整棵丢弃
+#: （滚动条族），要么只留一个占位节点（网页区域交给 CDP 通道）。
+#: 既然结论与子树内容无关，就不该把子树爬完再扔 —— 实测 Chrome 单窗口
+#: 网页区域含 5572 个元素（2985 AXGroup + 2407 AXStaticText），全爬 4.2s，
+#: 最终只输出 1 个 ``web content (use CDP)`` 节点。提前停爬后同一窗口 47ms，
+#: 输出逐字段一致。
+_STOP_SUBTREE_ROLES = {"AXWebArea", *_SCROLL_ROLES}
 _SCROLL_BUTTON_SUBROLES = {
     "AXIncrementArrow",
     "AXDecrementArrow",
@@ -237,17 +245,27 @@ def _is_menu_bar(el, menu_bar) -> bool:
         return False
 
 
-def _cf_key(el) -> int:
-    """AXUIElement 的 CFEqual 哈希。
+def _element_key(el):
+    """元素身份键，用于去重与属性缓存。
 
-    pyobjc 的包装对象每次读取都会重新构造，`id()` 不稳定；
-    而 AXUIElement 的 hash 走 CFHash，同一底层元素哈希一致，
-    正好用来做"共享子树"去重。
+    pyobjc 的包装对象每次读属性都会重新构造，``id()`` 不稳定：
+    实测同一底层元素两次读到的 ``id()`` 相差 4GB 以上，用它做键时
+    ``_children_idx`` 的跨父去重等于没有；更糟的是包装对象被回收后
+    地址会被新对象复用，``id()`` 可能**错误命中**另一个元素的缓存。
+
+    而 ``AXUIElement`` 的 ``hash()`` 走 CFHash、``==`` 走 CFEqual，
+    跨包装对象仍然相等。所以直接拿元素本身做 dict 键：dict 会先用
+    hash 定位、再用 ``==`` 确认，碰撞时不会把两个不同元素误合并。
+
+    代价实测 6.3us / 次（对象键查表），远低于一次 AX IPC（0.1~8ms）。
+    不可 hash 的包装（极旧的 pyobjc）退回 ``id()``，此时行为与旧版一致，
+    不会比现在更差。
     """
     try:
-        return hash(el)
-    except Exception:
-        return id(el)
+        hash(el)
+    except TypeError:
+        return ("id", id(el))
+    return el
 
 
 class _Builder:
@@ -265,13 +283,13 @@ class _Builder:
         #: 应用根节点的 AXMenuBar，遍历时整棵跳过
         self._menu_bar = menu_bar
         #: 元素键 → 已展开（防表格复用元素导致的指数级重复展开）
-        self._children_idx: dict[int, tuple[int, ...]] = {}
+        self._children_idx: dict[Any, tuple[()]] = {}
         #: 元素键 → 单次访问的属性缓存（部分应用 AX IPC 极慢，重复读浪费严重）
-        self._attrs: dict[int, dict[str, Any]] = {}
+        self._attrs: dict[Any, dict[str, Any]] = {}
 
     def _a(self, el, attr: str) -> Any:
         """带缓存的属性读取。同一元素、同一属性在一次遍历内只付一次 IPC。"""
-        key = id(el)
+        key = _element_key(el)
         cache = self._attrs.get(key)
         if cache is None:
             cache = self._attrs[key] = {}
@@ -306,7 +324,8 @@ class _Builder:
     def build_full(self, el, depth: int = 0) -> TreeNode:
         """采集完整 AX 树（不做白名单/透明容器裁剪），供选择逻辑使用。
 
-        带两个保护：深度上限、同一元素只展开一次（表格会复用图标/手柄元素）。
+        带三个保护：深度上限、同一元素只展开一次（表格会复用图标/手柄元素）、
+        结论与子树无关的角色（``_STOP_SUBTREE_ROLES``）不展开。
         """
         node = TreeNode(element_id="", role=Role.UNKNOWN)
         if depth > MAX_DEPTH:
@@ -317,7 +336,9 @@ class _Builder:
 
         # 同一 AXUIElement 在一次遍历里只展开一次：
         # 访达表格会把图标/手柄等元素跨行复用，重复展开是指数级的。
-        key = id(el)
+        # 键必须用 _element_key（CFHash/CFEqual），不能用 id()：
+        # pyobjc 每次读属性都重新构造包装对象，id() 恒不相等。
+        key = _element_key(el)
         if key in self._children_idx:
             return node
         self._children_idx[key] = ()
@@ -352,6 +373,12 @@ class _Builder:
         node.elements_ref = el
         node.enabled = True if enabled is None else bool(enabled)
         node.focused = bool(focused)
+
+        # 结论与子树无关的角色：不读 AXChildren，直接停在这里。
+        # 这不是「猜」而是与 select() 的裁剪规则一一对应（网页区域不展开、
+        # 滚动条族整棵丢弃），所以提前停爬不会改变任何输出。
+        if ax_role in _STOP_SUBTREE_ROLES:
+            return node
 
         kids = self._a(el, A_CHILDREN) or []
         cc: list[TreeNode] = []
