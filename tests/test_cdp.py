@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -173,11 +174,13 @@ def test_list_targets_filters_non_page(monkeypatch):
 
 
 def test_discover_skips_dead_ports(monkeypatch):
+    """HTTP 失败的端口要跳过而不是把整个 discover 弄挂。"""
     def fake(port, timeout=1.5):
         if port == 9223:
             return [{"id": "p", "type": "page", "webSocketDebuggerUrl": "ws://x"}]
         raise ComputerUseError(ErrorCode.UNRESOLVABLE, "nope")
 
+    monkeypatch.setattr(cdp, "_port_open", lambda host, port, timeout=0.15: True)
     monkeypatch.setattr(cdp, "list_targets", fake)
     found = cdp.discover((9222, 9223, 9224))
     assert [t["port"] for t in found] == [9223]
@@ -196,6 +199,170 @@ def test_available_reports_ports(monkeypatch):
     assert len(got["targets"]) == 2
 
 
+# -- 端口预检：未监听端口不许发 HTTP ------------------------------------------
+
+
+def test_discover_skips_http_when_port_closed(monkeypatch):
+    """端口全关时一次 HTTP 都不能发。
+
+    这是性能回归锁。本机对未监听端口不回收 RST 而是丢 SYN，``urlopen``
+    每次都耗满超时：4 个端口 × 2 个回环 × 1.5s ≈ 12s。而浏览器没开调试端口
+    是常态，于是**每一次**取树都白等十多秒。修法是先做 TCP 预检（并发）。
+    """
+    monkeypatch.setattr(cdp, "_port_open", lambda host, port, timeout=0.15: False)
+
+    def boom(*a, **kw):
+        raise AssertionError("端口没开就不该发 HTTP")
+
+    monkeypatch.setattr(cdp, "_http_json", boom)
+
+    started = time.perf_counter()
+    assert cdp.discover() == []
+    assert cdp.open_ports() == []
+    assert time.perf_counter() - started < 1.0
+
+
+def test_open_ports_keeps_input_order(monkeypatch):
+    """预检是并发的，但返回顺序必须跟输入一致（``claim`` 靠首个命中）。"""
+    monkeypatch.setattr(cdp, "_port_open", lambda host, port, timeout=0.15: port in (9223, 9225))
+    assert cdp.open_ports((9222, 9223, 9224, 9225)) == [9223, 9225]
+
+
+def test_open_ports_strips_ipv6_brackets(monkeypatch):
+    """``_LOOPBACKS`` 里的 ``[::1]`` 是给 URL 用的，socket 需要裸地址。"""
+    seen = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_create(addr, timeout=None):
+        seen.append(addr)
+        raise OSError("refused")
+
+    monkeypatch.setattr(cdp.socket, "create_connection", fake_create)
+    assert cdp.open_ports((9222,)) == []
+    assert sorted(addr for addr, _ in seen) == ["127.0.0.1", "::1"]
+    assert all(port == 9222 for _, port in seen)
+
+
+# -- 归属判定：不同窗口不能互相认领 ----------------------------------------
+
+
+def test_same_window_accepts_scaled_bounds():
+    """CDP 报 DIP、``windows.py`` 报物理像素，150% 缩放下必须仍能认出同一窗口。"""
+    cdp_box = Rect(10, 10, 945, 1020)
+    physical = Rect(15, 15, 1417.5, 1530)
+    assert cdp._same_window(cdp_box, physical) is True
+
+
+def test_same_window_rejects_equal_size_at_other_position():
+    """同尺寸但位置不同就是两个窗口：只比尺寸会把并排的两个窗口当成一个。"""
+    cdp_box = Rect(10, 10, 945, 1020)
+    other = Rect(1000, 10, 945, 1020)
+    assert cdp._same_window(cdp_box, other) is False
+
+
+def test_same_window_rejects_nonuniform_scaling():
+    """宽高缩放系数不一致就不可能是同一个窗口（DIP → 物理像素必然等比）。"""
+    assert cdp._same_window(Rect(0, 0, 945, 1020), Rect(0, 0, 945, 2040)) is False
+
+
+def test_claim_rejects_single_target_when_owner_unknown(monkeypatch):
+    """端口归属读不到时，「只有一个页面」不得当成归属证明。
+
+    未证伪不等于已证实：端点可能是别人的，那唯一一页也是别人的。
+    """
+    monkeypatch.setattr(cdp, "port_owner_pid", lambda port, timeout=2.0: None)
+    monkeypatch.setattr(cdp, "list_targets", lambda port, timeout=1.5: [
+        {"id": "ONLY", "title": "X", "webSocketDebuggerUrl": "ws://x"}
+    ])
+    port, target, why = cdp.claim((9222,), pid=77, bounds=Rect(0, 0, 800, 600))
+    assert (port, target) == (None, None)
+    assert "归属" in why
+
+
+def test_claim_accepts_single_target_when_owner_matches(monkeypatch):
+    """端点已确认属于本 pid，则唯一页面就是本窗口的（省掉一次边界比对）。"""
+    monkeypatch.setattr(cdp, "port_owner_pid", lambda port, timeout=2.0: 77)
+    monkeypatch.setattr(cdp, "list_targets", lambda port, timeout=1.5: [
+        {"id": "ONLY", "title": "X", "webSocketDebuggerUrl": "ws://x"}
+    ])
+    monkeypatch.setattr(cdp, "version_info", lambda *a, **kw: pytest.fail("owner 已确认时不该再连 browser 端点"))
+    port, target, _ = cdp.claim((9222,), pid=77, bounds=Rect(0, 0, 800, 600))
+    assert port == 9222 and target["id"] == "ONLY"
+
+
+def test_claim_refuses_port_owned_by_other_pid(monkeypatch):
+    """端口通了但属于别的进程：不能认领。这就是跨窗口串树的根因。"""
+    monkeypatch.setattr(cdp, "port_owner_pid", lambda port, timeout=2.0: 999)
+
+    def boom(*a, **kw):
+        raise AssertionError("归属已否，不该去读 target")
+
+    monkeypatch.setattr(cdp, "list_targets", boom)
+    port, target, why = cdp.claim((9222,), pid=77, bounds=Rect(0, 0, 800, 600))
+    assert (port, target) == (None, None)
+    assert "999" in why
+
+
+def test_claim_rejects_target_outside_window(monkeypatch):
+    """同一进程但页面在另一个窗口里：边界对不上就不认领。"""
+    monkeypatch.setattr(cdp, "port_owner_pid", lambda port, timeout=2.0: 77)
+    monkeypatch.setattr(cdp, "list_targets", lambda port, timeout=1.5: [
+        {"id": "A", "title": "Example Domain", "webSocketDebuggerUrl": "ws://a"},
+        {"id": "B", "title": "Other", "webSocketDebuggerUrl": "ws://b"},
+    ])
+
+    class _Sess:
+        def __init__(self, *a, **kw):
+            pass
+
+        def call(self, method, params=None):
+            assert method == "Browser.getWindowForTarget"
+            return {"bounds": {"left": 2000, "top": 0, "width": 800, "height": 600}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cdp, "version_info", lambda port, timeout=1.5: {"webSocketDebuggerUrl": "ws://b"})
+    monkeypatch.setattr(cdp, "Session", _Sess)
+    port, target, why = cdp.claim((9222,), pid=77, bounds=Rect(0, 0, 800, 600), title="Example")
+    assert (port, target) == (None, None)
+    assert "边界" in why or "位置" in why
+
+
+def test_claim_matches_window_by_bounds(monkeypatch):
+    """两个页面在同一进程的不同窗口：按边界选出属于本窗口的那个。"""
+    monkeypatch.setattr(cdp, "port_owner_pid", lambda port, timeout=2.0: 77)
+    monkeypatch.setattr(cdp, "list_targets", lambda port, timeout=1.5: [
+        {"id": "A", "title": "A", "webSocketDebuggerUrl": "ws://a"},
+        {"id": "B", "title": "B", "webSocketDebuggerUrl": "ws://b"},
+    ])
+    boxes = {
+        "A": {"left": 2000, "top": 0, "width": 800, "height": 600},
+        "B": {"left": 0, "top": 0, "width": 800, "height": 600},
+    }
+
+    class _Sess:
+        def __init__(self, *a, **kw):
+            pass
+
+        def call(self, method, params=None):
+            return {"bounds": boxes[params["targetId"]]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cdp, "version_info", lambda port, timeout=1.5: {"webSocketDebuggerUrl": "ws://b"})
+    monkeypatch.setattr(cdp, "Session", _Sess)
+    port, target, _ = cdp.claim((9222,), pid=77, bounds=Rect(0, 0, 800, 600))
+    assert port == 9222 and target["id"] == "B"
+
+
 # -- mcp_server 集成 --------------------------------------------------------
 
 
@@ -206,10 +373,53 @@ def server(monkeypatch):
     return srv.ComputerUse()
 
 
-def _patch_cdp(monkeypatch, nodes, port=9222, target_id="TAB-1"):
-    monkeypatch.setattr(cdp, "available", lambda ports=cdp.DEFAULT_PORTS: {
-        "available": True, "ports": [port], "targets": [],
-    })
+def test_unclaimed_port_never_overwrites_window_identity(server, monkeypatch):
+    """CDP 认领不到时不得覆写 ``window_id`` / ``pid``，且要落入 UIA。
+
+    这是串树缺陷的回归锁：人前的代码只要端口开着就拉树，再把本窗口的
+    ``window_id``/``pid`` 覆写到结果上，于是别人的 DOM 拿到了本窗口的身份证。
+    证据是：结果的 pid 与目标窗口一致，树内容却是另一个浏览器的页面。
+    """
+    monkeypatch.setattr(cdp, "open_ports", lambda ports=cdp.DEFAULT_PORTS: [9222])
+    monkeypatch.setattr(
+        cdp, "claim",
+        lambda ports, *, pid, bounds, title="", timeout=2.0: (
+            None, None, "9222: 属于进程 999，不是本窗口的"
+        ),
+    )
+    monkeypatch.setattr(
+        cdp, "snapshot_tree",
+        lambda *a, **kw: pytest.fail("归属未确认就不得采树"),
+    )
+    monkeypatch.setattr(srv.plat, "can_uia", lambda: True)
+    snap = TreeSnapshot(
+        channel="uia", roots=[TreeNode(element_id="e0", role=Role.WINDOW, label="真本窗口")],
+        node_count=1,
+    )
+    monkeypatch.setattr(srv, "refresh_uia", lambda *a, **kw: snap)
+
+    cu = srv.ComputerUse()
+    out = cu.get_ui_tree(window_id=9)
+    assert out["channel"] == "uia"
+    assert out["pid"] == 77 and out["window_id"] == 9
+    assert out["roots"][0]["label"] == "真本窗口"
+    assert "999" in (cu._cdp_reason or "")
+
+
+def _patch_cdp(monkeypatch, nodes, port=9222, target_id="TAB-1", owner_pid=None):
+    """把 CDP 通道的三道门全部换成替身：端口预检 → 归属认领 → 采集。
+
+    认领这一步不能省：``_try_cdp`` 现在的契约是「先证明这个页面属于这个窗口，
+    再采树」。替身若只假装端口开着，代码会去问真实回环，测试就变成了
+    环境测试（本机没开调试端口时整体倒向 AX）。
+    """
+    monkeypatch.setattr(cdp, "open_ports", lambda ports=cdp.DEFAULT_PORTS: [port])
+    monkeypatch.setattr(
+        cdp, "claim",
+        lambda ports, *, pid, bounds, title="", timeout=2.0: (
+            port, {"id": target_id, "title": title, "url": ""}, ""
+        ),
+    )
     monkeypatch.setattr(
         cdp, "snapshot_tree",
         lambda p, tid=None, timeout=8.0: (
@@ -244,9 +454,7 @@ def test_cdp_ids_only_for_actionable_roles(server, monkeypatch):
 
 def test_cdp_unavailable_falls_back_to_ax(server, monkeypatch):
     """浏览器没开调试端口：CDP 返回 None，应静默回到 AX 而不是报错。"""
-    monkeypatch.setattr(cdp, "available", lambda ports=cdp.DEFAULT_PORTS: {
-        "available": False, "ports": [], "targets": [],
-    })
+    monkeypatch.setattr(cdp, "open_ports", lambda ports=cdp.DEFAULT_PORTS: [])
     monkeypatch.setattr(srv.permissions, "require_accessibility", lambda: None)
     snap = TreeSnapshot(channel="ax", roots=[TreeNode(element_id="e0", role=Role.WINDOW)],
                         node_count=8)
@@ -264,7 +472,7 @@ def test_non_browser_pid_never_probes_cdp(server, monkeypatch):
     def boom(*a, **kw):
         raise AssertionError("非浏览器进程不应探测 CDP")
 
-    monkeypatch.setattr(cdp, "available", boom)
+    monkeypatch.setattr(cdp, "open_ports", boom)
     monkeypatch.setattr(srv.permissions, "require_accessibility",
                         lambda: (_ for _ in ()).throw(
                             ComputerUseError(ErrorCode.PERMISSION_DENIED, "no ax")))
@@ -325,6 +533,10 @@ def test_cdp_act_type_text_requires_value(server, monkeypatch):
                       elements_ref={"backendNodeId": 2, "nodeId": "2"})]
     _patch_cdp(monkeypatch, nodes)
     server.get_ui_tree(window_id=9)
+    # 不 patch list_targets 会打真实网络：本机恰好开着调试端口时行为就变依赖环境
+    monkeypatch.setattr(cdp, "list_targets", lambda p, timeout=1.5: [
+        {"id": "TAB-1", "webSocketDebuggerUrl": "ws://x"}
+    ])
     with pytest.raises(ComputerUseError) as ei:
         server.act("c0", "type_text")
     assert ei.value.code is ErrorCode.UNRESOLVABLE

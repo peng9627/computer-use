@@ -27,6 +27,7 @@ import socket
 import struct
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
 
 from ..types import ComputerUseError, ErrorCode, Rect, Role, TreeNode
@@ -111,6 +112,42 @@ def _http_json(url: str, timeout: float = 1.5) -> Any:
         return json.loads(r.read().decode("utf-8"))
 
 
+def _port_open(host: str, port: int, timeout: float = 0.15) -> bool:
+    """TCP 预检：这个回环地址上真的有人在 LISTEN 吗。
+
+    为什么需要它：本机对未监听端口不是回 RST 而是**丢 SYN**，于是每次
+    ``urlopen`` 都要耗满超时。实测 4 个端口 × 2 个回环 × 1.5s ≈ 12s，
+    而浏览器没开调试端口是常态——每次 ``get_ui_tree`` 白等 12 秒。
+    TCP 预检同样要等超时，但只有 0.15s，且下面用线程并发发起，
+    最坏 60ms 量级。
+
+    ``_LOOPBACKS`` 里的 IPv6 字面量带方括号（那是给 URL 用的），
+    ``create_connection`` 需要裸地址，所以先剥掉。
+    """
+    bare = host.strip("[]")
+    try:
+        with socket.create_connection((bare, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def open_ports(ports: Iterable[int] = DEFAULT_PORTS, *, timeout: float = 0.15) -> list[int]:
+    """并发预检，按输入顺序返回真的在 LISTEN 的端口。
+
+    并发是必要的：串行预检虽然比 HTTP 快 28 倍，但 8 次 × 150ms 仍是 1.2s，
+    而 ``get_ui_tree`` 的降级路径要的可接受预算是百毫秒级。
+    """
+    wanted = list(ports)
+    probes = [(p, h) for p in wanted for h in _LOOPBACKS]
+    if not probes:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(probes))) as pool:
+        flags = list(pool.map(lambda it: _port_open(it[1], it[0], timeout), probes))
+    live = {p for (p, _), ok in zip(probes, flags) if ok}
+    return [p for p in wanted if p in live]
+
+
 def list_targets(port: int, timeout: float = 1.5) -> list[dict[str, Any]]:
     """列出该端口上的页面 target。失败抛 ``UNRESOLVABLE`` 而不是静默空列表。"""
     last: Exception | None = None
@@ -128,16 +165,233 @@ def list_targets(port: int, timeout: float = 1.5) -> list[dict[str, Any]]:
     )
 
 
+def version_info(port: int, timeout: float = 1.5) -> dict[str, Any]:
+    """取 ``/json/version``。浏览器级的命令只能从这个端点声明的 ws 发出。"""
+    last: Exception | None = None
+    for host in _LOOPBACKS:
+        try:
+            return _http_json(f"http://{host}:{port}/json/version", timeout)
+        except Exception as e:
+            last = e
+            continue
+    raise ComputerUseError(
+        ErrorCode.UNRESOLVABLE, f"端口 {port} 上没有可用的 DevTools 端点：{last}"
+    )
+
+
 def discover(ports: Iterable[int] = DEFAULT_PORTS) -> list[dict[str, Any]]:
-    """扫描候选端口，返回所有页面 target（附 ``port`` 字段）。全都没有时返回空列表。"""
+    """扫描候选端口，返回所有页面 target（附 ``port`` 字段）。全都没有时返回空列表。
+
+    先做 TCP 预检再发 HTTP：浏览器没开调试端口时，逐个端口盲发 HTTP 请求
+    会让每次取树白等十几秒（见 :func:`_port_open`）。
+    """
     out: list[dict[str, Any]] = []
-    for p in ports:
+    for p in open_ports(ports):
         try:
             for t in list_targets(p):
                 out.append({**t, "port": p})
         except ComputerUseError:
             continue
     return out
+
+
+# ---------------------------------------------------------------------------
+# 归属判定：这个端口 / 这个 target 到底是哪个窗口的
+# ---------------------------------------------------------------------------
+
+
+#: 端口归属与窗口边界的额外请求超时。都走回环，正常在毫秒级。
+PROBE_TIMEOUT = 2.0
+
+#: 判定「CDP 报的窗口边界」与「本服务枚举到的窗口边界」是否为同一个窗口时
+#: 允许的偏差。
+#: 注意不能直接用宽高比绝对值比：CDP 的 bounds 是 DIP（设备无关像素），
+#: ``windows.py`` 用的是 DWM 扩展边框的物理像素，150% 缩放下两者差 1.5 倍。
+#: 只能比「形状」与「比例是否一致」，再按比例把位置换算到同一坐标系。
+_ASPECT_TOLERANCE = 0.12
+_SCALE_DRIFT = 0.15
+
+#: 位置偏差容忍度（按窗口长边取比例）。实测同一窗口的偏差在 10px 内。
+_POSITION_TOLERANCE = 0.15
+
+#: 物理像素 / DIP 的合理区间：1.0（100%）到 3.0（300%），留一点余量。
+_PLAUSIBLE_SCALE = (0.5, 4.0)
+
+
+def port_owner_pid(port: int, timeout: float = PROBE_TIMEOUT) -> int | None:
+    """这个调试端口属于哪个进程。拿不到返回 ``None``（不是 0，别和 pid 混）。
+
+    为什么必须问这一句：``--remote-debugging-port`` 是**浏览器实例级**的开关，
+    而本服务是按窗口取树的。同一个端口能被任何进程的页面响应，光凭「端口通了」
+    就把别人窗口的 DOM 盖到本窗口的身份上——这正是跨窗口串树的根因。
+    ``SystemInfo.getProcessInfo`` 只在 browser target 上可用（page target 会报
+    ``only supported on the browser target``），所以必须连 ``/json/version``
+    声明的那个 ws，而不是某个页面的 ws。
+    """
+    ws = version_info(port, timeout).get("webSocketDebuggerUrl")
+    if not ws:
+        return None
+    sess = Session(ws, timeout=timeout)
+    try:
+        info = sess.call("SystemInfo.getProcessInfo")
+    finally:
+        sess.close()
+    for p in info.get("processInfo") or []:
+        if p.get("type") == "browser" and p.get("id") is not None:
+            return int(p["id"])
+    return None
+
+
+def _bounds_of(value: Any) -> Rect | None:
+    """把 CDP 的 ``bounds`` 字典转成 Rect；缺字段或全零时返回 None。"""
+    if not isinstance(value, dict):
+        return None
+    try:
+        rect = Rect(
+            float(value.get("left", 0)),
+            float(value.get("top", 0)),
+            float(value.get("width", 0)),
+            float(value.get("height", 0)),
+        )
+    except (TypeError, ValueError):
+        return None
+    return rect if rect.width > 0 and rect.height > 0 else None
+
+
+def _scale_between(cdp_bounds: Rect, ref: Rect) -> float | None:
+    """两个矩形之间的等比缩放系数（物理像素 / DIP）。形状或比例不一致就返回 None。
+
+    DIP 与物理像素之间一定是**等比**变换：宽高两个方向算出的系数必须相同。
+    差了就说明这根本不是一个窗口（或者窗口被非等比拉伸，那也不该认领）。
+    """
+    if min(cdp_bounds.width, cdp_bounds.height, ref.width, ref.height) <= 0:
+        return None
+    if abs((cdp_bounds.width / cdp_bounds.height) / (ref.width / ref.height) - 1) > _ASPECT_TOLERANCE:
+        return None
+    kx, ky = ref.width / cdp_bounds.width, ref.height / cdp_bounds.height
+    if abs(kx / ky - 1) > _SCALE_DRIFT:
+        return None
+    scale = (kx + ky) / 2
+    low, high = _PLAUSIBLE_SCALE
+    return scale if low <= scale <= high else None
+
+
+def _same_window(cdp_bounds: Rect, ref: Rect) -> bool:
+    """CDP 报的窗口矩形与枚举到的窗口矩形是不是同一个窗口（含位置校验）。"""
+    scale = _scale_between(cdp_bounds, ref)
+    if scale is None:
+        return False
+    dx = abs(cdp_bounds.x * scale - ref.x)
+    dy = abs(cdp_bounds.y * scale - ref.y)
+    return dx + dy <= _POSITION_TOLERANCE * max(ref.width, ref.height)
+
+
+def _claim_target(
+    port: int, ref: Rect, title: str, timeout: float = PROBE_TIMEOUT, *, owner_verified: bool
+) -> tuple[dict[str, Any] | None, str]:
+    """在端口上找出属于 ``ref`` 这个窗口的页面 target。
+
+    返回 ``(target, 失败原因)``。同一浏览器窗口开了多个标签时返回**第一个**
+    命中的页面——归属已由窗口边界证明，标签选择仍沿用既有行为，但 ``act``
+    会绑定到这个具体的 ``target_id``，不会漂到别的窗口去。
+
+    ``owner_verified`` 是 ``port_owner_pid`` 已确认“这个端点属于本 pid”。
+    只有在这种情形下，「端口上只有一个页面」才能当成归属证明：浏览器每个
+    窗口至少有一个标签页，端点又是自己的，那唯一一页只可能属于这个窗口。
+    归属读不到时必须走边界比对——不能把「未证伪」当成「已证实」。
+    """
+    targets = list_targets(port, timeout)
+    if not targets:
+        return None, "端口上没有页面 target"
+    if len(targets) == 1:
+        if owner_verified:
+            return targets[0], ""
+        return None, "端口归属未确认，唯一页面也不能当成本窗口的"
+
+    ws = version_info(port, timeout).get("webSocketDebuggerUrl")
+    if not ws:
+        return None, "拿不到 browser 端点，无法判断页面属于哪个窗口"
+    boxes: list[tuple[dict[str, Any], Rect | None]] = []
+    sess = Session(ws, timeout=timeout)
+    try:
+        for t in targets:
+            try:
+                info = sess.call("Browser.getWindowForTarget", {"targetId": t["id"]})
+            except ComputerUseError:
+                boxes.append((t, None))
+                continue
+            boxes.append((t, _bounds_of(info.get("bounds"))))
+    finally:
+        sess.close()
+
+    # 第一关：形状与缩放都对得上（排除别的窗口、别的显示器缩放）
+    plausible = [(t, b) for t, b in boxes if b is not None and _scale_between(b, ref) is not None]
+    if not plausible:
+        # 最小化的窗口边界会归零，CDP 那边也就没有可用矩形；此时只认标题
+        return _pick_by_title(targets, title)
+    if len(plausible) == 1:
+        return plausible[0][0], ""
+
+    # 第二关：位置。两个等大窗口必须靠这个分开
+    near = [(t, b) for t, b in plausible if b is not None and _same_window(b, ref)]
+    if len(near) == 1:
+        return near[0][0], ""
+    if not near:
+        return None, "同尺寸页面都不在该窗口的位置上"
+    # 第三关：标题。两个窗口位置重叠（如级联叠放）时只能靠它
+    return _pick_by_title([t for t, _ in near], title)
+
+
+def _pick_by_title(
+    targets: list[dict[str, Any]], title: str
+) -> tuple[dict[str, Any] | None, str]:
+    """按「页面标题是窗口标题的子串」唯一确定一个 target。
+
+    窗口标题形如 ``Example Domain - Google Chrome``，页面标题则是
+    ``Example Domain``，所以只能做子串匹配。匹配不唯一就不猜：认领错的代价
+    是把别人窗口的 DOM 当成这棵树的答案。
+    """
+    if not title:
+        return None, "窗口无标题、边界也对不上，无法确认页面归属"
+    hits = [t for t in targets if t.get("title") and str(t["title"]) in title]
+    if len(hits) == 1:
+        return hits[0], ""
+    if not hits:
+        return None, f"没有页面的标题出现在窗口标题 {title!r} 里"
+    return None, f"{len(hits)} 个页面都可能是该窗口，无法确定归属"
+
+
+def claim(
+    ports: Iterable[int], *, pid: int, bounds: Rect, title: str = "",
+    timeout: float = PROBE_TIMEOUT,
+) -> tuple[int | None, dict[str, Any] | None, str]:
+    """在候选端口里认领属于 ``(pid, bounds)`` 那个窗口的页面。
+
+    返回 ``(port, target, 失败原因)``。**认领不到就返回 None，绝不猜**：
+    猜错的代价是把别人窗口的 DOM 盖上本窗口的身份证——调用方按这棵树点击，
+    动作会落到一个它从未看到过的页面上，而且全程不报错。
+    """
+    notes: list[str] = []
+    for port in ports:
+        try:
+            owner = port_owner_pid(port, timeout)
+        except Exception as e:  # noqa: BLE001 - 端点可能中途消失
+            owner = None
+            notes.append(f"{port}: 端口归属不可读（{type(e).__name__}）")
+        if owner is not None and owner != pid:
+            notes.append(f"{port}: 属于进程 {owner}，不是本窗口的")
+            continue
+        try:
+            target, why = _claim_target(
+                port, bounds, title, timeout, owner_verified=owner is not None
+            )
+        except ComputerUseError as e:
+            notes.append(f"{port}: {e.message}")
+            continue
+        if target is not None:
+            return port, target, ""
+        notes.append(f"{port}: {why}")
+    return None, None, "；".join(notes) or "没有可认领的调试端口"
 
 
 # ---------------------------------------------------------------------------

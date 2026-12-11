@@ -232,10 +232,12 @@ def test_windows_reaches_cdp_before_visual_fallback(on_windows, monkeypatch):
     monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
     chrome = WindowInfo(9, 77, "Google Chrome", "t", Rect(0, 0, 800, 600))
     monkeypatch.setattr(win_mod, "list_windows_by_pid", lambda pid: [chrome])
+    monkeypatch.setattr(cdp, "open_ports", lambda ports=cdp.DEFAULT_PORTS: [9222])
     monkeypatch.setattr(
-        cdp, "available", lambda ports=cdp.DEFAULT_PORTS: {
-            "available": True, "ports": [9222], "targets": [],
-        }
+        cdp, "claim",
+        lambda ports, *, pid, bounds, title="", timeout=2.0: (
+            9222, {"id": "TAB-1", "title": title, "url": ""}, ""
+        ),
     )
     nodes = [TreeNode(element_id="", role=Role.BUTTON, label="搜索",
                       elements_ref={"backendNodeId": 11, "nodeId": "2"})]

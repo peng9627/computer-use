@@ -91,6 +91,9 @@ class ComputerUse:
         #: 最近一次 UIA 采集失败的原因。只用于填 ``degraded_reason``：
         #: 让「UIA 不可用」不是凭空出现，错了什么、错在哪一步都能看到。
         self._uia_reason: str | None = None
+        #: 最近一次 CDP 认领失败的原因。同理，只用于诊断。
+        #: 浏览器没开调试端口是常态，所以它不影响返回值，只解释「为什么没走 CDP」。
+        self._cdp_reason: str | None = None
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
@@ -215,7 +218,7 @@ class ComputerUse:
         # 边界（注入要求目标窗口在前台、截图要求那块桌面可见）的唯一通道，
         # 丢了它就只能拿到一张截图当树。
         if self._pid_is_browser(pid):
-            cdp_out = self._try_cdp(window_id)
+            cdp_out = self._try_cdp(pid, window_id)
             if cdp_out is not None:
                 return cdp_out
 
@@ -232,14 +235,18 @@ class ComputerUse:
         # 如果 UIA 刚失败过，reason 必须说 UIA 失败而不是「平台没有语义通道」——
         # 后者会让调用方以为这台机器本来就不支持，不会去查桌面/权限。
         if not plat.can_accessibility():
+            hint = f"UI Automation 采集失败：{self._uia_reason}" if self._uia_reason else ""
+            if self._cdp_reason:
+                hint = f"{hint}；CDP 未接管：{self._cdp_reason}".strip("；")
             if self._uia_reason:
                 return self._vision_fallback(
                     pid, window_id, reason="UIA_FAILED",
-                    ax_hint=f"UI Automation 采集失败：{self._uia_reason}",
+                    ax_hint=hint,
                     degraded_from="uia",
                 )
             return self._vision_fallback(
                 pid, window_id, reason="PLATFORM_NO_AX",
+                ax_hint=hint,
                 degraded_from="uia" if plat.WINDOWS else "ax",
             )
 
@@ -299,29 +306,59 @@ class ComputerUse:
         known = {name.lower() for name in self._BROWSER_APPS}
         return any(w.app.lower() in known for w in wins)
 
-    def _try_cdp(self, window_id: int) -> dict[str, Any] | None:
-        """尝试走 CDP。端口不通 / 没有页面 / 采集失败都返回 None（不报错）。
+    def _try_cdp(self, pid: int, window_id: int | None) -> dict[str, Any] | None:
+        """尝试走 CDP。端口不通 / 页面不属于本窗口 / 采集失败都返回 None（不报错）。
 
-        降级顺序：CDP → AX → 视觉。CDP 拿不到不等于失败，浏览器可能
-        只是没开调试端口，AX 仍能给出窗口骨架。
+        降级顺序：CDP → UIA → 视觉。CDP 拿不到不等于失败，浏览器可能
+        只是没开调试端口，UIA 仍能给出窗口骨架。
+
+        ``pid`` 与 ``window_id`` 不是装饰：``--remote-debugging-port`` 是
+        **浏览器实例级**的开关，而目标是**某个窗口**。同一台机器上 A 实例开了
+        端口、B 实例没开时，光凭「端口通了」就去抓树，抓到的会是 A 的 DOM，
+        却盖上 B 的窗口身份——调用方按这棵树点击，动作落到一个它从未看到过的
+        页面上，而且全程不报错。所以必须先用端口归属（pid）和窗口边界
+        证明「这个页面确实属于这个窗口」，证不了就不许认领。
         """
-        try:
-            probe = cdp.available()
-        except Exception:
+        self._cdp_reason = None
+        if window_id is None:
+            self._cdp_reason = "缺少 window_id，无法确认页面属于哪个窗口"
             return None
-        if not probe["available"]:
-            return None
-        port = probe["ports"][0]
         try:
-            nodes, meta = cdp.snapshot_tree(port)
-        except ComputerUseError:
+            win = win_mod.get_window(window_id)
+        except ComputerUseError as e:
+            self._cdp_reason = f"窗口信息不可用：{e.message}"
+            return None
+        try:
+            ports = cdp.open_ports()
+        except Exception as e:  # noqa: BLE001 - 探测层不该把降级路径弄崩
+            self._cdp_reason = f"端口探测失败：{type(e).__name__}"
+            return None
+        if not ports:
+            self._cdp_reason = "没有监听中的调试端口"
             return None
 
-        self._assign_cdp_ids(nodes, port, meta.get("target_id"))
+        try:
+            port, target, why = cdp.claim(
+                ports, pid=win.pid, bounds=win.bounds, title=win.title
+            )
+        except Exception as e:  # noqa: BLE001 - 同上
+            self._cdp_reason = f"归属判定失败：{type(e).__name__}: {e}"
+            return None
+        if target is None:
+            self._cdp_reason = why
+            return None
+
+        try:
+            nodes, meta = cdp.snapshot_tree(port, target.get("id"))
+        except ComputerUseError as e:
+            self._cdp_reason = f"采集失败：{e.message}"
+            return None
+
+        self._assign_cdp_ids(nodes, port, meta.get("target_id") or target.get("id"))
         return {
             "channel": "cdp",
             "window_id": window_id,
-            "pid": win_mod.get_window(window_id).pid,
+            "pid": win.pid,
             "node_count": len(nodes),
             "roots": [n.to_dict() for n in nodes],
             "browser": meta,
