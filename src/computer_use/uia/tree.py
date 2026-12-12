@@ -117,6 +117,18 @@ def build(elements: list[dict[str, Any]]) -> tuple[list[TreeNode], list[dict[str
         role = _role_of(control_type)
         automation_id = str(el.get("automation_id") or "")
         name = str(el.get("name") or "")
+        # ``value`` 只在快照侧读过（非密码控件）才会有；密码控件永远拿不到值。
+        # 两者分开读出，是为了让「没读到」与「是空的」在树里也能区分：
+        # 只看 value 缺失无法判断该不该重输。
+        is_password = bool(el.get("is_password"))
+        value = el.get("value")
+        # 动作来自快照侧的 Pattern 探测；侧路（老快照 / 测试夹具）没有这个字段时
+        # 退回按角色白名单推断，保证不会让 has_action 变成「全 False」。
+        raw_actions = el.get("actions")
+        if isinstance(raw_actions, list):
+            actions = tuple(str(a) for a in raw_actions if a)
+        else:
+            actions = (("press",) if role in _ACTIONABLE else ())
 
         node = TreeNode(
             # 编号必须与 ``elements`` 下标一致：resolver 重编 e* 时靠它反查
@@ -124,10 +136,14 @@ def build(elements: list[dict[str, Any]]) -> tuple[list[TreeNode], list[dict[str
             element_id=f"e{index}",
             role=role,
             label=name or automation_id,
+            # 密码控件即使意外带回了值也不输出：一道保险，不依赖快照侧的不读。
+            value=None if is_password else (None if value is None else str(value)),
+            password=is_password,
             enabled=bool(el.get("enabled", True)),
             bounds=_rect_of(el.get("bounds")),
             real_role=control_type,
-            has_action=role in _ACTIONABLE,
+            actions=actions,
+            has_action=bool(actions),
         )
         flat.append(node)
         node.elements_ref = el

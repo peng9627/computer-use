@@ -56,6 +56,8 @@ _POINTER_ACTIONS: tuple[str, ...] = (
     "click",
     "right_click",
     "double_click",
+    "middle_click",
+    "triple_click",
     "scroll",
     "drag",
 )
@@ -71,7 +73,8 @@ _PROJECT_TO_COORD: frozenset[str] = frozenset(_KEY_ACTIONS) | frozenset(_POINTER
 #: activate（AXRaise）也不改前台——它只把窗口在**本应用内**提到最前，
 #: 跨应用切换前台必须靠 NSRunningApplication.activate，那个我们刻意不做。
 _FOREGROUND_ACTIONS: frozenset[str] = frozenset(
-    {"click", "right_click", "double_click", "scroll", "drag", "type_text", "key_press"}
+    {"click", "right_click", "double_click", "middle_click", "triple_click",
+     "scroll", "drag", "type_text", "key_press"}
 )
 
 
@@ -199,6 +202,9 @@ class Dispatcher:
             channel=res.channel,
             ok=res.ok,
             degraded=res.degraded,
+            # 「不确定」必须在审计里可分辨：事后追「为什么提交了两次」时，
+            # 看到 ok=true 会以为动作确定成功，看不到那次超时留下的悬念。
+            uncertain=res.uncertain or None,
             elapsed_ms=round(res.elapsed_ms, 2),
             point=(f"{res.injected_point.x:.1f},{res.injected_point.y:.1f}"
                    if res.injected_point else None),
@@ -234,6 +240,22 @@ class Dispatcher:
             if res.ok:
                 self._apply_change(res, window_id, baseline, verify)
                 res.elapsed_ms = (time.perf_counter() - started) * 1000
+                if res.uncertain:
+                    # 动作已发出但没拿到回执：**不降级**。
+                    # 走到降级就是把 press 补成一次真实点击，对一个可能已经提交成功的
+                    # 按钮再点一次——重复下单、重复发送都是这么发生的。
+                    # 这里如实返回「可能已生效」，让调用方重新观察后再决定。
+                    audit.record(
+                        "uncertain",
+                        element_id=res.element_id,
+                        action=res.action,
+                        channel=res.channel,
+                        detail=res.detail,
+                    )
+                    res.detail = (
+                        f"{res.detail}；结果不确定，未做任何降级或重试，"
+                        "请重新获取树/截图确认当前状态后再决定"
+                    )
                 return res
             # AX 失败 → 投影成坐标目标降级
             self._discard_baseline(baseline)
@@ -381,6 +403,8 @@ class Dispatcher:
         if action in _KEY_ACTIONS:
             if window_id is not None and action in _FOREGROUND_ACTIONS:
                 self._assert_front(window_id)
+            if action == "type_text":
+                self._assert_typing_target(target, window_id)
             baseline = self._take_baseline(window_id, verify)
             # 安静模式下不给 activate 留「失败就退化成点击」的后门：
             # 那会让一个纯 IPC 的动作静默变成注入，绕过上面所有闸门。
@@ -391,15 +415,18 @@ class Dispatcher:
             res.elapsed_ms = (time.perf_counter() - started) * 1000
             return res
 
-        # 坐标注入类动作：click / right_click / double_click / scroll / drag。
-        # 它们都需要真实坐标，且都属于"往屏幕注入鼠标事件"。
-        _POINT_ACTIONS = ("click", "right_click", "double_click", "scroll", "drag")
+        # 坐标注入类动作：click / right_click / double_click / middle_click /
+        # triple_click / scroll / drag。它们都需要真实坐标，且都属于"往屏幕注入鼠标事件"。
+        _POINT_ACTIONS = (
+            "click", "right_click", "double_click", "middle_click", "triple_click",
+            "scroll", "drag",
+        )
         if action not in _POINT_ACTIONS:
             raise ComputerUseError(
                 ErrorCode.ACTION_UNSUPPORTED,
                 f"坐标通道不支持动作 {action}",
-                "可用的坐标动作：click / right_click / double_click / scroll / drag "
-                "/ activate / type_text / key_press",
+                "可用的坐标动作：" + " / ".join(_POINT_ACTIONS)
+                + " / activate / type_text / key_press",
             )
 
         if target.bounds is None:
@@ -492,6 +519,53 @@ class Dispatcher:
 
         res.elapsed_ms = (time.perf_counter() - started) * 1000
         return res
+
+    @staticmethod
+    def _assert_typing_target(target: Target, window_id: int | None) -> None:
+        """Windows 上给 ``type_text`` 加落点校验。
+
+        ``type_text`` 是全局 Unicode 事件流，落点是**当前焦点控件**而不是
+        ``target``：窗口在前台并不能证明焦点就在这个输入框里。同窗口里还有
+        另一个输入框、焦点停在按钮上、甚至焦点在别的应用，文本都会打进去，
+        而且不会报错——这类事故事后只能看到「输入没生效」。所以在注入前问一次
+        UIA「焦点是谁」。
+
+        为什么不覆盖 macOS：那边的 ``type_text`` 是剪贴板粘贴，同样依赖前台与
+        焦点，但要读焦点就得再添一条 AX IPC 路径；macOS 侧的语义动作自带焦点
+        控制（``focus`` / ``set_value``），先把 Windows 这条最容易写错的路堵上。
+
+        为什么 UIA 不可用时拒绝而不是放行：无法校验等于不知道会写到哪里，
+        而写入是单向的（发出去就收不回）。
+        """
+        from . import platform as plat
+
+        if not plat.WINDOWS or window_id is None:
+            return
+        from .uia import win as uia_win
+
+        if not plat.can_uia():
+            raise ComputerUseError(
+                ErrorCode.PLATFORM_UNSUPPORTED,
+                "Windows 上无法校验键盘输入落点：UIA 通道不可用（找不到 Windows PowerShell 5.1）",
+                "改用 set_value 走 ValuePattern 赋值；浏览器页面优先走 CDP；"
+                r"确认 %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe 存在",
+            )
+        # 只有 UIA 采集来的目标才带定位键；视觉目标（v*）没有，此时只校验
+        # 「焦点在窗口内且是可编辑控件」，不再比对具体控件。
+        #
+        # 定位键顺序必须与 ``uia.actions._automation_id_of`` 一致（AutomationId →
+        # Name）：那边用 Name 定位、这边却不比对 Name 时，「控件没有 AutomationId」
+        # 会让校验退化成「焦点在窗口内即可」——恰好是同名输入框并存、最该拦下的情形。
+        automation_id: str | None = None
+        name: str | None = None
+        ref = target.native
+        if isinstance(ref, dict):
+            aid = str(ref.get("automation_id") or "").strip()
+            automation_id = aid or None
+            if not aid:
+                nm = str(ref.get("name") or "").strip()
+                name = nm or None
+        uia_win.assert_typing_target(int(window_id), automation_id, name)
 
     # -- 界面变化校验 ------------------------------------------------------
 

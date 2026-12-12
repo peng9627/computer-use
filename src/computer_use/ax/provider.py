@@ -7,6 +7,7 @@ AX 树相当于原生应用的 DOM：按角色/标题/标识定位，不依赖�
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from .. import platform as plat
@@ -236,6 +237,49 @@ _STATIC_ROLES = {Role.TEXT, Role.ICON, Role.WINDOW, Role.TABLE, Role.WEB_AREA}
 #: 其余角色在 build_full 阶段查一次动作列表（实测单个元素约 0.1ms）。
 _NO_ACTION_PROBE_ROLES = _STATIC_ROLES | {Role.ROW, Role.CELL}
 
+#: AX 动作名 → 本工具的动作名。只映射对外真正支持的那几个：
+#: 把 ``AXOpen`` / ``AXShowMenu`` 也报出去等于承诺了做不到的事。
+_ACTION_NAME_MAP: dict[str, str] = {
+    "AXPress": "press",
+    "AXConfirm": "press",
+    "AXIncrement": "increment",
+    "AXDecrement": "decrement",
+    "AXShowMenu": "press",
+}
+
+
+def _supported_actions(names: Iterable[str]) -> tuple[str, ...]:
+    """把 AX 原始动作名收敛成对外动作名（保序去重）。
+
+    为什么不直接透出 ``AXPress``：模型看得懂 ``press``，看不懂 AX 常量；
+    而且对外承诺的必须是 ``act`` 真能执行的动作名，否则它照着树发请求会失败。
+    """
+    out: list[str] = []
+    for raw in names:
+        mapped = _ACTION_NAME_MAP.get(str(raw))
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return tuple(out)
+
+
+#: 只有文本类控件值得再付一次 ``AXUIElementIsAttributeSettable``：
+#: ``set_value`` 不是 AX 动作名，光看 action 列表永远报不出来，模型就会
+#: 放弃赋值、改走「focus + 按键」，而按键要求前台且会被落点校验拦住。
+#: 按钮/复选框的 AXValue 不是可写文本，探它们只是白花 IPC。
+_SET_VALUE_PROBE_ROLES = {Role.TEXT_FIELD, Role.TEXT_AREA, Role.DROP_DOWN}
+
+
+def value_settable(el) -> bool:
+    """该元素的 ``AXValue`` 是否可写（= ``set_value`` 能不能成）。"""
+    try:
+        # ``_AS()`` 自身在非 macOS 上就抛 PLATFORM_UNSUPPORTED：能力探测
+        # 不能把整次采集带崩，只能静默当成「不可写」。
+        AS = _AS()
+        err, settable = AS.AXUIElementIsAttributeSettable(el, A_VALUE, None)
+    except Exception:
+        return False
+    return err == 0 and bool(settable)
+
 #: 有交互语义的角色。只有它们才值得为"无名"节点去探子节点的文本
 #: （标题栏的关闭/最小化/全屏按钮实测没有任何 title/description）。
 _INTERACTIVE_ROLES = {
@@ -324,9 +368,27 @@ def _element_key(el):
 class _Builder:
     """递归采集。负责深度/节点上限与裁剪规则。"""
 
-    def __init__(self, menu_bar=None) -> None:
+    def __init__(
+        self,
+        menu_bar=None,
+        max_depth: int = MAX_DEPTH,
+        max_nodes: int = MAX_NODES,
+        text_limit: int | None = None,
+    ) -> None:
+        # 预算做成实例属性而不是直接读模块常量：调用方（get_ui_tree 的
+        # max_depth/max_nodes/text_limit）需要按场景收紧或放宽，而默认值
+        # 必须与历史行为完全一致，否则老调用方会突然拿到不同的树。
+        self.max_depth = max_depth
+        self.max_nodes = max_nodes
+        #: 单字段文本上限。None = 不截断（保持旧输出：AX 侧原本不透出长值
+        #: 之外没有任何裁剪）。设值时截断必须带标记，静默切会让模型
+        #: 以为那就是全文。
+        self.text_limit = text_limit
         self.count = 0
         self.truncated = False
+        #: 首次截断的原因（人类可读）。只说 truncated=true 时调用方无法
+        #: 判断该放宽 depth 还是 nodes —— 两个参数调错了就白白重采一次。
+        self.truncate_reason = ""
         #: AX 元素 → element_id，供 resolver 反查
         self.elements: list[Any] = []
         #: 本次遍历的完整 AX 树（包含被裁剪掉的节点），供选择逻辑使用
@@ -397,7 +459,14 @@ class _Builder:
         结论与子树无关的角色（``_STOP_SUBTREE_ROLES``）不展开。
         """
         node = TreeNode(element_id="", role=Role.UNKNOWN)
-        if depth > MAX_DEPTH:
+        if depth > self.max_depth:
+            # 截断必须写成 truncated=True，而不只是记个原因：这里的子节点会被
+            # 父节点当成空节点丢弃，下游 select 根本看不到这一层，也就没有机会
+            # 补上标记。旧版本在这里静默丢子树，输出里 truncated 仍是 false，
+            # 调用方会以为树就只有这么深。
+            self.truncated = True
+            if not self.truncate_reason:
+                self.truncate_reason = f"max_depth={self.max_depth} 已满"
             return node
 
         if _is_menu_bar(el, self._menu_bar):
@@ -422,7 +491,8 @@ class _Builder:
             label = str(desc) if desc else ""
         raw_value = self._a(el, A_VALUE)
         value = str(raw_value) if isinstance(raw_value, (str, int, float)) else None
-        if ax_role in _SECURE_ROLES:
+        secure = ax_role in _SECURE_ROLES
+        if secure:
             # 密码框一律不给值，也不拿值当「无名叶子存活依据」
             value = None
         enabled = self._a(el, A_ENABLED)
@@ -432,12 +502,25 @@ class _Builder:
         node.role = ROLE_MAP.get(ax_role) or Role.UNKNOWN
         node.label = label
         node.value = value
+        # 与 UIA 侧保持一致：密码控件要能看出「不该读」而不是「是空的」。
+        node.password = secure
         node.bounds = self._read_bounds(el)
         node.real_role = ax_role
         node.subrole = str(subrole) if subrole else ""
-        node.has_action = (
-            False if node.role in _NO_ACTION_PROBE_ROLES else bool(actions_of(el))
-        )
+        # 动作列表与 has_action 同源：一次 IPC 拿两份结论，避免为了填
+        # ``actions`` 再查一遍动作名（单元素 0.1ms，上千节点就是上百毫秒）。
+        if node.role in _NO_ACTION_PROBE_ROLES:
+            raw_actions: tuple[str, ...] = ()
+        else:
+            raw_actions = actions_of(el)
+        node.actions = _supported_actions(raw_actions)
+        # 文本类控件额外探一次可写性：``set_value`` 不是 AX 动作名，光看
+        # action 列表永远报不出来，模型就会放弃赋值、改走「focus + 按键」，
+        # 而按键要求前台且会被落点校验拦住。密码控件不探也不报——能写进去的
+        # 密码同样会进日志与模型上下文，与快照侧「不读」的理由一致。
+        if node.role in _SET_VALUE_PROBE_ROLES and not secure and value_settable(el):
+            node.actions = (*node.actions, "set_value")
+        node.has_action = bool(raw_actions) or "set_value" in node.actions
         node.elements_ref = el
         node.enabled = True if enabled is None else bool(enabled)
         node.focused = bool(focused)
@@ -465,8 +548,15 @@ class _Builder:
         返回该元素贡献出的节点列表：透明容器自身不输出、直接返回提升后的子节点；
         被丢弃的元素返回空列表。enabled/focused 直接沿用采集阶段读到的值。
         """
-        if depth > MAX_DEPTH or self.count >= MAX_NODES:
+        if depth > self.max_depth:
             self.truncated = True
+            if not self.truncate_reason:
+                self.truncate_reason = f"max_depth={self.max_depth} 已满"
+            return []
+        if self.count >= self.max_nodes:
+            self.truncated = True
+            if not self.truncate_reason:
+                self.truncate_reason = f"max_nodes={self.max_nodes} 已满"
             return []
 
         role = full.role
@@ -518,11 +608,23 @@ class _Builder:
             else:
                 return []
 
-        if self.count >= MAX_NODES:
+        if self.count >= self.max_nodes:
             self.truncated = True
+            if not self.truncate_reason:
+                self.truncate_reason = f"max_nodes={self.max_nodes} 已满"
             return []
 
         return [self._emit(full, children, label=label)]
+
+    def _clip(self, text: str | None) -> str | None:
+        """按 ``text_limit`` 截断长文本，并显式标注被截这件事。
+
+        UIA 侧的快照脚本用同样的标记格式：调用方在两条通道上看到同一句话，
+        不会因为换了平台就把截断误读成「值就这么长」。
+        """
+        if text is None or self.text_limit is None or len(text) <= self.text_limit:
+            return text
+        return f"{text[: self.text_limit]}……(truncated, {len(text)} chars)"
 
     def _emit(self, full: TreeNode, children: list[TreeNode], label: str | None = None,
               keep_label: bool = False) -> TreeNode:
@@ -533,19 +635,25 @@ class _Builder:
             element_id=eid,
             role=full.role,
             label=(full.label if keep_label else label) or ("web content (use CDP)" if keep_label else ""),
-            value=full.value,
+            value=self._clip(full.value),
             enabled=full.enabled,
             focused=full.focused,
             bounds=full.bounds,
             children=children,
+            # 动作能力必须跟着节点走到输出层：模型看不到它就只能猜，
+            # 猜错就多付一次降级或一次失败。
+            actions=full.actions,
+            password=full.password,
         )
 
     def _children(self, el, depth: int) -> list[TreeNode]:
         kids = get_attr(el, A_CHILDREN) or []
         out: list[TreeNode] = []
         for child in kids:
-            if self.count >= MAX_NODES:
+            if self.count >= self.max_nodes:
                 self.truncated = True
+                if not self.truncate_reason:
+                    self.truncate_reason = f"max_nodes={self.max_nodes} 已满"
                 break
             out.extend(self.build(child, depth + 1))
         return out
@@ -638,6 +746,9 @@ def snapshot(
     pid: int,
     window_id: int | None = None,
     adopt_window: bool = False,
+    max_depth: int = MAX_DEPTH,
+    max_nodes: int = MAX_NODES,
+    text_limit: int | None = None,
 ) -> tuple[TreeSnapshot, list[Any]]:
     """采集某个进程的 AX 树。
 
@@ -651,6 +762,11 @@ def snapshot(
     这种情况下窗口对不上必须报错——静默退回全树会让 20s 的白活白干，
     还会把菜单栏混进 ID 空间。窗口内部没有任何可输出节点时（如访达桌面）
     才回退到只扫该窗口的兄弟，避免空树。
+
+    ``max_depth`` / ``max_nodes`` / ``text_limit`` 是预算参数，默认值等于
+    模块常量（= 历史行为）。它们**只影响输出**，不影响 IPC 次数：裁剪发生在
+    内存里的 ``select`` 阶段，采集仍是整棵。所以收紧预算省的是 token 与
+    传输体积，不是时间——想省时间请用 ``query`` 或 ``window_id``。
     """
     started = time.perf_counter()
     # 采集入口先判能力：没有 AX 的平台（Windows）应当拿到明确的
@@ -678,7 +794,12 @@ def snapshot(
         if win is not None:
             root = win
 
-    builder = _Builder(menu_bar=menu_bar)
+    builder = _Builder(
+        menu_bar=menu_bar,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        text_limit=text_limit,
+    )
     full = builder.build_full(root, depth=0)
     roots: list[TreeNode] = []
 
@@ -697,6 +818,7 @@ def snapshot(
         channel="ax",
         roots=roots,
         truncated=builder.truncated,
+        truncated_reason=builder.truncate_reason or None,
         node_count=builder.count,
         elapsed_ms=elapsed,
         ghost_window=ghost,
@@ -715,7 +837,7 @@ def _select_siblings(builder: "_Builder", app, win, menu_bar) -> list[TreeNode]:
             continue
         node = builder.build_full(top, depth=1)
         out.extend(builder.select(node, depth=1))
-        if builder.count >= MAX_NODES or builder.truncated:
+        if builder.count >= builder.max_nodes or builder.truncated:
             break
     return out
 

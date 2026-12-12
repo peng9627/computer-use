@@ -194,6 +194,25 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 祖先链概念不存在，只做一层筛选；视觉通道根本没有树，`query` 无法生效，
 结果里写 `query_ignored` 说明，不静默忽略。
 
+### 5.2.3 采集预算：三个可调上限
+
+`query` 挑内容，`max_nodes` / `max_depth` / `text_limit` 限体积。三个都是**硬上限**，
+`None` 表示用各通道历史常量（AX 3000 / 40 / 不截，UIA 4000 / — / 1000）。
+默认值刻意不统一：两条通道的历史行为不同，把任何一个对齐到另一个都会让
+老调用方的输出突变。
+
+两个必须做对的地方：
+
+1. **截断必须同时给原因**。只回 `truncated=true` 时调用方分不清该放宽深度还是节点数，
+   调错一个就白白重采一次。`truncated_reason` 形如 `max_nodes=3000 已满` /
+   `max_depth=40 已满`，写的是**参数名与实际生效值**，不是抽象描述
+2. **文本截断必须带标记**。静默切一半会让模型以为值就这么长，
+   于是基于半个值做判断。统一后缀 `……(truncated, N chars)`，AX 与 UIA 两侧一致
+
+预算是**输出侧**的：裁剪发生在内存里的 `select` 阶段，采集仍是整棵。
+所以收紧预算省的是 token 与传输体积，不是时间——想省时间只能用 `query`
+搭配窄化 `window_id`，或直接 `force_vision=true` 换通道。
+
 ### 5.3 定位优先级
 
 `AXIdentifier` 精确 > `AXTitle` 精确 > `role + title` > `role + 序号`。
@@ -210,6 +229,16 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 | `increment` / `decrement` | 对应 AX action |
 
 语义动作不产生系统级输入事件，不存在误触其他窗口的风险，是主路径最安全的形式。
+
+**结果三态**：`SUCCESS` / `REJECTED`（明确拒绝，可以降级）/ `UNCERTAIN`。
+`kAXErrorCannotComplete`、`kAXErrorTimeout` 这类错误必须归入 `UNCERTAIN` 而不是失败：
+应用侧可能已经执行完，再补一次降级点击就是重复提交、重复下单。`UNCERTAIN` 时
+`dispatcher` 不降级、不重试，直接返回 `ok=true` + 「结果不确定，请重新观察后再决定」，
+审计记 `uncertain`。
+
+**密码控件不探不写**：`AXSecureTextField` 的值已整类脱敏，因此 `set_value` 能力也不探测、
+不往节点的 `actions` 里报——能写进去的密码同样会进审计日志与模型上下文。UIA 侧
+`IsPassword` 同理，`set_value` 分支直接返回 `PASSWORD_FIELD` 并指向 `type_text`。
 
 ### 5.5 变更等待（`wait_change`）
 
@@ -287,6 +316,15 @@ flowchart LR
 
 实现中 `Capture.pixel_to_logical()` 封装换算，`verify_scale()` 校验宽向与高向 scale 是否一致（不一致说明截图期间窗口尺寸变了）。
 
+**几何硬约束（fail-closed）**：比例自洽还不够——窗口只有一部分在屏内时，截出来的是屏内那部分，
+而 scale 仍按完整逻辑宽算，整张图的坐标被系统性放错比例，且偏移量随离屏距离线性增长。
+所以 `capture_window` 在截图**之前**用 `screens.fit_rect` 判断窗口是否完整落在一块显示器内，
+结果写入 `Capture.geometry_ok` / `geometry_note`；`coordinate_problem(cap)` 把两道判定
+（`geometry_ok` + `verify_scale`）合成一个「这张图能不能用来换算坐标」的结论。
+`screenshot`、视觉降级、`register_points(pixel=true)` 都在把图或坐标交给模型前过它，
+不通过则删临时文件并报 `OUT_OF_BOUNDS`。**不返图**而不是「返图标红」：模型看不到图是
+裁过的，它只会照着给坐标，`ok=false` 字段被忽略是常态。
+
 ### 6.3 视觉节点化：坐标登记而非内建识别
 
 视觉通道**不做文字识别**。OCR 只能给文字，给不出控件语义，对纯图标工具栏、自绘界面、
@@ -336,7 +374,7 @@ flowchart LR
 | AX 语义动作（press/set_value/focus/increment/decrement） | 走 IPC，不投事件 | 放行 |
 | `activate`（AXRaise） | 只在本应用内提窗口，不切前台应用 | 放行 |
 | CDP 动作 | 浏览器进程内跑 JS | 放行 |
-| `click`/`right_click`/`double_click`/`scroll`/`type_text`/`key_press`，目标已是前台 | 不改变前台 | 放行 |
+| `click`/`right_click`/`middle_click`/`double_click`/`triple_click`/`scroll`/`drag`/`type_text`/`key_press`，目标已是前台 | 不改变前台 | 放行 |
 | 同上，目标在别的应用 | 必须切台 | `NOT_QUIET_CAPABLE` |
 | 同上，**没给 `window_id`** | 无法证明目标是前台 | `NOT_QUIET_CAPABLE` |
 | 同上，`quiet=false` | 调用方已授权 | 交给旧的 `NOT_FRONT_WINDOW` 校验 |
@@ -465,6 +503,10 @@ CDP 节点的 ID 前缀 `c*`。`act('c0','click')` 在页面内 `scrollIntoView(
 滚动先 `scrollIntoView()`，再找最近的 `overflow: auto|scroll` 祖先（退回 window）做 `scrollBy`，
 步长取可视区的 0.8 倍。
 
+`middle_click` 与 `triple_click` **刻意不在本通道实现**：DOM 派发的 `auxclick` 不会打开新标签页，
+三击也选不中整行（浏览器原生行为不在 JS 事件层复现），做一个「看起来支持」的动作名，
+会让调用方误以为链接已用中键打开过。传 `c*` 会被明确拒绝，并提示改用 `window_id` 走坐标注入。
+
 **DOM 层动作不产生系统级输入事件**，因此不需要前台校验；代价是它绕过了 dispatcher 的
 四道校验。这是有意的：那道校验保护的是"往屏幕某个像素点注入鼠标事件"的风险，而 DOM 动作
 不投事件，不涉及坐标。
@@ -481,6 +523,40 @@ CDP 节点的 ID 前缀 `c*`。`act('c0','click')` 在页面内 `scrollIntoView(
 
 > [!IMPORTANT]
 > CDP 的 `bounds` 是**页面 CSS 像素、原点在页面**，不是屏幕全局逻辑坐标，不能直接喂给坐标注入。
+
+### 7.5 节点 `actions` 的推断边界
+
+AX 与 UIA 的 `actions` 是**实探**出来的（`AXUIElementCopyActionNames`、UIA 四个 Pattern 逐个
+`IsPatternAvailable`）。CDP 没有这条路：`Accessibility.getFullAXTree` 的属性集里既没有
+`clickable` 也没有动作名，只有 `focusable` / `disabled` / `readonly` / `editable` 这类**状态位**。
+因此 CDP 侧只能「按角色 + 属性推断」，`_cdp_actions(role, props)` 的规则是：
+
+| 条件 | 动作 |
+|---|---|
+| `disabled is True` | 一个都不报（点了没反应，报出来只会让模型重试） |
+| 角色 ∈ `_CDP_PRESSABLE_ROLES`（button / checkbox / radio / menu_item / link / tab / row） | `press` |
+| `focusable` 为真（属性缺失时退回角色白名单 `_CDP_FOCUSABLE_ROLES`） | `focus` |
+| 角色 ∈ `_CDP_EDITABLE_ROLES`（text_field / text_area）且 `readonly` 不为真 | `type_text` |
+
+`has_action` 与 `actions` **同源**（`bool(node.actions)`），不再单独看 `focusable`——
+可聚焦不等于 `act` 有事可做，两者不一致会让模型拿到一个「标着可操作但调什么都被拒」的节点。
+
+三条刻意不报的边界：
+
+- **不报 `set_value`**：`_CDP_ACTIONS` 里没有它，`act('c0','set_value')` 会直接
+  `ACTION_UNSUPPORTED`。DOM 侧赋值统一走 `type_text`（设 value + 派发 `input`/`change`）。
+- **不报 `click`**：那是坐标注入的动作名，走 dispatcher 与前台校验，不属于本通道。
+- **`DROP_DOWN` 不报 `type_text`**：`type_text` 是「直接设 value + 派发事件」，对原生
+  `<select>` 只会改到不可见的 value，对自绘 combobox 可能完全不生效。
+
+同理 `SLIDER` / `CELL` 不进 `_CDP_PRESSABLE_ROLES`：CDP 侧没有 `Increment`/`ScrollIntoView`
+这类语义实现，点击一个滑轨只会落在当前点上。
+
+> [!NOTE]
+> 已真机核对（headless Chrome + 独立 profile，37 节点测试页）：按钮 `['press','focus']`、
+> 文本框 `['focus','type_text']`、只读文本框 `['focus']`、`<select>` `['focus']`、
+> 禁用按钮与纯文本**无 `actions` 字段**；`press` 确实触发了页面 `click` 监听器，
+> `type_text` 确实改到了 `input.value`，只读框未被污染。
 
 ## 8. 通道选择决策
 
@@ -511,14 +587,23 @@ flowchart TD
 |---|---|---|
 | `permissions` | 无 | 辅助功能 / 屏幕录制授权状态 |
 | `list_windows` | `include_offscreen?` | `window_id / pid / app / title / bounds` |
-| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?`、`query?` | 压缩树 + `channel` + `truncated` + `guidance`；视觉降级时为 `[Image, 元数据]` |
+| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?`、`max_dimension?`、`query?`、`max_nodes?`、`max_depth?`、`text_limit?` | 压缩树 + `channel` + `truncated` + `truncated_reason` + `guidance`；视觉降级时为 `[Image, 元数据]` |
 | `act` | `element_id`、`action`、`value?`、`allow_risky?`、`verify?`、`quiet?` | 结果 + 通道 + `degraded` + `injected_point` + `change` |
-| `screenshot` | `window_id`、`fmt?` | 路径 + 逻辑 bounds + `scale_check` |
+| `screenshot` | `window_id`、`fmt?`、`max_dimension?` | 路径 + 逻辑 bounds + `scale_check` |
 | `wait_change` | `pid?`、`window_id?`、`timeout?`、`notifications?` | `registered / timed_out / count / changes` |
-| `register_points` | `window_id`、`points`、`pixel?` | `v*` 编号 + `rejected` |
+| `register_points` | `window_id`、`points`、`pixel?`、`max_dimension?` | `v*` 编号 + `rejected` |
+
+每个工具都声明了 `ToolAnnotations`：`permissions` / `list_windows` / `get_ui_tree` 为
+`readOnlyHint + idempotentHint`；`act` 是唯一的 `destructiveHint`（它会真的把键鼠事件
+投进系统，且不幂等）；`screenshot` / `wait_change` 标 `openWorldHint`（结果取决于当时
+的界面状态）；`register_points` 可写但不具破坏性。
+
+`get_ui_tree` 的 `max_nodes` / `max_depth` / `text_limit` 是**输出侧**预算，默认值等于
+各通道历史常量（AX 3000/40/不截，UIA 4000/—/1000）。被裁时除 `truncated=true` 还有
+`truncated_reason`（`max_nodes=3000 已满`），直接指明该放宽哪个参数。
 
 `act` 的 `action`：`press / set_value / focus / increment / decrement`（语义）与
-`click / right_click / double_click / scroll / drag / type_text / key_press`（注入）。
+`click / right_click / middle_click / double_click / triple_click / scroll / drag / type_text / key_press`（注入）。
 
 > [!IMPORTANT]
 > `screenshot` 的 `fmt` 是**白名单**：`png / jpeg / jpg / tiff`。`fmt` 会被拼进输出文件名，
@@ -537,10 +622,26 @@ flowchart TD
 
 | action | value | 说明 |
 |---|---|---|
-| `click` / `right_click` / `double_click` | — | 左键 / 右键上下文菜单 / 双击（`kCGMouseEventClickState` 递增） |
+| `click` / `right_click` / `middle_click` | — | 左键 / 右键上下文菜单 / 中键（`kCGEventOtherMouseDown/Up` + `kCGMouseButtonCenter`） |
+| `double_click` / `triple_click` | — | 连击 2 / 3 次（`kCGMouseEventClickState` 从 1 递增到 2 / 3） |
 | `scroll` | `up` / `down` / `left` / `right` / `方向:格数` | 先 `move()` 再滚；缺省 `down` |
 | `drag` | `"x,y"` | 终点必须是**全局逻辑坐标**（与 `list_windows` 的 bounds 同系），不提供相对位移 |
 | `key_press` | `cmd+shift+t` | 修饰键按 `+` 分隔；连续 `++` 之间的空段视为字面 `+` |
+
+中键与三击各自有一条不出现在参数表里的实现约束：
+
+1. **中键不能靠左键事件改 `buttonNumber`**：`CGEventCreateMouseEvent` 会把按钮号写进
+   `kCGMouseEventButtonNumber`（读出来确实是 2），但事件类型仍是 `kCGEventLeftMouseDown`，
+   而系统按**类型**派发。必须用 `kCGEventOtherMouseDown/Up`。按钮名走白名单校验——
+   原实现是 `left if button == "left" else right`，任何拼错都会静默变成**右键**，
+   而右键菜单是有副作用的界面变化。
+2. **连击靠 `clickState` 递增，不能拆成多次独立 `click`**：宿主用 `clickState` 区分连击，
+   两次独立单击只得到两个 `1`，三击选整行/整段会静默失效。同一序列里 Down/Up 都要带同一个
+   `clickState` 值。
+
+两条均已真机验证：用 `CGEventTap` 被动监听系统事件流（不是看返回值），三击实测序列为
+`Down/Up 各三次，clickState = 1,2,3`，中键实测为 `OtherMouseDown(25) / OtherMouseUp(26)`
+且 `buttonNumber == 2`，全程无左键事件混入。
 
 注入类的两个必须遵守的实现约束（均来自真机缺陷）：
 
@@ -563,6 +664,14 @@ flowchart TD
 ### 文本输入的特例
 
 `type_text` 无法用键盘事件模拟（中文、emoji、复杂输入法均失效），实现走**剪贴板粘贴**（`pbcopy` → Cmd+V），并在 `finally` 中按快照还原。
+
+**Windows 侧必须先校验焦点归属**：`type_text` 走 `SendInput` 全局事件流，落点是**当前焦点控件**，
+不是 `target`——窗口在前台并不能证明焦点就在这个输入框里。同窗口里还有另一个输入框、焦点停在
+按钮上、甚至焦点在别的应用，文本都会打进去。所以 Windows 上注入前先用 `focus_state()`
+（`GetGUIThreadInfo`）取焦点控件，按四条判据拒绝：焦点不在目标窗口内；焦点控件不是要输入的元素；
+焦点不是 Edit/Document 或只读；完全没有焦点信息时只有窗口内**唯一**可编辑控件才放行。
+**不做「写第一个」**。macOS 侧不需要这一步：AX 语义动作自带焦点校验，而 macOS 的 `type_text`
+路径本就要求目标已 focused。
 
 还原**不能用 `pbpaste`**：它只读纯文本，剪贴板里是图片/文件/富文本时返回 0 字节，
 再拿这 0 字节 `pbcopy` 回去，就把用户的图片换成一坨空文本——静默的数据丢失。
@@ -628,11 +737,11 @@ computer-use/
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，532 项单测通过（共 537 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、截图硬水位） |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
+| resolver / dispatcher | 已实现，657 项单测通过（共 662 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
-| CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期 |
+| CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期；节点带 `actions`（按角色 + `focusable`/`disabled`/`readonly` 推断，见 §7.5，真机核对 press 真触发监听器、`type_text` 真改 value、禁用控件不报） |
 | AXObserver 变更等待 | 已实现，真机验证（Chrome resize → `AXWindowResized`，注册 6 条，13ms 返回） |
 | 注入后变化校验（`verify`） | 已实现，真机验证（打字 0.00477 / 放大 0.01302 / 静帧 0.0 / 点偏 0.0）；AX 语义动作同样生效 |
 | 可配置危险清单（`policy`） | 已实现，真机验证（配置文件 `words` / `allow` 生效，`sender` 不误伤） |
@@ -670,7 +779,8 @@ computer-use/
 12. ~~边界收紧：参数注入、通道误报、审计盲区~~ ✅
     - `fmt` 白名单（`png / jpeg / jpg / tiff`）：脏值会拼进输出文件名把图写到目录外，
       而 screencapture 对非法 `-t` 只返回 exit=1 且不落盘，调用方会被误导去查屏幕录制权限
-    - AX 元素 + 鼠标类动作（`click` / `right_click` / `double_click` / `scroll` / `drag`）
+    - AX 元素 + 鼠标类动作（`click` / `right_click` / `middle_click` / `double_click` /
+      `triple_click` / `scroll` / `drag`）
       投影成坐标目标，不再报「动作 click 与通道 ax 不匹配」；不标记 `degraded`（本来就走注入通道）
     - CDP 动作接入审计（attempt / done / blocked / error），脱敏名单收敛到 `audit.SECRET_ACTIONS`
       一处（两条通道共用，分开定义迟早漏一条）
@@ -718,6 +828,21 @@ computer-use/
       活动监视器 26 / Antigravity 1 / 贝锐向日葵 1
     - `tests/test_ax_element_key.py`(8)：跨包装去重、不同元素不误合并、
       不可 hash 退化键、复用图标只展开一次、属性缓存跨包装命中且不串元素
+15. ~~注入面补 `middle_click` / `triple_click`~~ ✅
+    - `click` 的 `double: bool` 换成 `count: int`（1~3，越界报 `ACTION_UNSUPPORTED`）；
+      三击并非新增事件序列，只是把 `kCGMouseEventClickState` 递到 3
+    - `_MAC_BUTTONS` / `_WIN_BUTTONS` 两张按钮表：mac 中键走
+      `kCGEventOtherMouseDown/Up` + `kCGMouseButtonCenter`，Windows 接上原本零调用的
+      `_MOUSEEVENTF_MIDDLEDOWN/_MOUSEUP`
+    - 按钮名改白名单 + 报错：原写法 `left if button == "left" else right` 会把任何拼错的
+      按钮名静默降为右键，而右键菜单是有副作用的界面变化
+    - CDP 侧**刻意不支持**两个新动作：DOM 派发 `auxclick` 与浏览器原生中键（新标签页）
+      语义不同，报一个「看起来支持」的动作名会让调用方误以为链接已被中键打开
+    - 真机验证方式：`CGEventTap` 被动监听系统事件流（不看返回值）。三击实测
+      `Down/Up × 3，clickState = 1,2,3`；中键实测 `OtherMouseDown(25)/OtherMouseUp(26)`
+      且 `buttonNumber == 2`，无左键混入
+    - `tests/test_coords_actions.py`：三击 `clickState` 曲线、中键事件类型与按钮号、
+      未知按钮名零事件、`count` 取 `0/-1/4` 均拒绝
 
 ## 14. 未决问题
 
@@ -738,3 +863,68 @@ computer-use/
   → 已定为：截图走**窗口级**（`screencapture -l`），scale 由像素宽反推，跨屏也天然正确；
   窗口归属按相交面积算并写进输出；混合 DPI 跨屏时向上报告误差而不假装精确。
   **仍未在硬件上验证**：开发机只有一块 2x 屏，混屏路径全靠构造的假显示器列表覆盖
+
+## 15. 刻意不做的取舍
+
+与 ocu 对照时列出的能力差距里，有五项经证据核对后判定为**不该做**，
+不是漏做——写在这里是为了让下一个人知道这些是权衡结果，不要当缺陷去补。
+（同期列出的中键与三击已落地，见 §13 第 15 项。）
+
+**1. 采集侧定向查找（`query` 只裁输出、不剪采集）**
+
+现象：`query` 与三个预算参数全在**输出侧**生效，采集仍爬全树。ocu 是 bounded 遍历，
+命中即停。
+
+为什么不做：采集侧剪枝会**静默漏掉命中项**。`select()` 会把表格的 Cell/Row 文本从子节点
+折叠进父节点的 label，剪枝层看不到这个折叠关系，剪掉的分支里可能就有所要的文本。
+一个会漏结果的查询比一个慢但完整的查询更难用——调用方无法从输出看出「没找到」与
+「没去找」的区别。
+
+替代手段：真正的耗时不在输出裁剪，而在空爬。停爬「结论与子树无关」的角色后，Chrome 单窗口
+4236ms → 94ms，活动监视器 43s → 百毫秒级（§13.13），而且输出逐字段等价。要更快就窄化
+`window_id`，不要把正确性换速度。
+
+**2. `select_text`（按文本定位并放置光标）**
+
+为什么不做：`focus` + `set_value` 已覆盖「把某段文本送进某个控件」的绝大多数需求。
+按文本定位要求选区跨节点、要求反向映射回元素 ID，是编辑器专用能力；收益对不上长期维护成本，
+且选区语义在 AX / UIA / CDP 三条通道上各不相同，很难给出一致的契约。
+
+替代手段：需要局部替换时，读节点 `value` → 自行拼好新值 → `set_value`（写完有回读校验，
+不一致报 `VALUE_NOT_APPLIED`）。
+
+**3. 应用启动（`NSWorkspace.openApplication` / `launchIfPossible`）**
+
+为什么不做：与 `quiet` 理念直接冲突。启动必然抢前台，而本项目的核心承诺是「默认不动用户
+当前在用的东西」。一个 `quiet` 默认开启的工具里内置「把别的应用切到前台」的入口，
+迟早会被误用成「无提示地抢焦点」。
+
+替代手段：只枚举**已运行**的应用与窗口（`list_windows`）。启动应用属于宿主 agent 的职责，
+不是执行器的。
+
+**4. 轮次结束协议（`notifications/turn-ended`）**
+
+为什么不做：`notifications/turn-ended` **不是 MCP 标准方法**，宿主永不发它，实现了也是
+死路径。而且 `mcp 2.3.0` 的 `MCPServer` 根本没有注册通知回调的入口
+（`add_notification_handler` 只存在于 lowlevel `Server` 上）。
+
+另一条被反复提起的担心也不成立：**未知通知不会报错、不会断连接**。
+`mcp` 的 runner 对未注册通知是 `logger.debug(...)` + `return`（`runner.py:271-277`）。
+
+替代手段：资源释放已有 30s 句柄 TTL 兜底；`prune_shots` 处理截图缓存。不需要额外协议。
+
+**5. 统一配置文件（`~/.config/computer-use/config.json`）**
+
+为什么不做：已有三套 env 机制（`COMPUTER_USE_HOME` / `COMPUTER_USE_RISKY_FILE` /
+`COMPUTER_USE_AUDIT_*`）够用。更重要的是，现有常量（48×48 校验粒度、停爬角色集、
+注入相位序列）全部是真机实测收敛出来的；过早把它们变成可配项，只会抬高「点偏」的归因成本——
+出事时先要排除「是不是有人改过配置」。
+
+替代手段：要改行为就改代码并在测试里留下依据。真正需要用户自定义的只有危险词清单，
+那已经有 `policy` 文件了。
+
+### 仍未实现、且不打算声称已验证的一项
+
+**UIA `ScrollPattern`**：Windows 上的滚动目前只能靠鼠标注入，而注入要求前台。补上 Pattern
+能让 Windows 滚动也进「不打扰」行列。它**未实现**，且开发机是 macOS、无 Windows 环境，
+即使现在写也只能给单测——所以不做半成品，也不把它写进任何「已验证」清单。

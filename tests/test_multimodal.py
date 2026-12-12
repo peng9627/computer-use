@@ -130,6 +130,9 @@ class _FakeCap:
         self.pixel_height = int(window.bounds.height * scale)
         #: 真实 Capture 一定有 path（视觉降级靠它把图交给 MCP Image）
         self.path = Path("placeholder.png")
+        #: 几何与比例自洽：Service 层在交图前会判，替身必须仿真实/
+        self.geometry_ok = True
+        self.geometry_note = ""
 
     def pixel_to_logical(self, x: float, y: float) -> Point:
         return Point(self.window.bounds.x + x / self.scale, self.window.bounds.y + y / self.scale)
@@ -208,7 +211,7 @@ def test_register_points_then_resolve(server):
 def _patch_ax(monkeypatch, snapshot):
     """替换 refresh_ax：AX 采集的结果由用例直接给定。"""
 
-    def fake_refresh(resolver, pid, window_id, adopt_window=False):
+    def fake_refresh(resolver, pid, window_id, adopt_window=False, **budget):
         return snapshot
 
     monkeypatch.setattr(srv, "refresh_ax", fake_refresh)
@@ -303,7 +306,6 @@ def test_vision_tree_reports_screen_context(server, monkeypatch):
 
 
 def test_vision_tree_survives_display_enumeration_failure(server, monkeypatch):
-    """显示器枚举失败不能拖垮整个视觉通道——图已经截好了。"""
     import computer_use.screens as screens
 
     def boom(rect, ds=None):
@@ -313,3 +315,54 @@ def test_vision_tree_survives_display_enumeration_failure(server, monkeypatch):
     out = server.get_ui_tree(window_id=7, force_vision=True)
     assert out["channel"] == "vision"
     assert out["screen"]["error"] == str(ErrorCode.INTERNAL)
+
+
+# -- 几何失真时 fail-closed：不交图、不换算 -------------------------------
+
+
+def _partial_cap(monkeypatch):
+    """把替身换成一扇「窗口只有一半在屏内」的截图。"""
+    bad = _FakeCap(WIN)
+    bad.geometry_ok = False
+    bad.geometry_note = "窗口只有一部分在显示器 1 内"
+    monkeypatch.setattr(cap_mod, "capture_window", lambda *a, **kw: bad)
+    monkeypatch.setattr(vision_capture, "capture_window", lambda *a, **kw: bad)
+    dropped: list[Path] = []
+    # mcp_server 里的 vision_capture 就是 capture 模块本身，drop_shot 也要在它上面替换
+    monkeypatch.setattr(cap_mod, "drop_shot", lambda p: dropped.append(p))
+    return bad, dropped
+
+
+def test_vision_tree_refuses_to_hand_out_a_distorted_image(server, monkeypatch):
+    """只把 ``ok=false`` 附在返回值里等于没报：模型不会读那个字段，它只看图。"""
+    _bad, dropped = _partial_cap(monkeypatch)
+    with pytest.raises(ComputerUseError) as ei:
+        server.get_ui_tree(window_id=7, force_vision=True)
+    assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
+    assert "不返回坐标图" in ei.value.message
+    # 图已经截好了，不交出去就必须删掉，否则每次失败漏一张 PNG
+    assert dropped == [Path("placeholder.png")]
+
+
+def test_screenshot_refuses_distorted_image(server, monkeypatch):
+    _bad, dropped = _partial_cap(monkeypatch)
+    with pytest.raises(ComputerUseError) as ei:
+        server.screenshot(7)
+    assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
+    assert dropped == [Path("placeholder.png")]
+
+
+def test_register_points_pixel_mode_refuses_distorted_scale(server, monkeypatch):
+    """这是唯一会把错 scale 直接变成错点击的入口。"""
+    _bad, _dropped = _partial_cap(monkeypatch)
+    with pytest.raises(ComputerUseError) as ei:
+        server.register_points(7, [{"x": 200, "y": 100}], pixel=True)
+    assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
+    assert "拒绝按像素换算" in ei.value.message
+
+
+def test_register_points_global_coords_still_work_when_geometry_is_bad(server, monkeypatch):
+    """不传 pixel=true 就不需要 scale，没必要因为窗口半出屏就拒绝登记。"""
+    _partial_cap(monkeypatch)
+    out = server.register_points(7, [{"x": 250, "y": 220}])
+    assert out["ok"] is True and out["registered"]

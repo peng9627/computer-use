@@ -90,6 +90,33 @@ _CDP_ROLE_MAP: dict[str, Role] = {
 #: 采集时直接跳过的角色（无信息量、且通常巨多）。
 _SKIP_ROLES = {"StaticText"}  # 由 _label 折叠进父节点，单独展开会淹没界面
 
+#: CDP 通道下「点击有语义」的角色 → 可报 ``press``。
+#: 为什么只能按角色推断：Chrome 的 AX 树里根本没有 ``clickable`` 属性（只有
+#: ``focusable`` / ``disabled`` / ``editable`` / ``readonly`` 这类），所以
+#: 这里没有 AX 的 ``AXUIElementCopyActionNames``、也没有 UIA 的 Pattern 可探。
+#: 好处是少了上百次探测请求；代价是这一路是按角色推断而非实测，文档必须写清。
+_CDP_PRESSABLE_ROLES: frozenset[Role] = frozenset(
+    {
+        Role.BUTTON,
+        Role.CHECKBOX,
+        Role.RADIO,
+        Role.MENU_ITEM,
+        Role.LINK,
+        Role.TAB,
+        Role.ROW,
+    }
+)
+
+#: 能接受 ``type_text`` 的角色。刻意不含 ``DROP_DOWN``：
+#: ``type_backend`` 是「直接设 value + 派发 input/change」，对原生 ``<select>``
+#: 只会改到一个不可见的 value，对自绘 combobox 则可能完全不生效——
+#: 报出去就是承诺了一个做不到的动作。
+_CDP_EDITABLE_ROLES: frozenset[Role] = frozenset({Role.TEXT_FIELD, Role.TEXT_AREA})
+
+#: 能接受 ``focus`` 的角色。``focus_backend`` 调的是 DOM 的 ``focus()``，
+#: 只有可聚焦元素才有效。可聚焦角色是上面两类的并集。
+_CDP_FOCUSABLE_ROLES: frozenset[Role] = _CDP_PRESSABLE_ROLES | _CDP_EDITABLE_ROLES
+
 #: 单个 target 的节点上限，防止 SPA 页面把内存打爆。
 MAX_CDP_NODES = 3000
 
@@ -556,6 +583,34 @@ def _label_of(node: dict[str, Any]) -> str:
     return str(value).strip() if isinstance(value, (str, int, float)) else ""
 
 
+def _cdp_actions(role: Role, props: dict[str, Any]) -> tuple[str, ...]:
+    """该节点在 **CDP 通道** 上能接受哪些动作。
+
+    与 AX / UIA 的 ``actions`` 保持同一个词表（``press`` / ``focus`` /
+    ``type_text``），但**绝不报 ``set_value``**：``mcp_server._CDP_ACTIONS``
+    里没有它，``act(c0, 'set_value')`` 会直接退货。DOM 侧赋值走的是
+    ``type_text``（设 value 再派发 input/change），两者不能混为一谈。
+    也不报 ``click``：那是坐标注入动作名，与 ``press`` 语义重叠且不走本通道。
+
+    ``disabled`` 的控件一律不报：点了也没反应，报出来只会让模型重试。
+    """
+    if props.get("disabled") is True:
+        return ()
+    out: list[str] = []
+    if role in _CDP_PRESSABLE_ROLES:
+        out.append("press")
+    # ``focusable`` 属性存在时以它为准（Chrome 对 ``tabindex`` / 隐藏元素算得准），
+    # 缺失才退回角色白名单——缺属性不能当成「不可聚焦」。
+    focusable = props.get("focusable")
+    if focusable is None:
+        focusable = role in _CDP_FOCUSABLE_ROLES
+    if focusable:
+        out.append("focus")
+    if role in _CDP_EDITABLE_ROLES and props.get("readonly") is not True:
+        out.append("type_text")
+    return tuple(out)
+
+
 def _nodes_to_tree(
     raw_nodes: list[dict[str, Any]], origin: Rect | None, scale: float
 ) -> tuple[TreeNode, dict[str, Any]]:
@@ -587,8 +642,10 @@ def _nodes_to_tree(
             node.enabled = not bool(props["disabled"])
         if "value" in props and isinstance(props["value"], (str, int, float)):
             node.value = str(props["value"])
-        if "pressed" in props or "focusable" in props:
-            node.has_action = True
+        # ``has_action`` 与 ``actions`` 同源：只给「真能执行」的动作数着，
+        # 不再用 ``focusable`` 单独置位——可聚焦不等于 ``act`` 有事可做。
+        node.actions = _cdp_actions(node.role, props)
+        node.has_action = bool(node.actions)
 
         # 位置：先占位，采集完统一由 _fill_boxes 补（DOM.getBoxModel 要额外请求）
         backend = n.get("backendDOMNodeId")

@@ -20,8 +20,11 @@ class _FakeQ:
     kCGEventLeftMouseUp = "LMU"
     kCGEventRightMouseDown = "RMD"
     kCGEventRightMouseUp = "RMU"
+    kCGEventOtherMouseDown = "OMD"
+    kCGEventOtherMouseUp = "OMU"
     kCGMouseButtonLeft = "L"
     kCGMouseButtonRight = "R"
+    kCGMouseButtonCenter = "C"
     kCGMouseEventClickState = "clickState"
     kCGEventMouseMoved = "MOVE"
     kCGEventLeftMouseDragged = "LMDrag"
@@ -69,7 +72,8 @@ class _FakeQ:
         return [e for e in self.events if e["kind"] == "scroll"]
 
     def mouse_down(self):
-        return [e for e in self.events if e["kind"] == "mouse" and e["type"] in ("LMD", "RMD")]
+        return [e for e in self.events
+                if e["kind"] == "mouse" and e["type"] in ("LMD", "RMD", "OMD")]
 
     def drags(self):
         return [e for e in self.events if e["kind"] == "mouse" and e["type"] in ("LMDrag", "RMDrag")]
@@ -267,9 +271,50 @@ def test_right_click_uses_right_events(monkeypatch):
 def test_double_click_sets_click_state(monkeypatch):
     Q = _FakeQ()
     monkeypatch.setattr(coords, "_Quartz", lambda: Q)
-    coords.click(coords.Point(5, 5), double=True)
+    coords.click(coords.Point(5, 5), count=2)
     states = [e["clickState"] for e in Q.mouse_down()]
     assert states == [1, 2]
+
+
+def test_triple_click_sets_click_state_to_three(monkeypatch):
+    """三击必须把 clickState 递到 3。两次独立单击选不中整行。"""
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    coords.click(coords.Point(5, 5), count=3)
+    assert [e["clickState"] for e in Q.mouse_down()] == [1, 2, 3]
+
+
+def test_middle_click_uses_other_mouse_events(monkeypatch):
+    """中键必须走 kCGEventOtherMouseDown/Up（button=Center）。
+
+    回归：把 button 参数填成 Center 但仍用 LeftMouseDown 是无效的——
+    系统按事件类型派发，应用侧收到的是主键点击。
+    """
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    coords.click(coords.Point(5, 5), button="middle")
+    assert [e["type"] for e in Q.events] == ["OMD", "OMU"]
+    assert {e["button"] for e in Q.events} == {"C"}
+
+
+def test_click_rejects_unknown_button(monkeypatch):
+    """拼错的按钮名不能默默变成右键——右键菜单是有副作用的界面变化。"""
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    with pytest.raises(ComputerUseError) as ei:
+        coords.click(coords.Point(5, 5), button="centre")
+    assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
+    assert Q.events == []
+
+
+@pytest.mark.parametrize("count", [0, -1, 4])
+def test_click_rejects_out_of_range_count(monkeypatch, count):
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    with pytest.raises(ComputerUseError) as ei:
+        coords.click(coords.Point(5, 5), count=count)
+    assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
+    assert Q.events == []
 
 
 # --------------------------------------------------------------------------
@@ -302,6 +347,18 @@ def test_execute_double_click(fake_q):
     assert len(fake_q.mouse_down()) == 2
 
 
+def test_execute_triple_click(fake_q):
+    res = coords.execute(_target(), "triple_click", None, coords.Point(1, 2))
+    assert "triple click" in res.detail
+    assert len(fake_q.mouse_down()) == 3
+
+
+def test_execute_middle_click(fake_q):
+    res = coords.execute(_target(), "middle_click", None, coords.Point(1, 2))
+    assert "middle click" in res.detail
+    assert [e["type"] for e in fake_q.events] == ["OMD", "OMU"]
+
+
 def test_execute_scroll_value(fake_q):
     res = coords.execute(_target(), "scroll", "down:2", coords.Point(1, 2))
     assert "dy=2" in res.detail
@@ -315,8 +372,8 @@ def test_execute_unknown_action(fake_q):
 
 
 def test_is_coord_action_covers_new_actions():
-    for a in ("click", "right_click", "double_click", "scroll", "drag",
-              "type_text", "key_press"):
+    for a in ("click", "right_click", "double_click", "middle_click", "triple_click",
+              "scroll", "drag", "type_text", "key_press"):
         assert coords.is_coord_action(a)
 
 

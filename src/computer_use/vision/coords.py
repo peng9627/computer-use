@@ -66,23 +66,58 @@ def _is_win() -> bool:
     return plat.WINDOWS
 
 
-def click(point: Point, button: str = "left", double: bool = False) -> None:
+def click(point: Point, button: str = "left", count: int = 1) -> None:
+    """在 ``point`` 处点击 ``count`` 次。
+
+    ``count`` 只接受 1~3：三击是「选中整段/整行」的真实场景，再多的连击
+    没有稳定的宿主语义，宁可报错也不静默截断——静默截断会让调用方以为
+    自己选了 5 次。
+    """
+    if count < 1 or count > 3:
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"点击次数 {count} 超出支持范围",
+            "可用 1（click）/ 2（double_click）/ 3（triple_click）",
+        )
     if _is_win():
-        _win_click(point, button, double)
+        _win_click(point, button, count)
         return
-    _mac_click(point, button, double)
+    _mac_click(point, button, count)
 
 
-def _mac_click(point: Point, button: str = "left", double: bool = False) -> None:
+#: 每个鼠标按钮对应的 (按钮号, 按下事件, 抬起事件) 属性名。
+#:
+#: 中键**不能**复用左键事件再改 button 参数：实测 ``CGEventCreateMouseEvent``
+#: 的 button 参数会被写入 ``kCGMouseEventButtonNumber``，但事件类型仍是
+#: ``kCGEventLeftMouseDown``，系统按事件类型派发，应用侧看到的就是主键点击。
+#: 所以中键必须走 ``kCGEventOtherMouseDown/Up`` + ``kCGMouseButtonCenter``。
+_MAC_BUTTONS: dict[str, tuple[str, str, str]] = {
+    "left": ("kCGMouseButtonLeft", "kCGEventLeftMouseDown", "kCGEventLeftMouseUp"),
+    "right": ("kCGMouseButtonRight", "kCGEventRightMouseDown", "kCGEventRightMouseUp"),
+    "middle": ("kCGMouseButtonCenter", "kCGEventOtherMouseDown", "kCGEventOtherMouseUp"),
+}
+
+
+def _mac_click(point: Point, button: str = "left", count: int = 1) -> None:
+    if button not in _MAC_BUTTONS:
+        # 早期实现是「不是 left 就当 right」，一个拼错的按钮名会变成一次右键点击
+        # ——而右键菜单是个有副作用的界面变化。按钮名必须显式校验。
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"不支持的鼠标按钮 {button!r}",
+            "可用：left / right / middle",
+        )
     Q = _Quartz()
-    btn = Q.kCGMouseButtonLeft if button == "left" else Q.kCGMouseButtonRight
-    down = Q.kCGEventLeftMouseDown if button == "left" else Q.kCGEventRightMouseDown
-    up = Q.kCGEventLeftMouseUp if button == "left" else Q.kCGEventRightMouseUp
+    btn_name, down_name, up_name = _MAC_BUTTONS[button]
+    btn = getattr(Q, btn_name)
+    down = getattr(Q, down_name)
+    up = getattr(Q, up_name)
 
-    clicks = 2 if double else 1
-    for i in range(clicks):
+    for i in range(count):
         for evt_type in (down, up):
             evt = Q.CGEventCreateMouseEvent(None, evt_type, (point.x, point.y), btn)
+            # clickState 必须从 1 递增到 count：宿主靠它区分单击/双击/三击。
+            # 两次都置 1 会得到两次独立单击，而「两次单击」与「双击」的语义不同。
             Q.CGEventSetIntegerValueField(evt, Q.kCGMouseEventClickState, i + 1)
             Q.CGEventPost(Q.kCGHIDEventTap, evt)
             time.sleep(CLICK_GAP_SEC)
@@ -315,16 +350,30 @@ def _win_move(point: Point) -> None:
     _user32().SetCursorPos(int(round(point.x)), int(round(point.y)))
 
 
-def _win_click(point: Point, button: str = "left", double: bool = False) -> None:
+#: Windows 的按下/抬起标志。中键那对常量早就在表里但从未被调用（死代码），
+#: 补齐中键正好把它们接上。
+_WIN_BUTTONS: dict[str, tuple[int, int]] = {
+    "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+    "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+    "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def _win_click(point: Point, button: str = "left", count: int = 1) -> None:
+    if button not in _WIN_BUTTONS:
+        raise ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"不支持的鼠标按钮 {button!r}",
+            "可用：left / right / middle",
+        )
     _win_move(point)
     time.sleep(PRE_CLICK_SETTLE_SEC)
-    down, up = (
-        (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP)
-        if button == "left"
-        else (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP)
-    )
+    down, up = _WIN_BUTTONS[button]
+    # 多击靠 Windows 自己的「双击时间」窗口判定：同一批次里的连续 按下/抬起
+    # 会被归并成一次双击 / 三击。这里不改成分次 ``SendInput``——
+    # 那会把每个事件拆成一次系统调用，反而容易被当成独立单击。
     events: list[_INPUT] = []
-    for _ in range(2 if double else 1):
+    for _ in range(count):
         events.append(_mouse_input(point.x, point.y, down))
         events.append(_mouse_input(point.x, point.y, up))
     _send(*events)
@@ -988,6 +1037,8 @@ def is_coord_action(action: str) -> bool:
         "click",
         "right_click",
         "double_click",
+        "middle_click",
+        "triple_click",
         "scroll",
         "drag",
         "type_text",
@@ -1089,8 +1140,16 @@ def execute(
         click(point, button="right")
         detail = f"right click @ ({point.x:.1f}, {point.y:.1f})"
     elif action == "double_click":
-        click(point, double=True)
+        click(point, count=2)
         detail = f"double click @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "triple_click":
+        click(point, count=3)
+        detail = f"triple click @ ({point.x:.1f}, {point.y:.1f})"
+    elif action == "middle_click":
+        # 中键常见的两个用途：在新标签页打开链接（浏览器）、粘贴选中内容（X11 传统）。
+        # 它同样走系统事件流，因此前台要求与 click 完全相同，不能因为「很少用」就豁免。
+        click(point, button="middle")
+        detail = f"middle click @ ({point.x:.1f}, {point.y:.1f})"
     elif action == "scroll":
         dy, dx = parse_scroll(value)
         scroll(point, dy=dy, dx=dx)

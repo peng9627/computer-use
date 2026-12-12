@@ -82,14 +82,30 @@ def execute(target: Target, action: str, value: str | None, window_id: int) -> A
     fn = getattr(uia_win, fn_name)
 
     automation_id = _automation_id_of(target)
-    if action == "set_value":
-        if value is None:
-            raise ComputerUseError(
-                ErrorCode.ACTION_UNSUPPORTED, "set_value 需要提供 value 参数"
-            )
-        data = fn(window_id, automation_id, value)
-    else:
-        data = fn(window_id, automation_id)
+    try:
+        if action == "set_value":
+            if value is None:
+                raise ComputerUseError(
+                    ErrorCode.ACTION_UNSUPPORTED, "set_value 需要提供 value 参数"
+                )
+            data = fn(window_id, automation_id, value)
+        else:
+            data = fn(window_id, automation_id)
+    except ComputerUseError as e:
+        if e.code is not ErrorCode.TIMEOUT:
+            raise
+        # 桥接进程超时 ≠ 动作没发生：模式调用是**先执行再回写 JSON**，
+        # 进程卡在回写之前时，控件可能已经被 Invoke 过了。
+        # 报成失败会让调用方降级成点击 → 同一个按钮被按两次。
+        return ActionResult(
+            ok=True,
+            element_id=target.element_id,
+            action=action,
+            channel="uia",
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            detail=f"UIA {e.message}；动作可能已在应用侧执行，未做降级或重试",
+            uncertain=True,
+        )
 
     # detail 刻意带上实际命中的模式（Invoke / Toggle / SelectionItem）：
     # 复选框被 Toggle、列表项被 Select 时，「press 成功了」这句话本身

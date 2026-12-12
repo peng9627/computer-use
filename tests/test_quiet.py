@@ -93,7 +93,7 @@ def _run(target, action="click", *, quiet=True, value=None, pid=42, window_id=7)
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "scroll", "type_text"])
+@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "middle_click", "triple_click", "scroll", "type_text"])
 def test_foreground_actions_are_blocked_when_not_front(env, monkeypatch, action):
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
     with pytest.raises(ComputerUseError) as ei:

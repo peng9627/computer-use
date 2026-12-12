@@ -67,6 +67,8 @@ INJECTION_ACTIONS = (
     "click",
     "right_click",
     "double_click",
+    "middle_click",
+    "triple_click",
     "scroll",
     "drag",
     "type_text",
@@ -82,6 +84,8 @@ Action = Literal[
     "click",
     "right_click",
     "double_click",
+    "middle_click",
+    "triple_click",
     "scroll",
     "drag",
     "type_text",
@@ -169,6 +173,14 @@ class TreeNode:
     subrole: str = ""
     #: 该元素是否暴露了任意语义动作（AXPress 等）。无名但可动的按钮靠它保留下来
     has_action: bool = False
+    #: 密码类控件（UIA ``IsPassword`` / AX ``AXSecureTextField``）。
+    #: 为真时 ``value`` 必须为空，且这个空是「不该读」而不是「是空的」——
+    #: 两者在输出上不可区分时，模型会反复输入或判定登录失败。
+    password: bool = False
+    #: 该元素**实测支持**的语义动作（从 AX 动作名 / UIA Pattern 采来，不是按角色猜的）。
+    #: 模型据此判断「能 press」还是「只能 click」：猜错就要多付一次降级或一次失败。
+    #: 不在这个列表里的动作仍然可能通过坐标注入完成，那是另一条路（要前台）。
+    actions: tuple[str, ...] = ()
     #: 采集阶段持有的原始元素引用（AXUIElement / 视觉节点），同样不对外输出
     elements_ref: Any = None
 
@@ -180,12 +192,17 @@ class TreeNode:
         }
         if self.value is not None:
             d["value"] = self.value
+        if self.password:
+            d["password"] = True
         if not self.enabled:
             d["enabled"] = False
         if self.focused:
             d["focused"] = True
         if self.bounds:
             d["bounds"] = self.bounds.to_dict()
+        # 只在非空时输出：绝大多数节点是静态文本，空列表纯粹是 token 噪声。
+        if self.actions:
+            d["actions"] = list(self.actions)
         if self.children:
             d["children"] = [c.to_dict() for c in self.children]
         return d
@@ -198,6 +215,10 @@ class TreeSnapshot:
     channel: Channel
     roots: list[TreeNode]
     truncated: bool = False
+    #: 截断原因（``max_nodes=3000 已满`` 这类人类可读文本）。
+    #: 光给 ``truncated=true`` 时调用方分不清该放宽深度还是节点数，
+    #: 两个参数里调错一个就白白重采一次。
+    truncated_reason: str | None = None
     node_count: int = 0
     #: 采集耗时（毫秒），便于诊断性能
     elapsed_ms: float = 0.0
@@ -213,6 +234,8 @@ class TreeSnapshot:
             "elapsed_ms": round(self.elapsed_ms, 1),
             "roots": [r.to_dict() for r in self.roots],
         }
+        if self.truncated and self.truncated_reason:
+            d["truncated_reason"] = self.truncated_reason
         if self.ghost_window is not None:
             d["ghost_window"] = {
                 "window_id": self.ghost_window.window_id,
@@ -309,6 +332,11 @@ class ActionResult:
     #: 动作前后界面变化校验结果（仅在 verify=True 时填充）。
     #: None = 没做校验；dict 里 changed=false 且 suspect 存在 = 校验做了但界面没动。
     change: dict[str, Any] | None = None
+    #: 动作「已发出但结果未知」（AX 消息超时 / 系统级失败）。
+    #: 与 ``ok=False`` 的区别是决定性的：``ok=False`` 表示动作确定没发生，可以安全重试；
+    #: ``uncertain=True`` 表示动作**可能已经生效**，重试等于重复提交。
+    #: 这类结果 ``ok`` 为 True，因为「有可能成功」不能报成失败——那会直接诱发重试。
+    uncertain: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -321,6 +349,8 @@ class ActionResult:
         }
         if self.detail:
             d["detail"] = self.detail
+        if self.uncertain:
+            d["uncertain"] = True
         if self.injected_point:
             d["injected_point"] = {"x": self.injected_point.x, "y": self.injected_point.y}
         if self.change is not None:

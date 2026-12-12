@@ -242,6 +242,9 @@ def refresh_ax(
     pid: int,
     window_id: int | None,
     adopt_window: bool = False,
+    max_depth: int | None = None,
+    max_nodes: int | None = None,
+    text_limit: int | None = None,
 ) -> TreeSnapshot:
     """采集 AX 树并写入 resolver。
 
@@ -250,13 +253,31 @@ def refresh_ax(
 
     adopt_window 表示 window_id 是调用方按 pid 自动推断出来的（不是用户显式指定），
     窗口定位失败时应当报错而不是退回全应用采集。
+
+    预算参数为 ``None`` 时不传参，直接用 provider 的模块常量（= 历史行为）。
+    这样透传链上少一层常量拷贝，也不会在两边默认值被改动时默默跑偏。
     """
-    snap, elements = ax_provider.snapshot(pid, window_id=window_id, adopt_window=adopt_window)
+    budget: dict[str, int] = {}
+    if max_depth is not None:
+        budget["max_depth"] = max_depth
+    if max_nodes is not None:
+        budget["max_nodes"] = max_nodes
+    if text_limit is not None:
+        budget["text_limit"] = text_limit
+    snap, elements = ax_provider.snapshot(
+        pid, window_id=window_id, adopt_window=adopt_window, **budget
+    )
     resolver.load_ax(pid, window_id, snap, elements)
     return snap
 
 
-def refresh_uia(resolver: Resolver, pid: int, window_id: int) -> TreeSnapshot:
+def refresh_uia(
+    resolver: Resolver,
+    pid: int,
+    window_id: int,
+    max_nodes: int | None = None,
+    text_limit: int | None = None,
+) -> TreeSnapshot:
     """采集 UIA 树并写入 resolver。
 
     与 ``refresh_ax`` 并列而不是合并：两者拿数据的方式差别很大（AX 是逐属性
@@ -272,12 +293,15 @@ def refresh_uia(resolver: Resolver, pid: int, window_id: int) -> TreeSnapshot:
     from .uia import win as uia_win
 
     started = time.perf_counter()
-    elements, truncated = uia_win.snapshot(window_id)
+    elements, truncated, trunc_reason = uia_win.snapshot(
+        window_id, max_nodes=max_nodes, text_limit=text_limit
+    )
     roots, flat = uia_tree.build(elements)
     snap = TreeSnapshot(
         channel="uia",
         roots=roots,
         truncated=truncated,
+        truncated_reason=trunc_reason,
         node_count=len(flat),
         elapsed_ms=(time.perf_counter() - started) * 1000,
     )

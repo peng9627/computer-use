@@ -52,7 +52,7 @@ def _ws(monkeypatch):
 
 
 def test_injection_actions_cover_new_pointer_actions():
-    for a in ("right_click", "double_click", "scroll"):
+    for a in ("right_click", "double_click", "middle_click", "triple_click", "scroll"):
         assert a in INJECTION_ACTIONS
 
 
@@ -230,7 +230,7 @@ def _dispatch(target, action, value=None):
     return d.dispatch(target, pid=1, window_id=9, action=action, value=value)
 
 
-@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "scroll"])
+@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "middle_click", "triple_click", "scroll"])
 def test_coord_dispatch_allows_pointer_actions(fake_world, action):
     _dispatch(_coord_target(), action, "down" if action == "scroll" else None)
     assert fake_world[0]["action"] == action

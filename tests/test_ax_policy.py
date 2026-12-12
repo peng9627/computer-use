@@ -207,6 +207,19 @@ def test_secure_text_field_value_is_redacted(monkeypatch):
     assert node.role is Role.TEXT_FIELD
     assert node.value is None, "密码框的值永远不能出现在树里"
     assert node.label == "密码"
+    # 只把值抹成 None 不够：输出会与「空输入框」一模一样，调用方会反复输入。
+    assert node.password is True
+    assert node.to_dict()["password"] is True
+    assert "value" not in node.to_dict()
+
+
+def test_plain_text_field_is_not_marked_password(monkeypatch):
+    """普通输入框不能带 password 标记，否则调用方会绕开它改用 type_text。"""
+    el = _FakeEl(AXRole="AXTextField", AXValue="张三", AXTitle="姓名")
+    node = _build_full_offline(monkeypatch, el)
+    assert node.value == "张三"
+    assert node.password is False
+    assert "password" not in node.to_dict()
 
 
 def test_unnamed_secure_field_survives_selection(monkeypatch):

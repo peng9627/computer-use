@@ -39,6 +39,9 @@ class _FakeCap:
         self.pixel_height = int(window.bounds.height * scale)
         #: 真实 Capture 一定有 path（视觉降级靠它把图交给 MCP Image）
         self.path = Path("/dev/null")
+        #: 几何与比例自洽：真实 Capture 的字段，替身要一并仿真
+        self.geometry_ok = True
+        self.geometry_note = ""
 
     def pixel_to_logical(self, x, y):
         from computer_use.types import Point
@@ -247,6 +250,90 @@ def test_open_ports_strips_ipv6_brackets(monkeypatch):
     assert cdp.open_ports((9222,)) == []
     assert sorted(addr for addr, _ in seen) == ["127.0.0.1", "::1"]
     assert all(port == 9222 for _, port in seen)
+
+
+# -- 节点动作（CDP 侧是「按角色推断」而非实测）------------------------------
+
+
+@pytest.mark.parametrize(
+    "role,props,expect",
+    [
+        # 按钮：可点、可聚焦，不可输入
+        (Role.BUTTON, {}, ("press", "focus")),
+        (Role.CHECKBOX, {}, ("press", "focus")),
+        (Role.LINK, {}, ("press", "focus")),
+        (Role.TAB, {}, ("press", "focus")),
+        (Role.MENU_ITEM, {}, ("press", "focus")),
+        # 输入框：可聚焦、可输入；**没有 press**（点一下不是它的语义）
+        (Role.TEXT_FIELD, {}, ("focus", "type_text")),
+        (Role.TEXT_AREA, {}, ("focus", "type_text")),
+        # 静态文本：什么都不能做
+        (Role.TEXT, {}, ()),
+        (Role.ICON, {}, ()),
+    ],
+)
+def test_cdp_actions_by_role(role, props, expect):
+    assert cdp._cdp_actions(role, props) == expect
+
+
+def test_cdp_actions_never_claim_set_value():
+    """``set_value`` 不在 ``_CDP_ACTIONS`` 里，报出去就是承诺了一个会退货的动作。"""
+    for role in (Role.TEXT_FIELD, Role.TEXT_AREA, Role.DROP_DOWN, Role.BUTTON):
+        assert "set_value" not in cdp._cdp_actions(role, {})
+
+
+def test_cdp_actions_respect_disabled():
+    """禁用控件点了也没反应：报动作只会让模型白白重试。"""
+    assert cdp._cdp_actions(Role.BUTTON, {"disabled": True}) == ()
+    assert cdp._cdp_actions(Role.TEXT_FIELD, {"disabled": True}) == ()
+
+
+def test_cdp_actions_respect_readonly_for_typing():
+    """只读字段仍可聚焦，但写入不会生效——只报 focus。"""
+    assert cdp._cdp_actions(Role.TEXT_FIELD, {"readonly": True}) == ("focus",)
+
+
+def test_cdp_actions_focusable_property_wins_over_role():
+    """``focusable`` 属性在时以它为准：``div[tabindex]`` 不是按钮但确实可聚焦。"""
+    assert "focus" in cdp._cdp_actions(Role.UNKNOWN, {"focusable": True})
+    # 反向：角色像按钮但浏览器明确说不可聚焦（如藏在 display:none 里）
+    assert cdp._cdp_actions(Role.BUTTON, {"focusable": False}) == ("press",)
+
+
+def test_cdp_actions_drop_down_gets_no_typing():
+    """``<select>`` 不吃「设 value + 派发 input」，不能报 ``type_text``。"""
+    acts = cdp._cdp_actions(Role.DROP_DOWN, {})
+    assert "type_text" not in acts
+
+
+@pytest.mark.parametrize(
+    "role,name,props,expect",
+    [
+        ("button", "确定", (), ["press", "focus"]),
+        ("textbox", "q", [], ["focus", "type_text"]),
+        ("textbox", "q", [("readonly", True)], ["focus"]),
+        ("StaticText", "说明", [], None),
+    ],
+)
+def test_nodes_to_tree_emits_actions(role, name, props, expect):
+    """树节点必须带 ``actions``（而非只置 ``has_action``），否则模型仍靠猜。"""
+    nodes = _nodes_to_tree_fixture(role, name, props)
+    root, _ = cdp._nodes_to_tree(nodes, None, 1.0)
+    node = root.children[0]
+    if expect is None:
+        assert node.actions == () and node.has_action is False
+        assert "actions" not in node.to_dict()
+    else:
+        assert list(node.actions) == expect
+        assert node.has_action is True
+        assert node.to_dict()["actions"] == expect
+
+
+def _nodes_to_tree_fixture(role, name, props):
+    return [
+        _n("1", "RootWebArea", children=["2"]),
+        _n("2", role, name, backend=7, props=props),
+    ]
 
 
 # -- 归属判定：不同窗口不能互相认领 ----------------------------------------

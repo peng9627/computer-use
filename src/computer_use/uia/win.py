@@ -58,6 +58,14 @@ $TS = [System.Windows.Automation.TreeScope]
 $desktopName = $env:CU_UIA_DESKTOP
 if ([string]::IsNullOrEmpty($desktopName)) { $desktopName = 'Default' }
 
+# 快照预算：节点数与单字段文本长度。默认值写在这里而不是 Python 侧，
+# 是因为遍历发生在本进程内，中途改不了上限；Python 只能把预算提前传进来。
+$maxNodes = 4000
+if (-not [string]::IsNullOrEmpty($env:CU_UIA_MAX_NODES)) { $maxNodes = [int]$env:CU_UIA_MAX_NODES }
+if ($maxNodes -le 0) { $maxNodes = 4000 }
+$textLimit = 1000
+if (-not [string]::IsNullOrEmpty($env:CU_UIA_TEXT_LIMIT)) { $textLimit = [int]$env:CU_UIA_TEXT_LIMIT }
+
 # 跨桌面访问的前置条件：当前线程必须对目标桌面持有句柄。
 # 没有它，下游 FromHandle 会对一张不存在于本线程的桌面抛 "Unrecognized error"，
 # 消息完全指向错误的方向（看起来像句柄失效）。
@@ -128,7 +136,7 @@ try {
       # 顺带把 depth 带出去，Python 侧一次遍历就能还原层级。
       $items = New-Object System.Collections.ArrayList
       function Walk-Node($el, [int]$depth) {
-        if ($items.Count -ge 4000) { return }
+        if ($items.Count -ge $maxNodes) { return }
         try {
           $c = $el.Current
           $r = $c.BoundingRectangle
@@ -136,16 +144,67 @@ try {
           if (-not $r.IsEmpty) {
             $bounds = [ordered]@{ x = $r.X; y = $r.Y; width = $r.Width; height = $r.Height }
           }
-          [void]$items.Add([ordered]@{
+          $ctype = $c.ControlType.ProgrammaticName
+          $item = [ordered]@{
             depth = $depth
             automation_id = $c.AutomationId
             name = $c.Name
-            control_type = $c.ControlType.ProgrammaticName
+            control_type = $ctype
             class_name = $c.ClassName
             enabled = $c.IsEnabled
             offscreen = $c.IsOffscreen
+            is_password = $c.IsPassword
             bounds = $bounds
-          })
+          }
+          # 只给「可能含用户文本」的控件读值，且密码控件一律不读。
+          # 为什么不在 Python 侧按需读：UIA 每读一次值都是一次跨进程 IPC，
+          # 逐个补读会让一次取树变成上百次往返；而这里的遍历本来就在
+          # 同一个桥接进程里，顺手取最便宜。
+          # 密码控件不读的理由不是「没必要」而是「读出来就不该存在」：
+          # 一旦进了 JSON、进了日志、进了模型上下文，就收不回来了。
+          if (-not $c.IsPassword -and $ctype -in @('ControlType.Edit','ControlType.Document','ControlType.ComboBox')) {
+            try {
+              $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              $text = [string]$vp.Current.Value
+              if ($textLimit -gt 0 -and $text.Length -gt $textLimit) {
+                # 长文本（整个文档 / 满屏日志）会把树的体积放大几个数量级，
+                # 而模型只需要知道「里面有什么」。截断必须带标记，不能静默切。
+                $text = $text.Substring(0, $textLimit) + "……(truncated, " + $text.Length + " chars)"
+              }
+              $item['value'] = $text
+              $item['value_readable'] = $true
+            } catch {
+              # 没有 ValuePattern 的编辑控件（自绘输入框）是常态，不是错误
+            }
+          }
+          # 支持的语义动作必须**探**出来而不是按控件类型猜：猜错的代价是模型
+          # 按树里的承诺发 press，结果是 ACTION_UNSUPPORTED 加一次失败的降级。
+          # 四个 Pattern 各试一次 GetCurrentPattern，失败的控件会抛异常，代价
+          # 与读一次属性同级；只在可交互类控件上做，静态文本跳过。
+          $acts = New-Object System.Collections.ArrayList
+          if ($ctype -in @('ControlType.Button','ControlType.CheckBox','ControlType.RadioButton',
+                           'ControlType.MenuItem','ControlType.Hyperlink','ControlType.TabItem',
+                           'ControlType.SplitButton','ControlType.ListItem')) {
+            try { [void]$el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); [void]$acts.Add('press') } catch { }
+            try { [void]$el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if (-not $acts.Contains('press')) { [void]$acts.Add('press') } } catch { }
+            try { [void]$el.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern); if (-not $acts.Contains('press')) { [void]$acts.Add('press') } } catch { }
+          }
+          if ($ctype -in @('ControlType.Edit','ControlType.Document','ControlType.ComboBox')) {
+            try {
+              $vp0 = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              # 只读控件照样报 set_value：调用方能拿到明确的「不可写」错误，
+              # 比树里干脆不提这个动作更好诊断。
+              if (-not $c.IsPassword) { [void]$acts.Add('set_value') }
+            } catch { }
+          }
+          if ($ctype -eq 'ControlType.Slider' -or $ctype -eq 'ControlType.Spinner') {
+            try {
+              [void]$el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+              [void]$acts.Add('increment'); [void]$acts.Add('decrement')
+            } catch { }
+          }
+          if ($acts.Count -gt 0) { $item['actions'] = @($acts) }
+          [void]$items.Add($item)
           $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
           $child = $walker.GetFirstChild($el)
           while ($null -ne $child) {
@@ -158,11 +217,17 @@ try {
         }
       }
       Walk-Node $root 0
+      # 原因先算好再放进哈希表：`key = if (...) {...}` 在 PowerShell 5.1 的
+      # 哈希表字面量里解析行为不统一，显式变量最安全。
+      $isTruncated = ($items.Count -ge $maxNodes)
+      $truncReason = $null
+      if ($isTruncated) { $truncReason = "max_nodes=$maxNodes 已满" }
       [ordered]@{
         ok = $true
         root = [ordered]@{ name = $root.Current.Name; class_name = $root.Current.ClassName }
         count = $items.Count
-        truncated = ($items.Count -ge 4000)
+        truncated = $isTruncated
+        truncated_reason = $truncReason
         elements = @($items)
       } | ConvertTo-Json -Depth 6 -Compress
     }
@@ -208,10 +273,27 @@ try {
         [ordered]@{ ok = $false; error = 'NOT_FOUND'; target = $env:CU_UIA_TARGET } | ConvertTo-Json -Compress
         return
       }
+      if ($el.Current.IsPassword) {
+        # 密码框不赋值：ValuePattern.SetValue 会把明文塞进一个我们承诺不读的控件里，
+        # 而它读不回来（IsPassword 的 Value 恒为空），无法验证也无法追查。
+        # 登录场景应改用 type_text，走真实键盘输入。
+        [ordered]@{ ok = $false; error = 'PASSWORD_FIELD'; message = '元素是密码框，拒绝写入；改用 type_text' } | ConvertTo-Json -Compress
+        return
+      }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
       $pat.SetValue($env:CU_UIA_VALUE)
+      # 写完必须回读：控件忽略写入（只读、校验器拒绝、自定义控件不吃 SetValue）
+      # 时 SetValue 不会抛异常，不回读就等于把「没写进去」报成成功。
+      # 只重读、不重写：重写会把一次确定失败变成两次未定义行为。
+      $after = $null
+      try { $after = [string]$pat.Current.Value } catch { }
+      $applied = ($null -ne $after -and $after -ceq [string]$env:CU_UIA_VALUE)
       [ordered]@{
-        ok = $true
+        ok = $applied
+        error = $(if ($applied) { $null } else { 'VALUE_NOT_APPLIED' })
+        applied = $applied
+        value = $after
+        expected = $env:CU_UIA_VALUE
         pattern = 'ValuePatternIdentifiers.Pattern'
         automation_id = $el.Current.AutomationId
         name = $el.Current.Name
@@ -271,12 +353,88 @@ try {
         $pattern = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $value = $pattern.Current.Value
       } catch { }
+      $isPassword = $el.Current.IsPassword
+      if ($isPassword) {
+        # 同样不吐明文。「读不到」与「不该读」在输出上必须可区分，
+        # 否则调用方会把空值当成「输入框是空的」。
+        $value = $null
+      }
       [ordered]@{
         ok = $true
         automation_id = $el.Current.AutomationId
         name = $el.Current.Name
         value = $value
+        is_password = $isPassword
         control_type = $el.Current.ControlType.ProgrammaticName
+      } | ConvertTo-Json -Compress
+    }
+    'focus_state' {
+      # 键盘焦点校验。type_text 注入的是全局事件流，落点是「当前焦点控件」而不是
+      # 调用方以为的那个元素：窗口在前台并不能证明焦点就在我们要写的输入框里，
+      # 同窗口内还有别的输入框、或焦点停在按钮上时，明文会打进错误的地方。
+      $focused = $null
+      try { $focused = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { }
+      $hasFocus = ($null -ne $focused)
+      $inWindow = $false
+      $isEdit = $false
+      $isReadOnly = $false
+      $isPassword = $false
+      $aid = ''
+      $name = ''
+      $ctype = ''
+      if ($hasFocus) {
+        # 沿父链上溯判断焦点是否属于目标窗口。不能用进程 ID：
+        # 同一进程可能有多个窗口，按 pid 判会把「焦点在另一个窗口里」当成安全。
+        $node = $focused
+        for ($i = 0; $i -lt 64 -and $null -ne $node; $i++) {
+          try {
+            if ([int]$node.Current.NativeWindowHandle -eq [int]$env:CU_UIA_WINDOW) { $inWindow = $true; break }
+            $node = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+          } catch { break }
+        }
+        try {
+          $c = $focused.Current
+          $aid = $c.AutomationId
+          $name = $c.Name
+          $ctype = $c.ControlType.ProgrammaticName
+          $isPassword = $c.IsPassword
+          $isEdit = ($ctype -eq 'ControlType.Edit' -or $ctype -eq 'ControlType.Document')
+        } catch { }
+        if ($isEdit) {
+          try {
+            $vp = $focused.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            $isReadOnly = $vp.Current.IsReadOnly
+          } catch { }
+        }
+      }
+      # 窗口内「能接收文本」的控件数：焦点信息完全拿不到时，它是唯一还能用来判断
+      # 「写下去会不会落到不确定的地方」的依据。
+      $editable = 0
+      $cond = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+        (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)))
+      try {
+        foreach ($e in $root.FindAll($TS::Descendants, $cond)) {
+          try {
+            $ec = $e.Current
+            if (-not $ec.IsEnabled -or $ec.IsOffscreen) { continue }
+            $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+            if ($vp.Current.IsReadOnly) { continue }
+            $editable++
+          } catch { }
+        }
+      } catch { }
+      [ordered]@{
+        ok = $true
+        has_focus = $hasFocus
+        in_window = $inWindow
+        is_edit = $isEdit
+        is_readonly = $isReadOnly
+        is_password = $isPassword
+        editable_count = $editable
+        automation_id = $aid
+        name = $name
+        control_type = $ctype
       } | ConvertTo-Json -Compress
     }
     default {
@@ -350,6 +508,7 @@ def _run(
     target: str | None = None,
     value: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     exe = _powershell()
     if exe is None:
@@ -366,6 +525,8 @@ def _run(
         env["CU_UIA_TARGET"] = target
     if value is not None:
         env["CU_UIA_VALUE"] = value
+    if extra_env:
+        env.update(extra_env)
 
     encoded = base64.b64encode(_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -441,6 +602,24 @@ def _run(
             f"元素不支持该 UIA 模式：{message or target}",
             "确认元素类型；快照里的 control_type 可作参考",
         )
+    if error == "PASSWORD_FIELD":
+        # 不能报成 ACTION_UNSUPPORTED：那看起来像「这个控件不支持赋值」，
+        # 调用方会去换别的控件或降级成坐标点击——而这里的问题是「故意不做」。
+        raise ComputerUseError(
+            ErrorCode.RISKY_BLOCKED,
+            f"元素 {target!r} 是密码框，拒绝通过 ValuePattern 写入",
+            "改用 type_text 模拟真实键盘输入；密码类控件不进读值路径，写完也无法回读",
+        )
+    if error == "VALUE_NOT_APPLIED":
+        # 控件接受了调用但忽略了写入（只读、校验器拒绝、自绘控件不吃 SetValue）。
+        # 此时重试同样的操作不会成功，重写还可能把已经写进去的一半覆盖成另一半。
+        actual = data.get("value")
+        expected = data.get("expected")
+        raise ComputerUseError(
+            ErrorCode.INTERNAL,
+            f"元素 {target!r} 忽略了写入：期望 {expected!r}，回读得到 {actual!r}",
+            "控件可能只读或有输入校验；先重新观察控件当前内容，不要直接重试",
+        )
     raise ComputerUseError(
         ErrorCode.INTERNAL,
         f"UIA {action} 失败：{error}",
@@ -449,21 +628,44 @@ def _run(
 
 
 def snapshot(
-    window_id: int, timeout: float = DEFAULT_TIMEOUT
-) -> tuple[list[dict[str, Any]], bool]:
+    window_id: int,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_nodes: int | None = None,
+    text_limit: int | None = None,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
     """返回窗口内全部 UIA 节点的扁平列表，以及是否因节点过多被截断。
 
     每个节点含 ``depth`` / ``automation_id`` / ``name`` / ``control_type`` /
-    ``class_name`` / ``enabled`` / ``offscreen`` / ``bounds``。
+    ``class_name`` / ``enabled`` / ``offscreen`` / ``is_password`` / ``bounds``，
+    以及可选地 ``value``（只有非密码的 Edit / Document / ComboBox 才有）。
     ``depth`` 是相对窗口根的层级，调用方据此还原父子关系（UIA 侧遍历是
     深度优先前序，同一层的节点连续出现）。
     ``bounds`` 是屏幕物理像素。
+
+    ``value`` 与 ``is_password`` 必须同时在输出里：只说「没有值」会让调用方
+    把密码框当成空输入框，于是重复输入或判定登录失败。
+
+    ``max_nodes`` / ``text_limit`` 为 ``None`` 时用脚本内置默认值
+    （4000 / 1000），与历史行为一致。
+
+    返回值第三项是截断原因：调用方需要知道是节点数满还是别的什么，
+    否则只能盲目试不同的 ``max_nodes``。
     """
-    data = _run("snapshot", window_id, timeout=timeout)
+    extra: dict[str, str] = {}
+    if max_nodes is not None and max_nodes > 0:
+        extra["CU_UIA_MAX_NODES"] = str(int(max_nodes))
+    if text_limit is not None and text_limit > 0:
+        extra["CU_UIA_TEXT_LIMIT"] = str(int(text_limit))
+    data = _run("snapshot", window_id, timeout=timeout, extra_env=extra or None)
     elements = data.get("elements") or []
     if isinstance(elements, dict):
         elements = [elements]
-    return [dict(item) for item in elements], bool(data.get("truncated"))
+    reason = data.get("truncated_reason")
+    return (
+        [dict(item) for item in elements],
+        bool(data.get("truncated")),
+        str(reason) if reason else None,
+    )
 
 
 def invoke(window_id: int, automation_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
@@ -507,8 +709,101 @@ def read(window_id: int, automation_id: str, timeout: float = DEFAULT_TIMEOUT) -
 
     UIA 没有通用的「文本」属性：计算器的结果放在 ``Name`` 里
     （形如“显示为 16”），编辑框放在 ``Value`` 里。两者都返回，由调用方取用。
+
+    密码控件的 ``value`` 恒为 ``None``、``is_password`` 为真：这是有意的，
+    「没读到」必须与「是空的」区分开，否则调用方会反复输入。
     """
     return _run("read", window_id, target=automation_id, timeout=timeout)
+
+
+def focus_state(window_id: int, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    """读窗口的键盘焦点状态，供 ``type_text`` 落点校验。
+
+    字段：``has_focus`` / ``in_window`` / ``is_edit`` / ``is_readonly`` /
+    ``is_password`` / ``editable_count`` / ``automation_id`` / ``name`` /
+    ``control_type``。``has_focus=False`` 表示系统没有可用焦点（此时
+    ``editable_count`` 是唯一还能用的判据）。
+    """
+    return _run("focus_state", window_id, timeout=timeout)
+
+
+def assert_typing_target(
+    window_id: int,
+    automation_id: str | None = None,
+    name: str | None = None,
+) -> str:
+    """确认「键盘输入会落进目标窗口里的可编辑控件」。返回一句可审计的说明。
+
+    为什么必须校验：``type_text`` 走的是全局 Unicode 事件流，落点是**当前焦点控件**，
+    而不是调用方传的 element_id。窗口在前台不代表焦点就在那个输入框里——同窗口还有
+    别的输入框、焦点停在按钮上、焦点根本在另一个窗口，这三种情况下明文都会打进
+    错误的地方，而且不会有任何报错。所以宁可拒绝，也不做「尽力写第一个」。
+
+    ``name`` 只在 ``automation_id`` 缺失时参与比对：UIA 侧定位控件的回退顺序是
+    「先 AutomationId，没有才用 Name」，校验必须跟着同一条顺序，否则「控件没有
+    AutomationId」会把检查降级成「焦点在窗口内就行」——而那正是两个同名输入框
+    并存、最需要拦住的情形。
+
+    判据顺序与失败语义：
+    1. 焦点控件 ≠ 目标元素 → 拒绝（调用方以为在写 A，实际写进 B）。
+    2. 焦点不在目标窗口 → 拒绝（明文落到别的应用）。
+    3. 焦点不是 Edit/Document、或只读 → 拒绝（按键会被当成快捷键/无效输入）。
+    4. 完全没有焦点信息 → 窗口内**唯一**可编辑控件才放行，多个则拒绝。
+    """
+    data = focus_state(window_id)
+    focused_id = str(data.get("automation_id") or "")
+    focused_name = str(data.get("name") or "")
+
+    if data.get("has_focus"):
+        if not data.get("in_window"):
+            raise ComputerUseError(
+                ErrorCode.RISKY_BLOCKED,
+                f"键盘焦点不在窗口 {window_id} 内（焦点控件 {focused_id!r}），"
+                "文本会打进其他应用",
+                "先把目标窗口切到前台并聚焦输入框（act action='focus'），或传 quiet=false 自行承担",
+            )
+        # 定位键顺序与 ``uia.actions._automation_id_of`` 一致（AutomationId → Name）。
+        # 目标带标识而焦点控件不带时**不能放行**：连标识都没有的控件不可能是那个
+        # 带标识的目标，按「不知道」处理比按「大概就是它」安全。
+        expected = (automation_id or "").strip()
+        actual = focused_id
+        if not expected:
+            expected = (name or "").strip()
+            actual = focused_name
+        if expected and expected != actual:
+            raise ComputerUseError(
+                ErrorCode.RISKY_BLOCKED,
+                f"键盘焦点在 {actual or '（无标识控件）'}（{focused_name}），"
+                f"不是要输入的元素 {expected!r}；盲打会把文本送进另一个控件",
+                "先对该元素调用 act(action='focus')，或用 set_value 走 ValuePattern 赋值",
+            )
+        if not data.get("is_edit"):
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"焦点控件 {focused_id!r} 不是可编辑控件（{data.get('control_type')}），"
+                "按键会被当作快捷键或无效输入",
+                "先对该输入框调用 act(action='focus')，或用 set_value 直接赋值",
+            )
+        if data.get("is_readonly"):
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"焦点控件 {focused_id!r} 是只读的，输入不会生效",
+                "确认控件是否可编辑；只读控件应改用读取/复制路径",
+            )
+        if data.get("is_password"):
+            return f"焦点在密码框 {focused_id or focused_name}"
+        return f"焦点在输入控件 {focused_id or focused_name}"
+
+    # 没有任何焦点对象：UIA 侧问不出「写到哪」。此时只有「窗口内唯一一个可编辑控件」
+    # 才不存在歧义——多个时按「写第一个」等于随机选一个，那不叫尽力而为。
+    count = int(data.get("editable_count") or 0)
+    if count == 1:
+        return f"窗口内唯一可编辑控件（焦点查询不可用，count={count}）"
+    raise ComputerUseError(
+        ErrorCode.UNRESOLVABLE,
+        f"无法确定键盘输入会落到哪个控件（窗口 {window_id} 内可编辑控件 {count} 个，焦点未知）",
+        "先对目标输入框调用 act(action='focus') 显式置焦，或用 set_value 赋值",
+    )
 
 
 def wait_text(

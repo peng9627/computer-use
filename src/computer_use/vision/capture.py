@@ -56,6 +56,13 @@ class Capture:
     #: 在这条路径上做不到（例如 Windows 的 GDI 路径），此时必须如实告诉调用方，
     #: 而不是让它以为参数生效了、白白按缩小后的坐标去换算。
     max_dimension: int = 0
+    #: 窗口是否完整落在一块显示器上。False 时这张图的像素与逻辑宽度不是同一个
+    #: 比例（窗口被裁掉一部分），按它换算会让所有坐标系统性偏移，因此属于
+    #: fail-closed 条件：不能交出图，也不能用它换算。
+    #: 显示器枚举本身不可用时保持 True（那是环境缺能力，不是几何异常）。
+    geometry_ok: bool = True
+    #: ``geometry_ok=False`` 时的成因说明（没完整落屏 / 与所有屏都不相交）。
+    geometry_note: str = ""
 
     #: 截图原点是窗口左上角（CGWindowID 模式），因此逻辑偏差为零。
     #: 若改用区域截图模式，需在此记录区域 origin。
@@ -119,6 +126,9 @@ class Capture:
                     "这条截图路径无法缩放（Windows GDI 位图、或 macOS 回退到 "
                     "screencapture 子进程）；pixel_size 仍是原始像素，请按它换算。"
                 )
+        if not self.geometry_ok:
+            # 仅异常时出现：正常档位下输出与旧版逐字节相同。
+            d["geometry"] = {"ok": False, "note": self.geometry_note}
         return d
 
 
@@ -438,6 +448,7 @@ def capture_window(
     输出与旧版逐字节相同）。
     """
     from ..permissions import require_screen_recording
+    from .. import screens as screen_mod
 
     # 两个参数校验都必须在触碰磁盘/子进程之前：非法 fmt 交给 screencapture
     # 只让人看到「输出为空」，非法 max_dimension 则会先截一张大图再报错。
@@ -446,6 +457,11 @@ def capture_window(
     require_screen_recording()
 
     win = get_window(window_id)
+    # 几何校验必须在截图**之前**做：窗口只有一部分在屏内时，截出来的是屏内
+    # 那部分，而 scale 仍按完整逻辑宽算，于是整张图的坐标被系统性放错比例。
+    # 这里只标记不报错（截图本身对「读文字」仍可用），由需要坐标的调用方
+    # 在把图交给模型前做 fail-closed 判定。
+    geometry_ok, geometry_note, _disp = screen_mod.fit_rect(win.bounds)
     # 调用方可能传 str：不归一的话下面的 mkdir 会报「'str' has no attribute mkdir」。
     target_dir = Path(out_dir) if out_dir is not None else Path(tempfile.mkdtemp(prefix=TEMP_DIR_PREFIX))
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -483,6 +499,8 @@ def capture_window(
         native_width=nw,
         native_height=nh,
         max_dimension=limit,
+        geometry_ok=geometry_ok,
+        geometry_note=geometry_note,
     )
 
 
@@ -848,6 +866,9 @@ def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
 
     两者不一致说明窗口在截图期间发生尺寸变化，或存在非整数缩放
     （如外接显示器缩放档位），换算会累积误差。
+
+    与 ``geometry_ok`` 分工：这里只判比例是否自洽（窗口尺寸是否在截图期间变了），
+    那里判窗口是否完整落屏。两者都会让 scale 失真，任一失败都不能拿这张图换算。
     """
     if cap.window.bounds.height <= 0:
         return False, "窗口高度异常"
@@ -858,6 +879,27 @@ def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
     if abs(s_w - 1.0) > 1e-3 and abs(s_w - 2.0) > 1e-3:
         return True, f"非整数缩放 {s_w:.3f}，请留意坐标精度"
     return True, f"scale={s_w:.3f}"
+
+
+def coordinate_problem(cap: Capture) -> str | None:
+    """这张图能否用来换算坐标：能用返回 ``None``，不能用返回原因。
+
+    两个条件都必须过：
+
+    * ``geometry_ok`` —— 窗口完整落在一块显示器上。只有一半在屏上时，
+      ``screencapture -l`` 交出的只是屏内那部分，而 ``scale`` 仍按完整逻辑宽算，
+      于是图上每个像素对应的逻辑距离都错了，偏移量随离屏距离线性增长。
+    * ``verify_scale`` —— 宽向与高向比例自洽（截图期间窗口没改尺寸）。
+
+    「附一个 ``ok=false`` 字段仍然返图」在这件事上不成立：模型看不到图是裁过的，
+    它只会照着给坐标，字段被忽略是常态。所以判定必须由服务端做成硬约束。
+    """
+    if not cap.geometry_ok:
+        return cap.geometry_note or "窗口未完整落在显示器内"
+    ok, note = verify_scale(cap)
+    if not ok:
+        return note
+    return None
 
 
 def project_bounds(cap: Capture, pixel_rect: tuple[float, float, float, float]) -> Rect:

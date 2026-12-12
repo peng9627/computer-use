@@ -36,7 +36,9 @@ from computer_use.uia import win as uia_win
 # ---------------------------------------------------------------------------
 
 
-def _el(depth: int, ctype: str, aid: str = "", name: str = "", w: float = 10, h: float = 10):
+def _el(depth: int, ctype: str, aid: str = "", name: str = "", w: float = 10, h: float = 10,
+        **extra):
+    """``extra`` 用来带上快照侧新增的可选字段（``value`` / ``is_password``）。"""
     return {
         "depth": depth,
         "automation_id": aid,
@@ -46,6 +48,7 @@ def _el(depth: int, ctype: str, aid: str = "", name: str = "", w: float = 10, h:
         "enabled": True,
         "offscreen": False,
         "bounds": {"x": 1, "y": 2, "width": w, "height": h},
+        **extra,
     }
 
 
@@ -152,6 +155,50 @@ def test_build_ignores_zero_size_bounds():
     assert flat[0].bounds is None
 
 
+def test_build_carries_value_into_tree():
+    """快照顺手读到的值必须进树：否则模型看不见输入框里已有的内容，
+    会以为要重新输入一遍。"""
+    elements = [
+        _el(0, "ControlType.Window", name="W"),
+        _el(1, "ControlType.Edit", aid="nameBox", value="张三", value_readable=True),
+    ]
+    _, flat = uia_tree.build(elements)
+    assert flat[1].value == "张三"
+    assert flat[1].to_dict()["value"] == "张三"
+    # 普通输入框不能被标成密码框
+    assert flat[1].password is False
+    assert "password" not in flat[1].to_dict()
+
+
+def test_build_drops_value_of_password_field():
+    """密码控件即使意外带回了值，也不能出现在树或 to_dict 里。
+
+    ``password=True`` 是必需的：若只把值抹成 None，输出与「空输入框」完全一样，
+    调用方会反复输入、或把登录失败归因于输入没生效。
+    """
+    elements = [
+        _el(0, "ControlType.Window", name="W"),
+        _el(1, "ControlType.Edit", aid="pwd", name="密码", value="hunter2", is_password=True),
+    ]
+    _, flat = uia_tree.build(elements)
+    assert flat[1].value is None
+    assert flat[1].password is True
+    d = flat[1].to_dict()
+    assert d["password"] is True
+    assert "value" not in d
+
+
+def test_build_treats_null_value_as_no_value():
+    """桥接侧对「读不到」写的是 null；不能变成字符串 "None" 塞进树。"""
+    elements = [
+        _el(0, "ControlType.Window", name="W"),
+        _el(1, "ControlType.Edit", aid="readonly", value=None),
+    ]
+    _, flat = uia_tree.build(elements)
+    assert flat[1].value is None
+    assert "value" not in flat[1].to_dict()
+
+
 # ---------------------------------------------------------------------------
 # 2) 动作层：定位键必须是 AutomationId
 # ---------------------------------------------------------------------------
@@ -223,6 +270,94 @@ def test_execute_rejects_non_semantic_action():
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
 
+def test_execute_timeout_is_uncertain_not_failure(monkeypatch):
+    """桥接进程超时 ≠ 动作没发生。
+
+    模式调用是「先执行、再回写 JSON」：进程卡在回写前时控件可能已经被 Invoke。
+    报成 ``ok=False`` 会让 dispatcher 把 press 降级成一次真实点击——同一个按钮被按两次。
+    """
+
+    def boom(*a, **kw):
+        raise ComputerUseError(ErrorCode.TIMEOUT, "UIA press 超时（20s）")
+
+    monkeypatch.setattr(uia_actions.uia_win, "press", boom)
+    res = uia_actions.execute(_target({"automation_id": "ok"}), "press", None, 42)
+
+    assert res.ok is True
+    assert res.uncertain is True
+    assert res.channel == "uia"
+    assert "未做降级或重试" in res.detail
+    assert res.to_dict()["uncertain"] is True
+
+
+def test_execute_non_timeout_error_still_raises(monkeypatch):
+    """只有超时才算「不确定」；明确的「找不到元素」必须照常抛。"""
+
+    def missing(*a, **kw):
+        raise ComputerUseError(ErrorCode.UNRESOLVABLE, "找不到元素")
+
+    monkeypatch.setattr(uia_actions.uia_win, "press", missing)
+    with pytest.raises(ComputerUseError) as ei:
+        uia_actions.execute(_target({"automation_id": "ok"}), "press", None, 42)
+    assert ei.value.code is ErrorCode.UNRESOLVABLE
+
+
+# ---------------------------------------------------------------------------
+# 2b) 桥接返回值 → 错误码：密码框 / 写入未生效
+# ---------------------------------------------------------------------------
+
+
+def _bridge(monkeypatch, payload: dict) -> None:
+    """让 ``_run`` 直接拿到构造好的桥接 JSON，不启动 PowerShell。"""
+    import subprocess as sp
+
+    class _CP:
+        returncode = 0
+        stdout = json.dumps(payload)
+        stderr = ""
+
+    monkeypatch.setattr(uia_win, "_powershell", lambda: "/fake/powershell.exe")
+    monkeypatch.setattr(sp, "run", lambda *a, **kw: _CP())
+
+
+def test_password_field_write_is_risky_blocked(monkeypatch):
+    """密码框拒绝写入不能报成 ACTION_UNSUPPORTED。
+
+    那看起来像「这个控件不支持赋值」，调用方会换控件或降级成坐标点击；
+    而这里的问题是「故意不做」，必须指向 type_text。
+    """
+    _bridge(monkeypatch, {"ok": False, "error": "PASSWORD_FIELD", "message": "密码框"})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.set_value(42, "pwdBox", "hunter2")
+    assert ei.value.code is ErrorCode.RISKY_BLOCKED
+    assert "type_text" in (ei.value.hint or "")
+
+
+def test_value_not_applied_is_not_reported_as_success(monkeypatch):
+    """控件忽略写入时 SetValue 不抛异常；不回读就会把「没写进去」报成成功。"""
+    _bridge(
+        monkeypatch,
+        {"ok": False, "error": "VALUE_NOT_APPLIED", "applied": False,
+         "value": "", "expected": "你好"},
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.set_value(42, "readonlyBox", "你好")
+    assert ei.value.code is ErrorCode.INTERNAL
+    assert "你好" in ei.value.message
+    # 重试同样的写入不会成功，提示必须让调用方先重新观察
+    assert "不要直接重试" in (ei.value.hint or "")
+
+
+def test_read_reports_is_password(monkeypatch):
+    """``is_password`` 与 ``value=None`` 必须同时出现，否则「读不到」看起来像「是空的」。"""
+    _bridge(monkeypatch, {"ok": True, "automation_id": "pwdBox", "name": "密码",
+                          "value": None, "is_password": True,
+                          "control_type": "ControlType.Edit"})
+    data = uia_win.read(42, "pwdBox")
+    assert data["is_password"] is True
+    assert data["value"] is None
+
+
 # ---------------------------------------------------------------------------
 # 3) resolver：UIA 快照必须标成 uia，而不是冒充 ax
 # ---------------------------------------------------------------------------
@@ -253,7 +388,11 @@ def test_refresh_uia_writes_snapshot(monkeypatch):
         _el(0, "ControlType.Window", name="W"),
         _el(1, "ControlType.Button", aid="ok", name="确定"),
     ]
-    monkeypatch.setattr(uia_win, "snapshot", lambda wid, timeout=0: (elements, False))
+    monkeypatch.setattr(
+        uia_win,
+        "snapshot",
+        lambda wid, timeout=0, max_nodes=None, text_limit=None: (elements, False, None),
+    )
     r = Resolver()
     snap = refresh_uia(r, pid=5, window_id=6)
 
@@ -559,8 +698,9 @@ def test_press_checkbox_uses_toggle_pattern(wpf_fixture):
 @requires_wpf
 def test_snapshot_reports_depth_and_automation_ids(wpf_fixture):
     hwnd = int(wpf_fixture["hwnd"])
-    elements, truncated = uia_win.snapshot(hwnd)
+    elements, truncated, reason = uia_win.snapshot(hwnd)
     assert truncated is False
+    assert reason is None
     by_id = {e["automation_id"]: e for e in elements if e["automation_id"]}
     assert "btnPress" in by_id
     # 按钮必须比窗口根深，否则层级还原无从谈起

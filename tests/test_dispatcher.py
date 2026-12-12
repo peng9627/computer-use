@@ -261,7 +261,7 @@ def screen(monkeypatch):
     return _D()
 
 
-@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "scroll", "drag"])
+@pytest.mark.parametrize("action", ["click", "right_click", "double_click", "middle_click", "triple_click", "scroll", "drag"])
 def test_ax_target_accepts_pointer_actions(monkeypatch, front, screen, action):
     """AX 元素 + 鼠标类动作必须投影成坐标目标，不能报「与通道 ax 不匹配」。
 

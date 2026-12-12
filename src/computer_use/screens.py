@@ -306,6 +306,55 @@ def describe_rect(rect: Rect, displays: list[Display] | None = None) -> dict:
     return info
 
 
+def fit_rect(
+    rect: Rect, displays: list[Display] | None = None, tolerance: float = 2.0
+) -> tuple[bool, str, Display | None]:
+    """``rect`` 是否**完整**落在某一块显示器内，返回 (是否完整, 说明, 那块屏)。
+
+    为什么必须是「完整」而不是「相交」：窗口截图（``screencapture -l`` /
+    ``CGWindowListCreateImage``）在窗口越出屏幕时只交出**屏内那部分**，但
+    调用方会按窗口的完整逻辑宽反推 scale——于是整张图的坐标被系统性放缩错。
+    实测把窗口拖到只有半边在屏幕上，得到的图与完整窗口的像素宽差一半，
+    而 ``scale = 像素宽 / 逻辑宽`` 不会报任何错。
+
+    ``tolerance`` 是给窗口阴影/圆角留的余量：越界 1~2pt 属于正常现象，
+    严格相等会把每一个普通窗口都判成异常。
+
+    显示器枚举不可用时返回 ``True``（第三项 ``None``）：那属于「本机缺这项
+    能力」，不是「窗口几何异常」，把它当异常会让无 Quartz 的无头环境彻底不能截图。
+    """
+    try:
+        ds = displays if displays is not None else list_displays()
+    except ComputerUseError as e:
+        return True, f"无法枚举显示器，跳过几何校验：{e.message}", None
+    if not ds:
+        return True, "没有枚举到显示器，跳过几何校验", None
+
+    for d in ds:
+        b = d.bounds
+        if (
+            rect.x >= b.x - tolerance
+            and rect.y >= b.y - tolerance
+            and rect.x + rect.width <= b.x + b.width + tolerance
+            and rect.y + rect.height <= b.y + b.height + tolerance
+        ):
+            return True, f"完整位于显示器 {d.display_id}", d
+
+    layout = "、".join(
+        f"({d.bounds.x:.0f},{d.bounds.y:.0f}) {d.bounds.width:.0f}x{d.bounds.height:.0f}"
+        for d in ds
+    )
+    hits = displays_for_rect(rect, ds)
+    if not hits:
+        return False, f"窗口与任何显示器都不相交（显示器：{layout}）", None
+    return (
+        False,
+        f"窗口只有一部分在显示器 {hits[0].display_id} 内（显示器：{layout}），"
+        "截图会只包含屏内区域",
+        hits[0],
+    )
+
+
 def describe(point: Point, displays: list[Display] | None = None) -> dict:
     """给调用方看的坐标环境说明，用于让模型理解该用哪套坐标。"""
     ds = displays if displays is not None else list_displays()

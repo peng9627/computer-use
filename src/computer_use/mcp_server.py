@@ -46,6 +46,17 @@ _CDP_ACTIONS: frozenset[str] = frozenset(
     {"press", "click", "focus", "right_click", "double_click", "scroll", "type_text"}
 )
 
+#: CDP 不支持的动作 → 为什么。``middle_click`` / ``triple_click`` 只在坐标通道
+#: 有实现：DOM 侧要派发 ``auxclick`` / 三次带 ``detail`` 的 click，与浏览器的
+#: 原生中键行为（新标签页打开）并不一致，报一个「看起来支持」的动作名只会
+#: 让调用方以为已经用它打开过链接。错误文案里必须把这个边界说清楚。
+_CDP_UNSUPPORTED_HINT = (
+    "可用：press / click / focus / right_click / double_click / scroll / type_text；"
+    "middle_click 与 triple_click 只在坐标通道实现（DOM 派发不出浏览器的原生中键/三击语义），"
+    "需要时改传 window_id 用坐标注入；drag 暂未实现：DOM 层的拖拽需要 "
+    "pointerdown/move/up 序列，尚未验证"
+)
+
 #: 采集时分配的 ID 形态：e*（AX / UIA）/ v*（视觉登记）/ c*（CDP）。
 #: 用它区分「参数没给全」和「快照过期」——两者都表现为查不到，但修法完全不同。
 _ID_PATTERN = re.compile(r"^[evc]\d+$")
@@ -194,6 +205,9 @@ class ComputerUse:
         force_vision: bool = False,
         max_dimension: int | None = None,
         query: str | None = None,
+        max_nodes: int | None = None,
+        max_depth: int | None = None,
+        text_limit: int | None = None,
     ) -> dict[str, Any]:
         """采集压缩树。**语义树优先（AX / UIA），视觉兜底**。
 
@@ -210,6 +224,12 @@ class ComputerUse:
         ``query`` 在**输出侧**筛选：只保留命中节点及其祖先链，编号不变。
         它省的是上下文 token，不是采集时间——树还是要整棵采集的。
         **知道要找什么（按钮标题 / 角色）时就应该传它**，尤其对上千节点的界面。
+
+        ``max_nodes`` / ``max_depth`` / ``text_limit`` 是采集预算，``None`` 表示
+        各通道的历史默认值（AX 3000 / 40 / 不截，UIA 4000 / 不截 / 1000）。
+        它们是**硬上限**：一旦因预算被裁，结果里除了 ``truncated=True`` 还会有
+        ``truncated_reason``（形如 ``max_nodes=3000 已满``），指明该放宽哪个参数——
+        没有它，调用方只能盲试。
         """
         adopt = False
         if pid is None:
@@ -256,7 +276,9 @@ class ComputerUse:
         # 早于 ``can_accessibility`` 判定——那条路在 Windows 上恒为 False，
         # 会把这台机器直接钉死在视觉通道上，UIA 永远没机会跑。
         if plat.can_uia():
-            uia_out = self._try_uia(pid, window_id, query)
+            uia_out = self._try_uia(
+                pid, window_id, query, max_nodes=max_nodes, text_limit=text_limit
+            )
             if uia_out is not None:
                 return uia_out
 
@@ -292,7 +314,15 @@ class ComputerUse:
             )
 
         scope = self._infer_scope(pid, window_id)
-        snap = refresh_ax(self.resolver, pid, window_id, adopt_window=adopt)
+        snap = refresh_ax(
+            self.resolver,
+            pid,
+            window_id,
+            adopt_window=adopt,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            text_limit=text_limit,
+        )
         self._bind(scope, snap)
         result = snap.to_dict()
         result["window_id"] = window_id
@@ -523,8 +553,7 @@ class ComputerUse:
             raise ComputerUseError(
                 ErrorCode.ACTION_UNSUPPORTED,
                 f"CDP 通道不支持 {action}",
-                "可用：press / click / focus / right_click / double_click / scroll / type_text"
-                "（drag 暂未实现：DOM 层的拖拽需要 pointerdown/move/up 序列，尚未验证）",
+                _CDP_UNSUPPORTED_HINT,
             )
         age = time.time() - ref.get("created_at", 0.0)
         if age > ID_TTL_SEC:
@@ -617,7 +646,12 @@ class ComputerUse:
     # -- UIA 通道 -----------------------------------------------------------
 
     def _try_uia(
-        self, pid: int, window_id: int | None, query: str | None = None
+        self,
+        pid: int,
+        window_id: int | None,
+        query: str | None = None,
+        max_nodes: int | None = None,
+        text_limit: int | None = None,
     ) -> dict[str, Any] | None:
         """采集 UIA 树。拿不到就返回 ``None`` 让调用方继续降级。
 
@@ -632,7 +666,9 @@ class ComputerUse:
         self._uia_reason = None
         scope = self._infer_scope(pid, window_id)
         try:
-            snap = refresh_uia(self.resolver, pid, window_id)
+            snap = refresh_uia(
+                self.resolver, pid, window_id, max_nodes=max_nodes, text_limit=text_limit
+            )
         except ComputerUseError as e:
             self._uia_reason = f"{e.code}: {e.message}"
             return None
@@ -714,6 +750,17 @@ class ComputerUse:
         cap = vision_capture.capture_window(
             window_id, self.screenshot_dir, max_dimension=max_dimension
         )
+        problem = vision_capture.coordinate_problem(cap)
+        if problem is not None:
+            # 这张图的像素与逻辑宽度不是同一个比例（窗口被裁掉一部分），
+            # 交出去模型就会照着算坐标。先收图再报错，别把原图留在临时目录。
+            vision_capture.drop_shot(cap.path)
+            raise ComputerUseError(
+                ErrorCode.OUT_OF_BOUNDS,
+                f"窗口 {window_id} 的几何关系不可用，不返回坐标图：{problem}",
+                "把窗口完全移回屏幕内（最小化/跨屏/超出边缘都会让截图只包含屏内部分），"
+                "或改用 get_ui_tree 的语义通道；语义通道不依赖截图比例",
+            )
         ok, note = vision_capture.verify_scale(cap)
         win = cap.window
 
@@ -761,6 +808,15 @@ class ComputerUse:
         cap = vision_capture.capture_window(
             window_id, self.screenshot_dir, fmt, max_dimension=max_dimension
         )
+        problem = vision_capture.coordinate_problem(cap)
+        if problem is not None:
+            vision_capture.drop_shot(cap.path)
+            raise ComputerUseError(
+                ErrorCode.OUT_OF_BOUNDS,
+                f"窗口 {window_id} 的几何关系不可用，不返回截图：{problem}",
+                "把窗口完全移回屏幕内后再截；只读文字也需要一张比例正确的图，"
+                "因为 max_dimension 的换算是按图宽反推的",
+            )
         ok, note = vision_capture.verify_scale(cap)
         return {**cap.to_dict(), "scale_check": {"ok": ok, "note": note}}
 
@@ -794,6 +850,18 @@ class ComputerUse:
             cap = vision_capture.capture_window(
                 window_id, self.screenshot_dir, max_dimension=max_dimension
             )
+            # 这是整个流程里唯一会把「错 scale」变成「错点击」的入口：
+            # 像素坐标直接除以 scale 就进了注入队列，中间没有任何人能发现偏差。
+            # 所以几何不可用时必须在这里拒绝换算，而不是登记一批注定点偏的 v*。
+            problem = vision_capture.coordinate_problem(cap)
+            if problem is not None:
+                vision_capture.drop_shot(cap.path)
+                raise ComputerUseError(
+                    ErrorCode.OUT_OF_BOUNDS,
+                    f"窗口 {window_id} 的截图比例不可信，拒绝按像素换算坐标：{problem}",
+                    "把窗口完全移回屏幕内后重新截图；若坐标本来就是全局逻辑坐标，"
+                    "可以不传 pixel=true（服务端会直接采用，不做换算）",
+                )
 
         specs: list[tuple[str, Role, str, Rect, float]] = []
         ids: list[str] = []
@@ -934,6 +1002,7 @@ class ComputerUse:
 
 def build_server():  # pragma: no cover - 需要 mcp 依赖
     from mcp.server.mcpserver import MCPServer
+    from mcp_types import ToolAnnotations
 
     platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"
     platform_instructions = (
@@ -969,21 +1038,28 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
                 return {"error": str(e.code), "message": e.message, "hint": e.hint}
         return inner
 
-    @app.tool()
+    @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
     def permissions() -> dict:
         """检查辅助功能与屏幕录制权限是否已授予。"""
         return cu.permissions()
 
-    @app.tool()
+    @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
     def list_windows(include_offscreen: bool = False) -> list:
         """列出可操作的窗口（窗口 ID、进程、应用名、标题、逻辑坐标边界）。"""
         return cu.list_windows(include_offscreen)
 
-    @app.tool()
+    # 注解不是给模型看的（那靠 docstring），是给宿主的权限层看的：
+    # 只读的观察类工具被自动放行，而 act / register_points 这类会改变界面
+    # 或占用光标坐标空间的工具必须让宿主有机会拦下来问用户。
+    # 只读工具同时标 idempotent：重读一百次界面也不会多按一个键。
+    @app.tool(annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True))
     def get_ui_tree(pid: int | None = None, window_id: int | None = None,
                     force_vision: bool = False,
                     max_dimension: int | None = None,
-                    query: str | None = None):
+                    query: str | None = None,
+                    max_nodes: int | None = None,
+                    max_depth: int | None = None,
+                    text_limit: int | None = None):
         """采集窗口的压缩无障碍树，返回带 e 编号的节点。超过 30s 需重新获取。
 
         只传 pid 时会自动定位该应用最靠前的窗口；想指定窗口请传 window_id。
@@ -1002,8 +1078,16 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         max_dimension 只影响视觉通道（语义树不产生图像）：限制截图长边像素，
         常用 1280 / 1600，0 表示用设备原始像素。降采样后返回的 scale 已按输出图
         反推，仍按 global_logical + pixel/scale 换算即可。
+
+        预算参数（max_nodes / max_depth / text_limit）不传时用各通道历史默认值
+        （AX 3000 节点 / 40 层 / 不截文本，UIA 4000 节点 / 1000 字符），默认行为
+        与旧版完全一致。收紧它们省的是返回体积与上下文 token，不是采集时间。
+        因预算被裁时，结果里除 truncated=true 还有 truncated_reason，直接告诉你
+        是 max_nodes 还是 max_depth 满了——按它调，不要两个一起盲试。
+        text_limit 截断的文本会带 "……(truncated, N chars)" 后缀，不会静默切成假值。
         """
-        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision, max_dimension, query)
+        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision, max_dimension, query,
+                                   max_nodes, max_depth, text_limit)
         img = out.get("image_path") if isinstance(out, dict) else None
         if not img:
             return out
@@ -1014,7 +1098,11 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         meta = {k: v for k, v in out.items() if k != "image_path"}
         return [Image(path=Path(img)), meta]
 
-    @app.tool()
+    # destructive_hint 是本工具集里唯一的 true：act 会真的把键鼠事件投进系统。
+    # 标成 idempotent 是不对的：同一串点击重复两次跟一次不一样。
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False
+    ))
     def act(element_id: str, action: str, pid: int | None = None,
             window_id: int | None = None, value: str | None = None,
             allow_risky: bool = False, verify: bool = False,
@@ -1024,10 +1112,14 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         语义动作（走 AX，无系统输入事件，**不需要前台**）：
           press / set_value / focus / increment / decrement
         坐标注入（由前台应用接收，必须目标窗口在前台）：
-          click / right_click / double_click / scroll / drag / type_text / key_press
+          click / right_click / double_click / middle_click / triple_click /
+          scroll / drag / type_text / key_press
 
-        鼠标类动作（click / right_click / double_click / scroll / drag）对 e* 与 v* 都可直接用：
-        对 e* 会先投影成坐标目标再注入。控件 AXPress 无响应（自绘 / 被遮挡）时改用它。
+        鼠标类动作（click / right_click / double_click / middle_click / triple_click /
+        scroll / drag）对 e* 与 v* 都可直接用：对 e* 会先投影成坐标目标再注入。
+        控件 AXPress 无响应（自绘 / 被遮挡）时改用它。
+        triple_click 用于选中整段/整行（多用于文本框与列表）；
+        middle_click 用于浏览器新标签页打开。两者只走坐标通道。
 
         quiet（默认 true）：不打扰用户。判据是「这次动作会不会改变当前前台窗口」：
           - 目标已是前台 → 不改变前台 → 放行（用户正在用那个窗口）
@@ -1042,6 +1134,16 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
           scroll              → "down" / "up" / "left" / "right" / "down:3"
           drag                → "x,y" 拖拽终点（**全局逻辑坐标**，与 list_windows 的 bounds 同系）
 
+        type_text 的落点校验（Windows / UIA）：它注入的是全局键盘事件，落点是
+        **当前焦点控件**而不是 element_id，所以「窗口在前台」不等于「文本会写进这个
+        输入框」。执行前会先问一次 UIA 焦点是谁，不满足就拒绝，不会盲打：
+          RISKY_BLOCKED    焦点在别的控件 / 不在本窗口内（传 quiet=false 也不放行）
+          ACTION_UNSUPPORTED 焦点不是 Edit/Document，或控件只读
+          UNRESOLVABLE     焦点完全查不出，且窗口内有多个可编辑控件（无法确定落点）
+          PLATFORM_UNSUPPORTED UIA 通道不可用，无法校验
+        遇到这些错误先对目标调用 act(action='focus') 显式置焦；能不按键就不要按键，
+        直接用 set_value 走 ValuePattern 赋值更可靠。浏览器页面优先走 CDP。
+
         verify=True 时对坐标注入动作做前后截图 diff，结果放在 change 字段：
         changed=false 且 suspect=no_visible_change 说明点下去了但界面没动
         （元素失效、被遮挡或点偏），应重取树而不是直接重试。
@@ -1049,7 +1151,11 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         return wrap(cu.act)(element_id, action, pid, window_id, value,
                             allow_risky, verify, quiet)
 
-    @app.tool()
+    # 截图只读且幂等，但 open_world_hint 保持开启：截图只能反映调用那一刻的
+    # 屏幕内容，两次调用的结果不一定相同（界面可能在变）。
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=False, open_world_hint=True
+    ))
     def screenshot(window_id: int, fmt: str = "png", max_dimension: int | None = None):
         """截取单个窗口**并直接返回图像内容**，供多模态模型查看。
 
@@ -1071,7 +1177,11 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
             return meta
         return [Image(path=Path(meta["path"])), meta]
 
-    @app.tool()
+    # 等待本身不改变界面（act 已经改完了），但它观察的是外部世界，
+    # 结果取决于应用是否真的发了通知，所以只标只读。
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=False, open_world_hint=True
+    ))
     def wait_change(pid: int | None = None, window_id: int | None = None,
                     timeout: float = 2.0, notifications: list[str] | None = None) -> dict:
         """等待界面变更后再继续，替代固定 sleep。
@@ -1082,7 +1192,9 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         """
         return wrap(cu.wait_change)(pid, window_id, timeout, notifications)
 
-    @app.tool()
+    # 只登记坐标、不投事件：不是只读（它往 resolver 里写 v* 编号），
+    # 但也不是破坏性的——坐标算小了只是换算错，不会点到别的东西。
+    @app.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
     def register_points(window_id: int, points: list[dict], pixel: bool = False,
                         max_dimension: int | None = None) -> dict:
         """登记模型看图得到的坐标，返回可 act 的 v* 编号。
