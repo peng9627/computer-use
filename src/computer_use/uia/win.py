@@ -331,7 +331,11 @@ try {
       }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
       $step = $pat.Current.SmallChange
-      if ($step -le 0) { $step = 1 }
+      # SmallChange 在不支持微调的控件上返回 double.NaN，而 PowerShell 里
+      # ``NaN -le 0`` 是 False——只写 ``-le 0`` 会把 NaN 原样带进下面的加法，
+      # 结果 $v 也是 NaN，SetValue(NaN) 要么被应用忽略、要么把值写成乱数据，
+      # 而这里照样报 ok=true。必须显式拦 NaN。
+      if ([double]::IsNaN($step) -or $step -le 0) { $step = 1 }
       $v = $pat.Current.Value + $step
       if ($v -gt $pat.Current.Maximum) { $v = $pat.Current.Maximum }
       $pat.SetValue($v)
@@ -345,7 +349,8 @@ try {
       }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
       $step = $pat.Current.SmallChange
-      if ($step -le 0) { $step = 1 }
+      # 同 increment：NaN 必须显式拦，``NaN -le 0`` 为 False。
+      if ([double]::IsNaN($step) -or $step -le 0) { $step = 1 }
       $v = $pat.Current.Value - $step
       if ($v -lt $pat.Current.Minimum) { $v = $pat.Current.Minimum }
       $pat.SetValue($v)

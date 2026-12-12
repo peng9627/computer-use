@@ -12,6 +12,58 @@ from computer_use.vision import coords
 from computer_use.types import ComputerUseError, ErrorCode
 
 
+class _FakePBItem:
+    """假 ``NSPasteboardItem``：按 UTI 存字节。
+
+    刻意**不**实现 ``copy``：真机上的 ``NSPasteboardItem`` 也没有 ``copyWithZone:``，
+    调用会抛 ``NSInvalidArgumentException``。替身保持这个缺陷，才能镇住
+    「用 copy() 做快照」的回退。
+    """
+
+    def __init__(self, data: dict[str, bytes] | None = None):
+        self._data = dict(data or {})
+
+    def types(self):
+        return list(self._data)
+
+    def dataForType_(self, uti):  # noqa: N802
+        return self._data.get(uti)
+
+    def setData_forType_(self, data, uti):  # noqa: N802
+        self._data[uti] = data
+        return True
+
+    @staticmethod
+    def alloc():
+        class _Alloc:
+            @staticmethod
+            def init():
+                return _FakePBItem()
+
+        return _Alloc()
+
+
+class _FakePB:
+    """假 ``NSPasteboard``：只实现被测代码用到的方法。"""
+
+    def __init__(self, items: list[_FakePBItem] | None = None):
+        self.items: list[_FakePBItem] = (
+            list(items) if items is not None else [_FakePBItem({"public.utf8-plain-text": b"saved"})]
+        )
+        self.written: list[list[_FakePBItem]] = []
+
+    def pasteboardItems(self):  # noqa: N802
+        return list(self.items)
+
+    def clearContents(self):  # noqa: N802
+        self.items = []
+
+    def writeObjects_(self, objs):  # noqa: N802
+        self.written.append(list(objs))
+        self.items = list(objs)
+        return True
+
+
 class _FakeQ:
     """记录型 Quartz 替身。只需要调用方用到的那几个符号。"""
 
@@ -458,3 +510,91 @@ def test_execute_drag(fake_q, monkeypatch):
     assert (300.0, 400.0) in [e["point"] for e in fake_q.events]
 
     assert not coords.is_coord_action("set_value")
+
+
+def test_mac_type_text_waits_before_restoring_clipboard(monkeypatch):
+    """贴完必须等一会儿再还原剪贴板，否则文本静默丢失。
+
+    还原得越早，目标应用读到旧剪贴板内容的概率越高。真机复现（文本编辑，
+    冷启动进程，还原前不等待）：连续 4/4 次「type_text 返回 ok 但一个字没进去」；
+    等待 0.02s 起稳定落地。这里锁的是「还原发生在 Cmd+V 之前还是之后」的顺序
+    契约——顺序反了就是上面那种静默失败，而任何单测都看不出来。
+    """
+    order: list[str] = []
+    Q = _FakeQ()
+    monkeypatch.setattr(coords, "_Quartz", lambda: Q)
+    monkeypatch.setattr(coords, "_snapshot_pasteboard", lambda: ["snap"])
+    monkeypatch.setattr(coords, "_restore_pasteboard", lambda items: order.append("restore"))
+    monkeypatch.setattr(coords.time, "sleep", lambda s: order.append(f"sleep:{s:.3f}"))
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(*a, **kw):
+        order.append("pbcopy")
+        return _Done()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(
+        coords, "_mac_key_combo", lambda q, keys, flags=None: order.append(f"combo:{keys}")
+    )
+
+    coords._mac_type_text("hello")
+
+    # 写入 → 稳定期 → 发 Cmd+V → 还原等待 → 还原
+    assert order[0] == "pbcopy"
+    assert order[1].startswith("sleep:")
+    assert order[2] == "combo:['v']"
+    assert order[3] == f"sleep:{coords.PASTE_RESTORE_DELAY_SEC:.3f}"
+    assert order[-1] == "restore"
+    idx_restore = len(order) - 1 - order[::-1].index("restore")
+    assert idx_restore > order.index("combo:['v']"), "还原不能早于 Cmd+V"
+    assert coords.PASTE_RESTORE_DELAY_SEC > 0
+
+
+@pytest.fixture
+def fake_pasteboard(monkeypatch):
+    """用假的 NSPasteboard 顶替 AppKit：真机上无法断言「快照有没有拿到」。"""
+    pb = _FakePB()
+    fake_appkit = type("FakeAppKit", (), {
+        "NSPasteboard": type(
+            "NSPasteboard", (), {"generalPasteboard": staticmethod(lambda: pb)}
+        ),
+        "NSPasteboardItem": _FakePBItem,
+    })
+    monkeypatch.setitem(__import__("sys").modules, "AppKit", fake_appkit)
+    return pb
+
+
+def test_snapshot_does_not_rely_on_item_copy(fake_pasteboard):
+    """快照不能用 ``NSPasteboardItem.copy()``：它没有 ``copyWithZone:``。
+
+    真机上 ``item.copy()`` 抛 ``NSInvalidArgumentException``，让整个快照函数
+    进 except 返回 None，而还原对 None 的处理是「什么都不做」——于是每次
+    ``type_text`` 都把用户的剪贴板永久换成了粘贴文本（实测：写哨兵 →
+    type_text → 哨兵消失）。这里锁的是「快照拿得到东西」。
+    """
+    snap = coords._snapshot_pasteboard()
+    assert snap == [("public.utf8-plain-text", b"saved")]
+
+    fake_pasteboard.items = [_FakePBItem({"a/b": b"x", "c/d": b"y"})]
+    assert coords._snapshot_pasteboard() == [("a/b", b"x"), ("c/d", b"y")]
+
+
+def test_restore_roundtrips_snapshot(fake_pasteboard):
+    """快照 → 被覆盖 → 还原，数据必须一字不差地回来。"""
+    snap = coords._snapshot_pasteboard()
+    fake_pasteboard.clearContents()
+    coords._restore_pasteboard(snap)
+
+    assert len(fake_pasteboard.items) == 1
+    got = fake_pasteboard.items[0]
+    assert got.dataForType_("public.utf8-plain-text") == b"saved"
+
+
+def test_restore_is_noop_when_snapshot_unavailable(fake_pasteboard):
+    """拿不到快照时宁可留下粘贴文本，也不能用空内容覆盖用户的剪贴板。"""
+    fake_pasteboard.items = [_FakePBItem({"a/b": b"keep"})]
+    coords._restore_pasteboard(None)
+    assert fake_pasteboard.written == []
+    assert fake_pasteboard.items[0].dataForType_("a/b") == b"keep"

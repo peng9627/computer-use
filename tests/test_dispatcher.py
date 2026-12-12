@@ -125,15 +125,47 @@ def test_risky_label_blocked_on_coord_path(monkeypatch, front):
 
 
 def test_click_outside_window_rejected(monkeypatch, front):
+    """点在窗口外必须拒绝，且不得注入任何事件。"""
     coord = FakeCoord()
     monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
 
     r = Resolver()
-    # 点在窗口右侧外
+    # 点在窗口右侧外（窗口 100..500，点 x=540）
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(520, 200, 40, 20), 0.9)])
     with pytest.raises(ComputerUseError) as ei:
         Dispatcher(r).act(42, 7, "v1", "click")
     assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
+    assert coord.points == []
+
+
+def test_window_bound_is_checked_before_display(monkeypatch, front):
+    """越界点同时越出窗口与显示器时，报错必须指向窗口，不能指向屏幕布局。
+
+    真机复现（文本编辑 TextArea，200 行文档）：AX 边界是整个可滚动文档
+    （y=161 高 2800，可视区只有 388pt），中心点 (470, 1561) 既不窗口内也不在
+    任何显示器上。先查显示器会返回「不在任何显示器上……注意副屏 origin 可能为负值」，
+    把调用方引去查屏幕布局或挪窗口，而真正的解法是换 focus / type_text。
+    窗口是比显示器更具体的容器，必须先判。
+    """
+    import computer_use.screens as screens
+
+    def must_not_be_reached(p, ds=None):
+        raise AssertionError("窗口范围都没过，不该再去查显示器")
+
+    monkeypatch.setattr(screens, "display_at", must_not_be_reached)
+    coord = FakeCoord()
+    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+
+    r = Resolver()
+    # 文本区边界覆盖整个文档：中心点远在窗口（100..500 × 100..400）之外
+    r.register_coord(
+        42, 7, [("v1", Role.TEXT_AREA, "", Rect(100, 100, 400, 3000), 0.9)]
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        Dispatcher(r).act(42, 7, "v1", "click")
+    assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
+    assert "偏出窗口" in ei.value.message, f"应指向窗口而非屏幕，实际：{ei.value.message}"
+    assert "焦点" in (ei.value.hint or "") or "focus" in (ei.value.hint or "")
     assert coord.points == []
 
 

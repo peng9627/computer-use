@@ -278,13 +278,18 @@ stdin 读循环上的 pool 从不 drain，截图 bitmap 会一路累积。本仓
 ## 6. 复核方式
 
 ```bash
-.venv/bin/python -m pytest -q                      # Windows 实测：673 passed / 6 skipped
-# 本文记录的 macOS 数字（657 passed / 5 skipped）是在补 UIA 滚动之前取得的，
-# 本轮没有 macOS 环境复跑，不再当成现状引用。Windows 的 6 项跳过全是缺 pyobjc
-# 的 macOS 专属用例；两个平台的数字不能互相反推。
-# `drag` 在两个平台都还没有真机证据：Windows 沙箱里 SendInput 被整体禁止
+.venv/bin/python -m pytest -q                      # macOS 实测：687 passed / 8 skipped
+# 8 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例。
+# Windows 侧上一轮实测 673 passed / 6 skipped（6 项跳过全因缺 pyobjc 的 macOS 专属用例）；
+# 两个平台的数字不能互相反推。
+# `drag` 的 macOS 侧已拿到真机证据（文本编辑文本区内选区，回读 AXSelectedText）；
+# Windows 侧仍只有单测：沙箱里 SendInput 被整体禁止
 # （MOVE/LEFTDOWN/LEFTUP 全返回 0 + ERROR_ACCESS_DENIED(5)，SetCursorPos 正常，
 # BlockInput(FALSE) 也返回 5），属环境限制，不能记成功能判定。
+# 另：Windows drag 中间帧曾把像素直接塞进 MOUSEEVENTF_ABSOLUTE 的 dx/dy
+# （该字段空间是 0..65535），轨迹会塌到屏幕左上角；且 ABSOLUTE 单独使用时
+# 只映射主屏，必须同时带 VIRTUALDESK 并按虚拟桌面换算。已修为 _move_input()，
+# 由 tests/test_windows_platform.py 逐帧锁定。
 # 快路径与回退的耗时对照（需要一个可见窗口）
 .venv/bin/python - <<'PY'
 import sys, time; sys.path.insert(0, "src")

@@ -139,6 +139,41 @@ def test_coordinate_problem_reports_aspect_mismatch():
     assert note is not None and "不一致" in note
 
 
+def test_coordinate_problem_rejects_additive_width_padding():
+    """宽向多出一截像素（阴影/边缘被拍进来）必须拦，哪怕比例差没超 5%。
+
+    真机现象（文本编辑窗口）：523pt 宽，CG 直取 1046px，``screencapture -l``
+    交 1106px 且左侧含非透明边缘像素。60/523 = 5.4%，相对阈值能拦；
+    但同一个 60px 落到 1680pt 宽的窗口上只有 1.8%，纯相对阈值就放行了，
+    而它同样让每个像素对应的逻辑距离缩水 1.8%——模型按图给 800px 会偏差 14pt。
+    """
+    for width in (523, 1680):
+        win = WindowInfo(1, 2, "App", "t", Rect(0, 0, width, 1025))
+        cap = capture.Capture(
+            Path("/dev/null"), win,
+            pixel_width=int(width * 2) + 60, pixel_height=2050, scale=(width * 2 + 60) / width,
+        )
+        note = capture.coordinate_problem(cap)
+        assert note is not None and "相差" in note, f"{width}pt 窗口的 60px 补边未被拦下：{note}"
+
+
+def test_coordinate_problem_accepts_rounding_slack():
+    """非整数缩放档位下的舍入误差不能误伤：3360px 宽允许 ~1.7px。"""
+    win = WindowInfo(1, 2, "App", "t", Rect(0, 0, 1600, 1000))
+    cap = capture.Capture(
+        Path("/dev/null"), win, 3360 + 1, 2100, (3360 + 1) / 1600,
+    )
+    assert capture.coordinate_problem(cap) is None
+
+
+def test_verify_scale_large_window_needs_pixel_level_check():
+    """与上一条互补：只靠 5% 相对阈值时这里会被误判为「只是非整数缩放」。"""
+    win = WindowInfo(1, 2, "App", "t", Rect(0, 0, 1680, 1025))
+    cap = capture.Capture(Path("/dev/null"), win, 3360 + 60, 2050, 3420 / 1680)
+    ok, note = capture.verify_scale(cap)
+    assert not ok and "相差" in note
+
+
 # ---------------------------------------------------------------------------
 # capture_window 把判定带进结果对象
 # ---------------------------------------------------------------------------

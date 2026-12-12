@@ -358,9 +358,21 @@ class Dispatcher:
 
         # 3) 坐标通道
         if target.kind == "coord":
-            res = self._coord(
-                target, pid, window_id, action, value, allow_risky, started, verify, quiet
-            )
+            try:
+                res = self._coord(
+                    target, pid, window_id, action, value, allow_risky, started, verify, quiet
+                )
+            except ComputerUseError as e:
+                # 降级链路上的失败必须带上「原本想做的是哪个动作」。
+                # 否则用户对一个 AX 元素发 focus，收到的是「元素 e3 无法通过
+                # AXRaise/AXFocused 置前」——他会去查自己是不是误发了 activate，
+                # 而真正的原因是 focus 的 AX 实现被拒绝。只补降级信息，
+                # 不覆盖原错误码：NOT_QUIET_CAPABLE 仍要让调用方看到。
+                if degrade_note:
+                    raise ComputerUseError(
+                        e.code, f"{e.message}（{degrade_note}）", e.hint
+                    ) from e
+                raise
             # 降级标记必须打在最终结果上：坐标层返回的是全新 ActionResult，
             # 之前打在 AX 中间结果上的 degraded 到这里就丢了。
             res.degraded = degraded_from_ax
@@ -489,6 +501,32 @@ class Dispatcher:
         win = win_mod.get_window(window_id)
         point = target.bounds.center
 
+        # 安全校验二：目标点必须落在窗口内。
+        #
+        # 这一步必须在显示器校验**之前**。真机实测（文本编辑 TextArea，200 行文档）：
+        # 该元素的 AX 边界是整个可滚动文档（y=161 高 2800，窗口只有 388pt），中心点
+        # (470, 1561) 既越出窗口也不在任何显示器上。先查显示器会返回
+        # 「不在任何显示器上……注意副屏 origin 可能为负值」，把调用方引去查屏幕布局，
+        # 而真实原因是「文本区边界覆盖整个文档」。窗口是比显示器更具体的容器：
+        # 窗口整体落在某块屏内时，窗口内的点必然也在屏内，所以换序不会漏掉任何
+        # 真实的屏幕空隙问题——窗口跨屏时点仍在窗口内，随后那一步会照常拦下。
+        if not win.bounds.contains(point, margin=EDGE_MARGIN):
+            hint = "窗口可能被移动或缩放，请重新获取树/截图"
+            if target.role in (Role.TEXT_AREA, Role.TEXT_FIELD):
+                # 文本区的 AX 边界是**整个可滚动文档**（实测文本编辑：y=-156 高 3666，
+                # 远超 418pt 的窗口），中心点落在窗口外是常态。这是语义降级不可用，
+                # 不是窗口移位，必须给出正确指引，否则调用方会反复重取树。
+                hint = (
+                    "文本编辑类元素的 AX 边界覆盖整个文档而非可视区，"
+                    "点击其中心点必然越界。请改用 focus（可聚焦）或 type_text（剪贴板粘贴），"
+                    "它们的坐标会钳制到窗口内"
+                )
+            raise ComputerUseError(
+                ErrorCode.OUT_OF_BOUNDS,
+                f"目标点 ({point.x:.1f}, {point.y:.1f}) 已偏出窗口 {window_id}",
+                hint,
+            )
+
         # 安全校验二之上：目标点必须落在某块真实显示器上。
         # 副屏斜挂时屏幕之间有空隙，落进去的点不会报错但事件会被丢弃。
         from . import screens as screen_mod
@@ -510,23 +548,6 @@ class Dispatcher:
                 f"目标点 ({point.x:.1f}, {point.y:.1f}) 不在任何显示器上：{e.message}",
                 e.hint or "重新枚举窗口与显示器，确认目标窗口没有被拖到屏幕间的空隙里",
             ) from e
-
-        if not win.bounds.contains(point, margin=EDGE_MARGIN):
-            hint = "窗口可能被移动或缩放，请重新获取树/截图"
-            if target.role in (Role.TEXT_AREA, Role.TEXT_FIELD):
-                # 文本区的 AX 边界是**整个可滚动文档**（实测文本编辑：y=-156 高 3666，
-                # 远超 418pt 的窗口），中心点落在窗口外是常态。这是语义降级不可用，
-                # 不是窗口移位，必须给出正确指引，否则调用方会反复重取树。
-                hint = (
-                    "文本编辑类元素的 AX 边界覆盖整个文档而非可视区，"
-                    "点击其中心点必然越界。请改用 focus（可聚焦）或 type_text（剪贴板粘贴），"
-                    "它们的坐标会钳制到窗口内"
-                )
-            raise ComputerUseError(
-                ErrorCode.OUT_OF_BOUNDS,
-                f"目标点 ({point.x:.1f}, {point.y:.1f}) 已偏出窗口 {window_id}",
-                hint,
-            )
 
         # 安全校验三：目标窗口必须是前台窗口
         self._assert_front(window_id)

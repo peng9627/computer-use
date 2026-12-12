@@ -414,6 +414,25 @@ def test_bridge_script_travels_over_stdin_not_command_line(monkeypatch):
     assert base64.b64decode(payload).decode("utf-16-le") == uia_win._PS_SCRIPT
 
 
+def test_range_value_step_guards_nan():
+    """``SmallChange`` 可能是 ``double.NaN``，只判 ``-le 0`` 拦不住。
+
+    PowerShell 里 ``NaN -le 0`` 是 False，NaN 会原样进入加法，``SetValue(NaN)``
+    要么被应用忽略、要么写入乱值，而脚本照样回 ``ok=true``——调用方看到的是
+    「步进成功」但值没动。不支持微调的 RangeValue 控件（滑块、部分进度控件）
+    就会返回 NaN，所以必须显式 ``[double]::IsNaN``。
+
+    这里锁的是脚本正文：那段逻辑跑在 Windows PowerShell 里，离线只能断言
+    防护语句确实存在，且不再出现裸的 ``$step -le 0`` 判据。
+    """
+    script = uia_win._PS_SCRIPT
+    assert script.count("[double]::IsNaN($step)") == 2, "increment / decrement 都要拦 NaN"
+    assert script.count("[double]::IsNaN($step) -or $step -le 0") == 2
+    assert "$step -le 0) { $step = 1 }" in script
+    # 裸判据（没有 IsNaN）会让 NaN 漏过去
+    assert "\n      if ($step -le 0) { $step = 1 }" not in script
+
+
 # ---------------------------------------------------------------------------
 # 2d) ScrollPattern：Windows 上的滚动走语义通道
 # ---------------------------------------------------------------------------

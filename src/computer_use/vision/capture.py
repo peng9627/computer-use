@@ -861,21 +861,63 @@ def _shoot_win(window_id: int, fmt: str, out: Path) -> None:
         )
 
 
+#: 宽向像素数与「高向 scale × 逻辑宽」允许的偏差（像素）。
+#: 这个检查专门拓「加法偏差」：截图包了阴影/边缘时宽度会多出一截，
+#: 而多出的像素数**不随窗口宽增长**——523pt 的窗口多 60px 是 5.4%，
+#: 但 1600pt 的窗口多 60px 只有 1.8%，纯相对阈值就放过它了。
+_SCALE_PIXEL_SLACK = 2.0
+#: 除固定允差外再按图宽留 0.05%：非整数缩放档位下乘积有舍入误差，
+#: 3360px 宽允许 1.7px。两者取大，保证「60px 补边在任何宽度都拦得住」。
+_SCALE_PIXEL_SLACK_FRACTION = 0.0005
+
+
 def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
-    """自检：宽高缩放比是否一致。
+    """自检：宽高缩放比是否自洽，宽向像素数是否与逻辑宽匹配。
 
-    两者不一致说明窗口在截图期间发生尺寸变化，或存在非整数缩放
-    （如外接显示器缩放档位），换算会累积误差。
+    两道判定，拓的是两类不同的失真：
 
-    与 ``geometry_ok`` 分工：这里只判比例是否自洽（窗口尺寸是否在截图期间变了），
-    那里判窗口是否完整落屏。两者都会让 scale 失真，任一失败都不能拿这张图换算。
+    * **比例不一致**：窗口在截图期间改了尺寸，或存在非整数缩放（外接屏缩放档位），
+      换算会累积误差。判据是相对偏差，阈值 5%。
+    * **加法偏差**：截图比窗口多/少了一截像素（``screencapture -l`` 在窗口刚被
+      程序化改过尺寸、阴影状态还没重排完时会包进左侧边缘）。这类偏差**不随窗口
+      宽度增长**：实测文本编辑窗口 523pt 多 60px 是 5.4%（相对阈值能拦），
+      而 1680pt 的窗口多 60px 只有 1.8%（相对阈值放行）。于是图上的
+      ``scale = 像素宽 / 逻辑宽`` 比真实倍率大一点，每个像素对应的逻辑距离都被
+      系统性缩小，原点也跟着偏。所以另加一道**按像素判定**的上限。
+
+    与 ``geometry_ok`` 分工：这里只判比例是否自洽，那里判窗口是否完整落屏。
+    两者都会让 scale 失真，任一失败都不能拿这张图换算。
     """
-    if cap.window.bounds.height <= 0:
-        return False, "窗口高度异常"
+    if cap.window.bounds.height <= 0 or cap.window.bounds.width <= 0:
+        return False, "窗口尺寸异常"
     s_w = cap.scale
     s_h = cap.pixel_height / cap.window.bounds.height
-    if abs(s_w - s_h) / max(s_w, 1e-9) > tolerance:
-        return False, f"宽向 scale={s_w:.3f} 与高向 scale={s_h:.3f} 不一致"
+
+    # 两条判据分开算、一次报全。
+    #
+    # 为什么两条都要：相对阈值（5%）拦的是「比例不一致」，能抓住截图期间窗口被改了
+    # 尺寸这类**乘法**失真；但它对「多出一截固定像素」太松——同一个 60px 补边，
+    # 523pt 的窗口上是 5.4%（拦得住），1680pt 的窗口上只有 1.8%（放行）。
+    # 后者就是真机那次 ``screencapture -l`` 把窗口边缘一起拍进来的情形，
+    # 结果 ``scale`` 偏大、每个像素对应的逻辑距离被系统性缩小。所以补一条
+    # **按像素**的判据，用高向 scale（没被横向补边污染）反推宽度应当多少像素。
+    expected_w = cap.window.bounds.width * s_h
+    slack = max(_SCALE_PIXEL_SLACK, expected_w * _SCALE_PIXEL_SLACK_FRACTION)
+    drift = cap.pixel_width - expected_w
+    drift_bad = abs(drift) > slack
+    aspect_bad = abs(s_w - s_h) / max(s_w, 1e-9) > tolerance
+    if drift_bad or aspect_bad:
+        parts = []
+        if drift_bad:
+            parts.append(
+                f"截图宽度 {cap.pixel_width}px 与窗口逻辑宽 "
+                f"{cap.window.bounds.width:.0f}pt × 倍率 {s_h:.3f} 相差 {drift:+.1f}px"
+                f"（允许 ±{slack:.1f}）"
+            )
+        if aspect_bad:
+            parts.append(f"宽向 scale={s_w:.3f} 与高向 scale={s_h:.3f} 不一致")
+        return False, "；".join(parts) + "，截图包进了窗口阴影/边缘，或截图期间尺寸变了"
+
     if abs(s_w - 1.0) > 1e-3 and abs(s_w - 2.0) > 1e-3:
         return True, f"非整数缩放 {s_w:.3f}，请留意坐标精度"
     return True, f"scale={s_w:.3f}"

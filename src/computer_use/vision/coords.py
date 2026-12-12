@@ -39,6 +39,15 @@ TYPE_CHUNK_GAP_SEC = 0.01
 #: 写入剪贴板后到发 Cmd+V 之间的间隔。太快会粘出上一条内容。
 PASTE_SETTLE_SEC = 0.03
 
+#: 发完 Cmd+V 到还原剪贴板之间的等待。
+#:
+#: 不能是 0。粘贴是异步的：Cmd+V 只是把请求投进目标应用的事件队列，应用随后
+#: 才去读 NSPasteboard。立刻还原会把剪贴板换成旧内容，应用读到的就是**上一条**
+#: 剪贴板数据（更常见的是读到空/旧值），表现是「type_text 返回 ok，文本没进去」，
+#: 而且不报错。真机复现（文本编辑，冷启动进程）：等待 0s 连续 4/4 丢失，
+#: 0.02s 起稳定落地。给到 0.08s 留足余量，代价是每次粘贴多 80ms。
+PASTE_RESTORE_DELAY_SEC = 0.08
+
 
 def _Quartz():
     from .. import platform as plat
@@ -208,6 +217,8 @@ _MOUSEEVENTF_MIDDLEUP = 0x0040
 _MOUSEEVENTF_WHEEL = 0x0800
 _MOUSEEVENTF_HWHEEL = 0x1000
 _MOUSEEVENTF_ABSOLUTE = 0x8000
+#: 与 ``ABSOLUTE`` 合用才把 0..65535 映射到**整个虚拟桌面**，否则只映射主屏
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
 
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
@@ -330,13 +341,20 @@ def _mouse_input(x: float, y: float, flags: int, data: int = 0) -> _INPUT:
 
 
 def _move_input(point: Point) -> _INPUT:
-    # MOUSEEVENTF_ABSOLUTE 的坐标空间是 0..65535（归一化到主屏幕），
-    # 直接用像素值会被当成相对位移，指针随机飞。这里用 SM_CXSCREEN/CYSCREEN
-    # 换算成归一化坐标。
+    # MOUSEEVENTF_ABSOLUTE 的坐标空间是 0..65535（不是像素），且**单独使用时
+    # 只映射主屏**：副屏挂在负 origin 时 x<0 会被夹到 0，指针被拉回主屏边缘。
+    # 所以必须同时带 MOUSEEVENTF_VIRTUALDESK，并按虚拟桌面换算——这样才与
+    # ``_win_move`` 用的 ``SetCursorPos``（虚拟桌面坐标）落在同一个坐标系里。
     user32 = _user32()
-    vx = int(round(point.x * 65535 / max(1, user32.GetSystemMetrics(0))))
-    vy = int(round(point.y * 65535 / max(1, user32.GetSystemMetrics(1))))
-    return _mouse_input(vx, vy, _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE)
+    vx_org = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    vy_org = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    vw = max(1, user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+    vh = max(1, user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+    vx = int(round((point.x - vx_org) * 65535 / vw))
+    vy = int(round((point.y - vy_org) * 65535 / vh))
+    return _mouse_input(
+        vx, vy, _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK
+    )
 
 
 def _win_move(point: Point) -> None:
@@ -396,8 +414,12 @@ def _win_drag(start: Point, end: Point, button: str = "left") -> None:
         t = i / steps
         x = start.x + (end.x - start.x) * t
         y = start.y + (end.y - start.y) * t
-        # 带 MOUSEEVENTF_MOVE 且按键仍处于按下状态 = 拖拽帧
-        _send(_mouse_input(x, y, _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE))
+        # 带 MOUSEEVENTF_MOVE 且按键仍处于按下状态 = 拖拽帧。
+        # 坐标必须走 ``_move_input`` 归一化：``MOUSEEVENTF_ABSOLUTE`` 的坐标空间
+        # 是 0..65535（映射到主屏），直接塞像素值会被当成「屏幕左上角附近」，
+        # 拖拽轨迹会整个塌到角落——而按下/抬起在各自事件里带坐标、不受影响，
+        # 于是表现为「按下了、抬起在终点，中间什么都没拖到」。
+        _send(_move_input(Point(x, y)))
         _user32().SetCursorPos(int(round(x)), int(round(y)))
         time.sleep(DRAG_STEP_GAP_SEC)
 
@@ -724,11 +746,19 @@ def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
 
 
 def _snapshot_pasteboard():
-    """拍一份剪贴板快照，返回可原样写回的条目列表（或 None 表示拿不到）。
+    """拍一份剪贴板快照，返回 ``[(uti, data), ...]``（或 None 表示拿不到）。
 
     为什么不能用 ``pbpaste``：它只读**纯文本**。剪贴板里是图片/文件/富文本时
     返回 0 字节，再拿这 0 字节去 ``pbcopy`` 恢复，就把用户的图片换成一坨空文本了。
-    ``NSPasteboard.pasteboardItems()`` 保留全部 UTI 与数据，才能真正还原。
+
+    为什么不能用 ``NSPasteboardItem.copy()``：``NSPasteboardItem`` **没有
+    ``copyWithZone:``**，调用会抛 ``NSInvalidArgumentException``
+    （``-[NSPasteboardItem copyWithZone:]: unrecognized selector``）。
+    真机上就是这一行让整个快照函数进 except 返回 None，而 ``_restore_pasteboard``
+    对 None 的处理是「什么都不做」——于是每次 ``type_text`` 都把用户的剪贴板
+    永久换成了粘贴的文本（实测：写入哨兵 → type_text → 哨兵消失）。
+
+    改成按 UTI 逐个取 ``dataForType:`` 并深拷贝为 ``bytes``，还原时重建条目。
     """
     try:
         from AppKit import NSPasteboard
@@ -739,8 +769,17 @@ def _snapshot_pasteboard():
         items = pb.pasteboardItems()
         if items is None:
             return []
-        # copy() 让快照脱离实时剪贴板对象，避免后续写入时被清空
-        return [item.copy() for item in items]
+        snap: list[tuple[str, bytes]] = []
+        for item in items:
+            types = item.types()
+            if not types:
+                continue
+            for uti in types:
+                data = item.dataForType_(uti)
+                if data is None:
+                    continue
+                snap.append((str(uti), bytes(data)))
+        return snap
     except Exception:
         return None
 
@@ -754,12 +793,18 @@ def _restore_pasteboard(items) -> None:
     if items is None:
         return
     try:
-        from AppKit import NSPasteboard
+        from AppKit import NSPasteboard, NSPasteboardItem
 
         pb = NSPasteboard.generalPasteboard()
         pb.clearContents()
-        if items:
-            pb.writeObjects_(items)
+        if not items:
+            return
+        # 同一 ``writeObjects_`` 调用里的条目会被视作一个多条目粘贴；
+        # 快照是按 (uti, data) 摊平的，重新装回同一个 item 实例。
+        item = NSPasteboardItem.alloc().init()
+        for uti, data in items:
+            item.setData_forType_(data, uti)
+        pb.writeObjects_([item])
     except Exception:
         pass
 
@@ -790,6 +835,9 @@ def _mac_type_text(text: str) -> None:
         subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
         time.sleep(PASTE_SETTLE_SEC)
         _mac_key_combo(Q, ["v"], flags="cmd")
+        # 必须等目标应用把粘贴请求处理完再还原，否则它读到的是旧剪贴板内容，
+        # 结果是一次「成功但没写进去」——见 PASTE_RESTORE_DELAY_SEC 的说明。
+        time.sleep(PASTE_RESTORE_DELAY_SEC)
     finally:
         _restore_pasteboard(snapshot)
 
@@ -832,9 +880,13 @@ def activate_native(target: Target, allow_click: bool = True) -> None:
         except Exception:
             pass
         try:
-            # AXRaise 不可用时退到「聚焦属性」，仍不产生输入事件
-            AS.AXUIElementSetAttributeValue(native, "AXFocused", True)
-            return
+            # AXRaise 不可用时退到「聚焦属性」，仍不产生输入事件。
+            # 必须检查返回码：AX 的失败绝大多数是**返回值**而不是异常，
+            # 直接 ``return`` 会把一次被明确拒绝的写入报告成「置焦成功」——
+            # 实测文本编辑的 AXHelpTag：AXRaise→-25206、AXFocused→-25205，
+            # 两者都没生效，结果却是 ok=true / detail="AXRaise e3"。
+            if int(AS.AXUIElementSetAttributeValue(native, "AXFocused", True)) == 0:
+                return
         except Exception:
             pass
     if not allow_click:

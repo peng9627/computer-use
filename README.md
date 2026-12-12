@@ -13,27 +13,32 @@
 | 类型 / 权限探测 / 窗口枚举 | ✅ 真机验证；按 pid 定位窗口（桌面背景层与 1px 代理窗口已排除） |
 | 视觉截图 + 坐标换算 | ✅ 真机验证（3360×2050 像素 → scale 2.0，宽高一致；`png` / `jpeg` / `jpg` / `tiff` 四格式的像素尺寸与逻辑尺寸均正确） |
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
-| AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
+| AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms）、`increment`/`decrement`（系统设置「声音」页的输出音量滑块：0.3125→0.4125→0.5125→0.4125，每步 +0.1，边界 0.0~1.0；滑块已在最大值时 `increment` 返回 ok 但值不变） |
 | UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
-| Resolver / Dispatcher / 安全检查 | ✅ Windows 实测 673 passed / 6 skipped（共 679 项；6 项跳过全因缺 pyobjc，即 macOS 专属用例在 Windows 上跑不了）。macOS 侧数字另计且本轮未复跑，不要用 Windows 的数字反推。覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、真机 WPF ScrollPattern（含边界与不可滚判定）、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions`、CDP JS 异常上抛与滚动边界 `AT_EDGE` |
+| Resolver / Dispatcher / 安全检查 | ✅ macOS 实测 687 passed / 8 skipped（8 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧上一轮实测 673 passed / 6 skipped（6 项跳过全因缺 pyobjc，即 macOS 专属用例在 Windows 上跑不了）。覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、真机 WPF ScrollPattern（含边界与不可滚判定）、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions`、CDP JS 异常上抛与滚动边界 `AT_EDGE`、`activate` 的 AX 返回码判定（见下条）、Windows `drag` 中间帧归一化与副屏坐标系、macOS 粘贴还原时序与 `NSPasteboard` 快照重建、`RangeValue` 步长的 `NaN` 防护 |
+| `activate` 的 AX 返回码判定 | ✅ **真机验证 + 单测**：`AXRaise` 与 `AXFocused` 都检查返回码（真机复现：文本编辑的 `AXHelpTag` 上 `AXRaise`→-25206、`AXFocused`→-25205，改造前直接 `return`，把一次完全没生效的置焦报告成 `ok=true / detail="AXRaise e3"`）。成功路径也验过：同应用两个窗口时对旧窗口 `activate`，z-order `[782, 754] → [754, 782]`，前台应用不变 |
 | 树节点 `actions` | ✅ **真机验证**：`get_ui_tree` 返回的节点带支持的动作（AX 由 `AXUIElementCopyActionNames` 映射、UIA 由 Pattern 实测、CDP 按角色 + `focusable`/`disabled`/`readonly` 属性推断），不靠模型猜；`set_value` 额外探 `AXUIElementIsAttributeSettable`（它不是动作名，探测不出来），密码框不探也不报。只在非空时输出，静态文本不占 token |
 | 采集预算（`get_ui_tree`） | ✅ 单测覆盖：`max_nodes` / `max_depth` / `text_limit` 可按调用收紧，不传时默认值等于各通道历史常量（AX 3000/40/不截、UIA 4000/1000），输出与旧版逐字节相同；被裁时带 `truncated_reason` |
 | 工具注解 | ✅ 端到端验证：七个工具全部声明 `ToolAnnotations`，`act` 是唯一的 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree`）标 `readOnlyHint` + `idempotentHint` |
+| `type_text` 剪贴板还原（macOS） | ✅ **真机验证**：四个场景（ASCII / 中文含标点 / emoji / 305 字符长文本）全部落地且读回一致；剪贴板哨兵在调用后仍完整存在。修掉两个缺陷：①`NSPasteboardItem` 没有 `copyWithZone:`，旧代码 `item.copy()` 抛异常使快照恒为 `None`，还原被跳过——每次 `type_text` 都会把用户剪贴板永久换成粘贴文本（实测哨兵消失）；改为按 UTI `dataForType:` 深拷贝 + `setData_forType:` 重建。②`Cmd+V` 后立刻还原会让目标应用读到旧内容，表现为「返回 ok 但一个字没进去」（冷启动进程 4/4 复现）；改为等 `PASTE_RESTORE_DELAY_SEC=0.08` 再还原，复测 3/3 落地 |
 | `type_text` 键盘落点校验（Windows） | ✅ 拒绝侧真机验证 + 放行侧单测：注入前读 UIA `FocusedElement`，焦点 ≠ 目标 / 不在本窗口 / 不是可编辑控件 / 只读一律拒绝，且拒绝发生在注入之前。读不了焦点时只放行「窗口内唯一可编辑控件」。真机（隔离桌面上的 WPF 夹具）实测两个输入框都被拒为 `RISKY_BLOCKED`——该桌面上的夹具拿不到真实键盘焦点（`in_window=false`），这正好是「焦点不在本窗口」这条分支；放行分支只有单测 |
 | 截图几何 fail-closed | ✅ 单测覆盖：`screens.fit_rect` 先判窗口是否完整落在一块显示器内，不完整或比例不自洽时 `screenshot` / 视觉降级**不交出图**，返回 `OUT_OF_BOUNDS` + 恢复指引；`register_points(pixel=true)` 同样拒换算 |
 | AX 动作结果三态 | ✅ 单测覆盖：`SUCCESS` / `REJECTED` / `UNCERTAIN`。超时类错误（`kAXErrorCannotComplete`）归入不确定，**不降级为点击**、不重试，返回「结果不确定，请重新观察」，审计记 `uncertain` |
 | UIA 密码字段与写后回读 | ✅ 单测覆盖：快照读 `IsPassword`，密码控件不读值（输出 `password: true`）、不报 `set_value`、写入口直接拒；`set_value` 写完回读精确比对，不一致报 `VALUE_NOT_APPLIED` 且只重读不重写 |
+| `RangeValue` 步进 `NaN` 防护 | ✅ 单测锁定（脚本层面）：不支持微调的控件返回 `SmallChange = double.NaN`，而 PowerShell 里 `NaN -le 0` 为 `False`，旧判据会把 `NaN` 带进加法、`SetValue(NaN)`，却仍回 `ok=true`。现改为 `[double]::IsNaN($step) -or $step -le 0`。**真机未验**（macOS 上跑不了 UIA，脚本见 `scripts/windows_uia_selftest.py`） |
 | MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
 | CDP 浏览器通道 | ✅ **真机验证**：example.com 37 节点，`c0` DOM 点击成功跳转 iana.org；`focus` 与 `click` 已分离；节点带 `actions`（按角色 + 属性推断，已验 press 真触发监听器、`type_text` 真改 value）；`c*` 句柄绑定 `target_id` 并 30s 过期 |
 | CDP 指针动作（`right_click` / `double_click` / `scroll`） | ✅ **真机验证**（headless Chrome + 自带事件记录页面）：右键得到 `[contextmenu, detail=0, button=2]` 且不混入普通 `click`；双击得到 `[click detail=1, click detail=2, dblclick detail=2]`；`scroll down:3` 使 `scrollY` 0→1932；容器内滚动作用在 `overflow:auto` 祖先上（`pane.scrollTop` 0→192）而窗口不动；滚到上下边界都报 `AT_EDGE`（容器 0→0 / 1380→1380） |
 | AXObserver 增量等待（`wait_change`） | ✅ **真机验证**：Chrome 窗口 resize → `AXWindowResized`（`registered=6`, 13ms 返回） |
-| 坐标注入动作面 | ✅ **真机验证**：`click` / `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / `type_text` / `key_press`（多修饰键）；中键与三击用 CGEventTap 被动监听验过 `clickCount` 递到 3、`buttonNumber == 2` |
+| 坐标注入动作面 | ✅ **真机验证**：`click` / `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / `type_text` / `key_press`（多修饰键）；中键与三击用 CGEventTap 被动监听验过 `clickCount` 递到 3、`buttonNumber == 2`。`drag` 已补 macOS 真机证据（文本编辑文档内选中一段文本，源码 305ms，`drag (470.0, 269.0) -> (290.0, 111.0)`；起点可控性另验：`register_points` 登记 `(187,173)` 后 `drag` 起点即该点，回读 `AXSelectedText` 非空）；Windows 侧待真机验，但走查中发现并修掉了中间帧未归一化的缺陷（见下条） |
+| Windows `drag` 中间帧坐标 | ✅ **走查发现 + 单测锁定**：拖拽中间帧原先把像素值直接塞进 `MOUSEEVENTF_ABSOLUTE` 的 `dx`/`dy`，而该字段空间是 0..65535——15 帧轨迹全部塌到屏幕左上角，按下/抬起各自带坐标不受影响，宿主侧表现是「按下了、抬起了、什么都没拖到」且不报错。另 `ABSOLUTE` 单独使用时只映射主屏，与 `SetCursorPos` 的虚拟桌面坐标混用会把副屏起点搬到主屏边缘。现改为统一走 `_move_input()`（`ABSOLUTE | VIRTUALDESK` + 按虚拟桌面换算）；用例逐帧断言范围与首/末帧位置，并覆盖负 origin 副屏 |
 | UIA 语义滚动（`scroll` → `ScrollPattern`） | ✅ **真机验证**（WPF 夹具，可滚 `ScrollViewer` 内 60 行文本）：`down:1` 0%→1.10%、`down:3` 1.10%→10.68%、`up:1` 10.68%→9.59%，全程前台窗口未变；滚到边界报 `AT_EDGE`。`actions` 只在控件**自报可滚**时才给 `scroll`——静态容器同样暴露 `ScrollPattern` 但 `VerticallyScrollable=false` |
 | 动作后界面变化校验（`verify=true`） | ✅ **真机验证**：打字 `0.00477`、放大一档 `0.01302`、静帧 `0.0`、点偏 `0.0`；AX 语义动作同样生效 |
 | 危险动作清单可配置 | ✅ 真机验证：`~/.config/computer-use/risky.json` 的 `words` / `allow` 均生效，`sender` 不误伤 |
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
+| 截图几何自检 | ✅ **真机发现 + 修复**：`screencapture -l` 在窗口刚改过尺寸时会把边缘一起拍进来（文本编辑 523pt：CG 直取 1046px，子进程 1106px），`scale` 被算成 2.115。原 `verify_scale` 只有 5% 相对阈值，在 1680pt 窗口上 60px 补边只造成 1.8% 偏差、会被当「非整数缩放」放行。现补一道**按像素**判据（`|像素宽 − 高向 scale × 逻辑宽| ≤ max(2px, 0.05%)`），两条一起报 |
 | 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
 | 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
 | 动作审计日志 | ✅ 默认落在平台缓存目录：macOS `~/Library/Caches/computer-use/audit.jsonl`、Windows `%LOCALAPPDATA%\computer-use\audit.jsonl`（`COMPUTER_USE_HOME` 可整体覆盖）；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
@@ -200,6 +205,40 @@ scale 自检:  通过（宽向与高向一致）
 ```
 
 ```text
+坐标注入 / 拖拽与置前（2026-12-12，文本编辑 pid 1901）
+
+drag（TextArea e1，窗口 754，前台）
+  value="290.0,111.0" → ok, channel=vision, 305ms
+  detail="drag (470.0, 269.0) -> (290.0, 111.0)"
+  回读 AXSelectedText：从 '' → 非空（跨 2 行，约 90 字符）
+  → 确实是一次拖拽选区，不是单击
+  越界三条均拒绝：终点 (2000,300) → OUT_OF_BOUNDS（不在显示器上）
+                  终点 (470,20)   → OUT_OF_BOUNDS（偏出窗口 754）
+                  value="470"     → ACTION_UNSUPPORTED（格式无效）
+
+activate 成功路径（同应用两个文本编辑窗口，782 在前 / 754 在后）
+  act(e0,'activate') → ok, 13.1ms, detail="AXRaise e0"
+  z-order [782, 754] → [754, 782]   → AXRaise 真的置前了
+  前台应用全程不变（仍为文本编辑），符合「不切前台」的设计
+
+activate 失败路径（文本编辑的 AXHelpTag，实测 AXRaise→-25206 / AXFocused→-25205）
+  改造前：ok=true, detail="AXRaise e3"   ← 什么都没发生却报成功（已修）
+  改造后：NOT_QUIET_CAPABLE
+          元素 e3 无法通过 AXRaise/AXFocused 置前，安静模式下不允许退化为鼠标点击
+          （AX focus 失败，已降级为 activate（元素 e3））
+
+AX 语义 increment / decrement（系统设置 pid 17396，声音页）
+  输出音量滑块 AXMinValue=0.0 AXMaxValue=1.0
+  0.3125 → increment → 0.4125 → increment → 0.5125 → decrement → 0.4125
+  每次 4~20ms，channel=ax，degraded=false
+  边界滑块（值已 1.0）上 increment 同样返回 ok 但值不变 —— 宿主侧无变化，不是工具说谎
+
+AX 语义 set_value（同一个滑块）
+  act(e130,'set_value',value='0.75') → uncertain=true，值仍 0.4125
+  → 滑块不接 AXValue 赋值；与「写后回读」一致：不重试，如实报不确定
+```
+
+```text
 AX 采集（2026-12-11，按窗口，已做噪声裁剪）
 文本编辑 / config.toml   5 节点    ~130ms   （滚动条+标题栏幽灵按钮已剔除）
 备忘录   / 备忘录        100 节点  ~215ms
@@ -363,6 +402,15 @@ act("e12", "key_press", value="cmd++=")        # 字面加号：连续 ++ 之间
 拖拽的语义是「从 A 拉到 B」，相对量会随元素尺寸变化指向意外位置，且无法用 bounds 校验。
 **起点与终点都要过窗口与屏幕校验**——只校验起点时，一次「从窗口内拖到屏外空隙」的操作
 会静默丢掉后半段轨迹，结果是元素被拖到半路就松开且不报错。
+
+**起点固定为元素中心**：`drag` 只有终点可从 `value` 指定，起点取 `target.bounds.center`。
+对 `e*` 语义元素来说这一步没法绕开——AX 边界由控件自己决定，文本区的边界是整个可滚动文档，
+中心点落在窗口外会先被越界检查拦下。需要精确控制起点时，先用 `register_points` 把起点登记成
+`v*`（`bounds` 只有你给的那一小块），再对 `v*` 发 `drag`。macOS 真机已验证这条路径：
+登记 `(187, 173)` 后 `drag value="427,173"`，回读 `AXSelectedText` 得到
+`"lpha beta gamma delta epsilon zeta"`（文本 `alpha beta gamma delta epsilon zeta`，
+即从第 2 个字符起向右选中 29 字符），而同一元素直接用 `e1` 发 `drag` 时起点被投影到
+`(438.5, 330.5)`——文本区下方空白处，拖完选区为空。
 
 这组动作对 **AX 元素（`e*`）同样可用**，不必先登记成视觉点：拿到 `e12` 后直接
 `act("e12", "click")` 会把它投影成坐标目标再注入。典型场景是某个控件 `AXPress` 无响应
@@ -534,7 +582,7 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 
 ## 已知限制
 
-- `type_text` 走剪贴板粘贴（`pbcopy` + Cmd+V），会短暂占用剪贴板，结束后恢复；中文/emoji 只能走这条路
+- `type_text` 走剪贴板粘贴（`pbcopy` + Cmd+V），会短暂占用剪贴板，结束后按快照原位还原（含图片/文件/富文本，按 UTI 逐项存取）；中文/emoji 只能走这条路。发完 `Cmd+V` 后要等 80ms 再还原，否则目标应用会读到旧剪贴板内容、表现为「返回成功但没写进去」
 - Windows 上的 `type_text` 是 SendInput Unicode 事件流，落点是当前焦点控件。注入前会校验 UIA 焦点，
   不匹配就报 `RISKY_BLOCKED` / `ACTION_UNSUPPORTED` / `UNRESOLVABLE`（`quiet=false` 不放行这类拒绝）；
   焦点查不出来时只放行「窗口内唯一可编辑控件」，多个可编辑控件一律拒绝。macOS 侧暂未加这条校验
@@ -575,8 +623,10 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - `verify` 的 48×48 粒度抓不住逐行文字级的小改动（见上文「校验粒度有上限」）
 - `sips` 采样对受保护内容（视频/DRM）可能挂住，硬超时 8s，超时按 `unknown` 上报
 - 多屏只在单屏真机上验证过；负 origin 与混合 scale 仅单测覆盖
+- `screencapture -l` 在窗口刚被程序化改过尺寸、阴影状态还没重排完时会把窗口边缘一起拍进来（像素宽多出一截、高不变）。这会让 `scale` 算大、坐标系统性偏移。`verify_scale` 已补按像素的宽度判据拦住它（报 `OUT_OF_BOUNDS`，不返图），但**不会自动重试**——调用方重取一次窗口/等窗口重排完再截就能拿到干净的图
 - 坐标通道的滚动只验证过浏览器长页面与原生可滚视图，未覆盖触控板式惯性动画会反向回弹的应用
-- `drag` 目前仍只有单测覆盖，两侧都没拿到真机证据：macOS 侧未做；Windows 沙箱里 `SendInput` 被整体禁止（`MOVE`/`LEFTDOWN`/`LEFTUP` 全部返回 `0` + `ERROR_ACCESS_DENIED(5)`，而 `SetCursorPos` 正常，`BlockInput(FALSE)` 也返回 5 解不开），且夹具窗口只能建在隔离桌面 `exebox-*` 而注入只投递到 `Default`。这属于环境限制，不是功能判定——已在 Windows 上专门排查过一轮（沙箱完整性为 High、会话为 1、`SetThreadDesktop` 可切到 `Default`、光标可移动，唯独 `SendInput` 一律被拒），换个能注入的桌面再验
+- `drag` 的**起点固定为 `target.bounds.center`**，只有终点能从 `value` 指定。起点要精确控制就先 `register_points` 登记成 `v*`（`bounds` 由你给的那一小块决定）再对 `v*` 发 `drag`：macOS 真机已验证（登记 `(187,173)` 后 `drag value="427,173"`，回读 `AXSelectedText` 得 `"lpha beta gamma delta epsilon zeta"`），直接对文本区 `e*` 发 `drag` 则起点被投影到元素中心、落在文本下方空白、选区为空
+- `drag` 已拿到 macOS 真机证据（文本编辑文本区内选区，回读 `AXSelectedText` 确认真实拖拽）；Windows 侧仍待真机验：沙箱里 `SendInput` 被整体禁止（`MOVE`/`LEFTDOWN`/`LEFTUP` 全部返回 `0` + `ERROR_ACCESS_DENIED(5)`，而 `SetCursorPos` 正常，`BlockInput(FALSE)` 也返回 5 解不开），且夹具窗口只能建在隔离桌面 `exebox-*` 而注入只投递到 `Default`。这属于环境限制，不是功能判定——已在 Windows 上专门排查过一轮（沙箱完整性为 High、会话为 1、`SetThreadDesktop` 可切到 `Default`、光标可移动，唯独 `SendInput` 一律被拒），换个能注入的桌面再验。走查中另发现并修掉了一个不依赖环境就能确认的缺陷：拖拽中间帧把像素值直接塞进 `MOUSEEVENTF_ABSOLUTE` 的 `dx`/`dy`，而该字段的空间是 0..65535，轨迹会整个塌到屏幕左上角（已改为 `_move_input()` 归一化，单测逐帧断言）
 - UIA 每次动作都要重起一次 PowerShell 桥接进程（冷启动 200~400ms）：`AutomationElement` 是 COM 对象，无法跨进程持有，这不是可优化点
 - 树采集预算只在**输出侧**生效：收紧 `max_nodes` / `max_depth` 不会减少 IPC 次数，省的是返回体积与上下文 token，不是采集时间（要省时间请用 `query` 或窄化 `window_id`）
 - `text_limit` 默认不截断（AX 侧）；UIA 侧默认 1000 字符且有上限，两条通道的默认值不同是因为各自的历史行为不同，改了任何一个都会让老调用方的输出突变

@@ -291,6 +291,80 @@ def test_activate_native_clicks_when_allowed(monkeypatch):
     assert clicked == [Point(120, 110)]
 
 
+class _FakeAS:
+    """只回放预设返回码的 ApplicationServices 替身。
+
+    AX 的失败以**返回值**形式给出（``-25206 ActionUnsupported`` /
+    ``-25205 AttributeUnsupported``），pyobjc 不会抛异常。真机上正是这一点让
+    ``activate_native`` 把被拒绝的置焦当成成功返回。
+    """
+
+    def __init__(self, raise_code: int, focus_code: int) -> None:
+        self.raise_code = raise_code
+        self.focus_code = focus_code
+        self.focus_calls = 0
+
+    def AXUIElementPerformAction(self, el, name):  # noqa: N802 - 与系统 API 同名
+        return self.raise_code
+
+    def AXUIElementSetAttributeValue(self, el, name, value):  # noqa: N802
+        if name == "AXFocused":
+            self.focus_calls += 1
+            return self.focus_code
+        return 0
+
+
+def test_activate_refuses_when_ax_rejects_both_paths(monkeypatch):
+    """AXRaise 与 AXFocused 都被明确拒绝时，安静模式必须如实报错。
+
+    真机复现：文本编辑 AXHelpTag：AXRaise→-25206、AXFocused→-25205，
+    两条路都没生效，改造前返回 ok=true / detail="AXRaise e3"。
+    """
+    from computer_use.vision import coords as C
+
+    fake = _FakeAS(raise_code=-25206, focus_code=-25205)
+    monkeypatch.setattr(C, "_AppServices", lambda: fake)
+    clicked = []
+    monkeypatch.setattr(C, "click", lambda p, **kw: clicked.append(p))
+
+    t = Target(kind="coord", element_id="e3", role=Role.UNKNOWN, label="",
+               bounds=Rect(100, 100, 40, 20), channel="vision", native=object())
+    with pytest.raises(ComputerUseError) as ei:
+        C.activate_native(t, allow_click=False)
+    assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
+    assert fake.focus_calls == 1, "AXFocused 回退必须真的尝试过"
+    assert clicked == [], "安静模式下不许退化成点击"
+
+
+def test_activate_falls_back_to_focus_when_raise_rejected(monkeypatch):
+    """AXRaise 被拒但 AXFocused 写入成功：这条回退必须仍然成立。"""
+    from computer_use.vision import coords as C
+
+    fake = _FakeAS(raise_code=-25206, focus_code=0)
+    monkeypatch.setattr(C, "_AppServices", lambda: fake)
+    monkeypatch.setattr(C, "click", lambda p, **kw: pytest.fail("不该点击"))
+
+    t = Target(kind="coord", element_id="e1", role=Role.TEXT_AREA, label="",
+               bounds=Rect(100, 100, 40, 20), channel="vision", native=object())
+    C.activate_native(t, allow_click=False)  # 不抛异常即通过
+    assert fake.focus_calls == 1
+
+
+def test_activate_clicks_when_quiet_false_even_if_ax_rejects(monkeypatch):
+    """quiet=false 时降级到点击是允许的，但必须真的点，不能报告成 AXRaise 成功。"""
+    from computer_use.vision import coords as C
+
+    fake = _FakeAS(raise_code=-25206, focus_code=-25205)
+    monkeypatch.setattr(C, "_AppServices", lambda: fake)
+    clicked = []
+    monkeypatch.setattr(C, "click", lambda p, **kw: clicked.append(p))
+
+    t = Target(kind="coord", element_id="e3", role=Role.UNKNOWN, label="",
+               bounds=Rect(100, 100, 40, 20), channel="vision", native=object())
+    C.activate_native(t, allow_click=True)
+    assert clicked == [Point(120, 110)]
+
+
 # --------------------------------------------------------------------------
 # AX 失败后的降级：不许静默变成需要前台的动作
 # --------------------------------------------------------------------------
@@ -372,3 +446,33 @@ def test_ax_failure_on_already_front_window_is_allowed(env, monkeypatch, ax_brok
     res = _run(_ax_target(), "press")
     assert res.ok and res.degraded is True
     assert env["coord"] == [("click", Point(140, 120))]
+
+
+def test_degrade_chain_failure_keeps_original_action_name(env, monkeypatch, ax_broken):
+    """降级落点本身失败时，错误消息必须说明这是 focus 降级来的。
+
+    真机复现：对 AX focus 被拒的元素发 focus，降级为 activate，而 activate 的
+    AXRaise / AXFocused 也被拒（AXHelpTag：-25206 / -25205）。改造前消息是
+    「元素 e3 无法通过 AXRaise/AXFocused 置前」——没提 focus，调用方会怀疑
+    自己误发了 activate。
+    """
+    from computer_use.vision import coords as coords_mod
+
+    seen = {}
+
+    def failing_execute(target, action, value, point, allow_click_fallback=True):
+        seen["action"] = action
+        raise ComputerUseError(
+            ErrorCode.NOT_QUIET_CAPABLE,
+            "元素 e0 无法通过 AXRaise/AXFocused 置前，安静模式下不允许退化为鼠标点击",
+        )
+
+    monkeypatch.setattr(coords_mod, "execute", failing_execute)
+    monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
+
+    with pytest.raises(ComputerUseError) as ei:
+        _run(_ax_target(), "focus")
+    assert seen["action"] == "activate", "降级落点应该是 activate"
+    assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE, "原错误码不能被降级说明覆盖"
+    assert "focus" in ei.value.message, f"必须保留原动作名，实际：{ei.value.message}"
+    assert "activate" in ei.value.message, "也要说明降级落点"

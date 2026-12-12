@@ -146,6 +146,73 @@ def test_capture_dispatches_to_printwindow(on_windows, tmp_path):
     assert seen == [(4321, "png")]
 
 
+def test_shoot_win_bitmap_size_equals_window_rect(on_windows, tmp_path, monkeypatch):
+    """``_shoot_win`` 的位图尺寸必须与 ``_window_rect`` 完全一致。
+
+    这不是形式检查：``verify_scale`` 的按像素判据要求
+    ``pixel_width == bounds.width × s_h``。Windows 上两者都出自
+    ``_window_rect(hwnd)``（优先 ``DWMWA_EXTENDED_FRAME_BOUNDS``）才恒成立。
+
+    一旦有人把截图改成 ``GetWindowRect``（会把阴影算进去、四周各多 7~8px）
+    而枚举仍用 DWM 边界，drift 就是每边 7~8px，新判据会把**每张** Windows 截图
+    都判成「包进了阴影」；反过来，若为了兼容而放宽判据，macOS 那次真实的
+    宽度补边又会漏网。两头都错，所以这条不变量要钉住。
+    """
+    import ctypes
+    import types
+
+    rect = Rect(120.0, 80.0, 40.0, 30.0)
+    monkeypatch.setattr(win_mod, "_window_rect", lambda hwnd: rect)
+    monkeypatch.setattr(win_mod, "_ensure_dpi_aware", lambda: None)
+
+    class _Fn:
+        """可调用且允许挂 ``argtypes``/``restype`` 的 win32 函数替身。"""
+
+        def __init__(self, fn):
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *a):
+            return self._fn(*a)
+
+    def _get_dibits(dc, bitmap, start, lines, buf, info, usage):
+        ctypes.memset(buf, 0x80, 40 * 30 * 4)
+        return 30
+
+    user32 = types.SimpleNamespace(
+        GetWindowDC=_Fn(lambda h: 1),
+        ReleaseDC=_Fn(lambda h, dc: 1),
+        GetDC=_Fn(lambda h: 1),
+        PrintWindow=_Fn(lambda h, dc, flag: 1),
+    )
+    gdi32 = types.SimpleNamespace(
+        CreateCompatibleDC=_Fn(lambda dc: 2),
+        CreateCompatibleBitmap=_Fn(lambda dc, w, h: 3),
+        SelectObject=_Fn(lambda dc, obj: 4),
+        DeleteObject=_Fn(lambda obj: 1),
+        DeleteDC=_Fn(lambda dc: 1),
+        GetDIBits=_Fn(_get_dibits),
+    )
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(user32=user32, gdi32=gdi32), raising=False
+    )
+
+    out = tmp_path / "win.png"
+    capture._shoot_win(1234, "png", out)
+    assert capture._image_size(out) == (40, 30)
+
+    # 与 capture_window 同一条构造路径：scale 由输出宽反推
+    cap = capture.Capture(
+        path=out,
+        window=WIN.__class__(1234, 88, "app", "t", rect),
+        pixel_width=40,
+        pixel_height=30,
+        scale=40 / rect.width,
+    )
+    assert capture.coordinate_problem(cap) is None
+
+
 def test_activate_without_click_is_rejected(on_windows):
     """Windows 没有 AXRaise 的等价物：静默置焦做不到，必须直接拒绝。"""
     monkeypatch = on_windows
@@ -162,6 +229,79 @@ def test_window_enum_dispatches_to_user32(on_windows):
     monkeypatch.setattr(win_mod, "_list_windows_user32", lambda off: [WIN])
     monkeypatch.setattr(win_mod, "_list_windows_cg", lambda off: pytest.fail("不该走 CGWindowList"))
     assert win_mod.list_windows() == [WIN]
+
+
+def test_drag_frames_use_normalized_absolute_coords(on_windows, monkeypatch):
+    """Windows 拖拽的中间帧必须是 0..65535 的归一化坐标，且带 VIRTUALDESK。
+
+    ``MOUSEEVENTF_ABSOLUTE`` 的坐标空间是 0..65535，不是像素；且**单独使用时
+    只映射主屏**，副屏挂在负 origin 时负坐标会被夹到 0。早期实现两错兼具：
+    像素值直接塞进 ``dx``/``dy``、且不带 ``VIRTUALDESK``，于是中间 15 帧全塌到
+    主屏左上角附近——按下/抬起各自带坐标不受影响，宿主侧表现是「按下了、
+    抬起了，但什么都没拖到」，且不报任何错。
+    """
+    monkeypatch = on_windows
+    monkeypatch.setattr(coords.time, "sleep", lambda s: None)
+    monkeypatch.setattr(coords, "_win_move", lambda p: None)
+    sent: list = []
+    monkeypatch.setattr(coords, "_send", lambda *inputs: sent.extend(inputs))
+
+    class _User32:
+        def GetSystemMetrics(self, idx):  # noqa: N802 - 与 Win32 同名
+            # 主屏 1920×1080，虚拟桌面 = 主屏（origin 0,0）
+            return {0: 1920, 1: 1080, 76: 0, 77: 0, 78: 1920, 79: 1080}[idx]
+
+        def SetCursorPos(self, x, y):  # noqa: N802
+            return 1
+
+    monkeypatch.setattr(coords, "_user32", lambda: _User32())
+
+    start, end = Point(10, 20), Point(1910, 1060)
+    coords._win_drag(start, end)
+
+    moves = [
+        e.u.mi for e in sent
+        if int(e.u.mi.dwFlags) & coords._MOUSEEVENTF_MOVE
+        and not int(e.u.mi.dwFlags) & coords._MOUSEEVENTF_LEFTDOWN
+    ]
+    assert len(moves) == coords.DRAG_STEPS
+    for mi in moves:
+        assert int(mi.dwFlags) & coords._MOUSEEVENTF_VIRTUALDESK, (
+            "ABSOLUTE 必须同时带 VIRTUALDESK，否则只映射主屏"
+        )
+        assert 0 <= mi.dx <= 65535 and 0 <= mi.dy <= 65535, (
+            f"绝对移动的坐标越界：({mi.dx}, {mi.dy})"
+        )
+    # 首帧不是起点（原地不动会被判成 click），末帧必须落在终点；都按归一化换算
+    sx = start.x + (end.x - start.x) / coords.DRAG_STEPS
+    assert abs(moves[0].dx - sx * 65535 / 1920) <= 2
+    assert abs(moves[-1].dx - end.x * 65535 / 1920) <= 2
+    assert moves[0].dx < moves[-1].dx
+
+
+def test_absolute_move_maps_negative_origin_second_display(on_windows, monkeypatch):
+    """副屏挂在主屏左侧（origin=-1920）时，负坐标不能被夹到 0。
+
+    这是 ``VIRTUALDESK`` 存在的唯一理由：不带它时 ``MOUSEEVENTF_ABSOLUTE``
+    只认识主屏，而 ``_win_move`` 用的是虚拟桌面坐标的 ``SetCursorPos``——
+    两个坐标系一混，副屏上的拖拽起点会被搬到主屏左边缘。
+    """
+    monkeypatch = on_windows
+
+    class _User32:
+        def GetSystemMetrics(self, idx):  # noqa: N802
+            # 虚拟桌面 x∈[-1920, 1920)，y∈[0, 1080)
+            return {0: 1920, 1: 1080, 76: -1920, 77: 0, 78: 3840, 79: 1080}[idx]
+
+    monkeypatch.setattr(coords, "_user32", lambda: _User32())
+    mi = coords._move_input(Point(-960, 540)).u.mi
+    assert int(mi.dwFlags) & coords._MOUSEEVENTF_VIRTUALDESK
+    assert abs(mi.dx - 16384) <= 2, f"副屏中心应算成 1/4 处的 0..65535 值，实际 {mi.dx}"
+    assert abs(mi.dy - 32768) <= 2
+
+    # 主屏上的点换算不变（origin 不是 0 时旧实现会整个偏掉）
+    mi2 = coords._move_input(Point(0, 0)).u.mi
+    assert abs(mi2.dx - 32768) <= 2 and abs(mi2.dy - 0) <= 2
 
 
 # ---------------------------------------------------------------------------

@@ -314,7 +314,11 @@ flowchart LR
 1. **Retina 缩放**：截图是物理像素，事件是逻辑坐标。scale 由截图实际宽度反推，**不得假设固定 2.0**（外接屏缩放档位会产生 1.5 等非整数倍率）
 2. **多屏与负坐标**：副屏原点可能为负，窗口 bounds 必须实时取自 `CGWindowListCopyWindowInfo`
 
-实现中 `Capture.pixel_to_logical()` 封装换算，`verify_scale()` 校验宽向与高向 scale 是否一致（不一致说明截图期间窗口尺寸变了）。
+实现中 `Capture.pixel_to_logical()` 封装换算，`verify_scale()` 验证两件事：宽向与高向 scale 是否一致（不一致说明截图期间窗口尺寸变了），以及**宽向像素数是否等于高向 scale × 逻辑宽**（容差 ±2px）。
+
+第二条是 2026-12-12 真机发现后补上的：`screencapture -l` 在窗口刚被程序化改过尺寸、阴影状态还没重排完时会把窗口边缘一起拍进来，表现为像素宽多出一截而高不变。实测文本编辑窗口 523pt：CG 直取 1046px，子进程 1106px（左 60 列含非透明边缘像素）。`scale = 1106/523 = 2.115`，图上每个像素对应的逻辑距离缩水 5.4%、原点右移 30pt。纯相对阈值（5%）能拦住这个例子，但它对宽窗口太松：同一个 60px 补边落到 1680pt 的窗口上只有 1.8%，会被当成「非整数缩放」放行。加法偏差不随窗口宽增长，所以必须**按像素**判，不能用相对阈值兜。
+
+两条判据都失败时一次报全：`截图宽度 1106px 与窗口逻辑宽 523pt × 倍率 2.000 相差 +60.0px（允许 ±2.0）；宽向 scale=2.115 与高向 scale=2.000 不一致`。这样调用方既知道宽度不对，也知道比例不对。
 
 **几何硬约束（fail-closed）**：比例自洽还不够——窗口只有一部分在屏内时，截出来的是屏内那部分，
 而 scale 仍按完整逻辑宽算，整张图的坐标被系统性放错比例，且偏移量随离屏距离线性增长。
@@ -372,7 +376,7 @@ flowchart LR
 | 情况 | 判据 | 结果 |
 |---|---|---|
 | AX 语义动作（press/set_value/focus/increment/decrement） | 走 IPC，不投事件 | 放行 |
-| `activate`（AXRaise） | 只在本应用内提窗口，不切前台应用 | 放行 |
+| `activate`（AXRaise） | 只在本应用内提窗口，不切前台应用 | 放行（但 AXRaise/AXFocused 的**返回码必须检查**：真机 `AXHelpTag` 两者全拒却曾报 ok） |
 | CDP 动作 | 浏览器进程内跑 JS | 放行 |
 | `click`/`right_click`/`middle_click`/`double_click`/`triple_click`/`scroll`/`drag`/`type_text`/`key_press`，目标已是前台 | 不改变前台 | 放行 |
 | 同上，目标在别的应用 | 必须切台 | `NOT_QUIET_CAPABLE` |
@@ -671,8 +675,28 @@ flowchart TD
 拖拽（`drag`）的三条约束，每一条都对应一种「返回 ok 但什么都没发生」：
 
 1. **按下后必须先小幅移动**再走大位移。原地按住不动直接跳终点，Finder 与部分 AppKit 控件会判成 click
-2. **中间帧用 `kCGEventLeftMouseDragged`，不能用 `MouseMoved`**。后者不带按键状态，宿主不会进入拖拽循环
+2. **拖拽帧必须用带按键状态的移动**。macOS 用 `kCGEventLeftMouseDragged`，不能用 `MouseMoved`（不带按键状态，宿主不进入拖拽循环）。Windows 用 `MOUSEEVENTF_MOVE`（按键仍按下），且 `MOUSEEVENTF_ABSOLUTE` 的坐标空间是 0..65535 而**不是像素**：直接塞像素会把整条轨迹塌到屏幕左上角；且它单独使用时只映射主屏，必须同时带 `MOUSEEVENTF_VIRTUALDESK` 并按虚拟桌面换算，才能与 `_win_move` 的 `SetCursorPos` 同系（2026-12-12 走查发现并修正）
 3. **抬起用终点坐标**。用按下点抬起会让应用算出一条回退轨迹，结果「拖了又弹回原处」
+
+macOS 真机验证（文本编辑文档内，`TextArea` 中心 → 左移 180pt）：返回值 `ok`，305ms，
+`detail="drag (470.0, 269.0) -> (290.0, 111.0)"`，回读 `AXSelectedText` 从 `''` 变成跨两行的
+一段文本——证明宿主进入的是拖拽选区而非单击。（注：`injected_point` 是**起点**，detail 里的第二个
+坐标才是终点；`TextArea` 的 AX bounds 覆盖整篇文档，起点会被钳制到与窗口交集内。）
+
+**起点是元素中心，不是调用方给的坐标**——这是 `drag` 的第四条隐性约束，也是唯一一条
+**该用 `v*` 而非 `e*`** 的场景。AX 边界由控件自己决定：文本区的 bounds 是整篇文档，
+元素中心落在文本可视区之外的空白处，此时拖拽轨迹整段落在没有文字的位置，
+返回值仍然是 `ok`，但选区为空。真机对比（同一 `TextArea`，文本
+`alpha beta gamma delta epsilon zeta`）：
+
+| 目标句柄 | 起点 | 回读 `AXSelectedText` |
+|---|---|---|
+| `e1`（AX 元素） | 元素中心 `(438.5, 330.5)` | `''` |
+| `v0`（`register_points` 登记 `(187, 173)`） | 登记矩形中心 | `"lpha beta gamma delta epsilon zeta"` |
+
+所以在设计上 `drag` 不接受起点参数是对的（起点的语义归属是「目标元素」，由 bounds 决定），
+但 README 必须给出「要精确控制起点就先用 `register_points` 降级成 `v*`」这条路，
+否则调用方会误以为 `drag` 根本选不中文本。
 
 ### 文本输入的特例
 
@@ -688,7 +712,20 @@ flowchart TD
 
 还原**不能用 `pbpaste`**：它只读纯文本，剪贴板里是图片/文件/富文本时返回 0 字节，
 再拿这 0 字节 `pbcopy` 回去，就把用户的图片换成一坨空文本——静默的数据丢失。
-正确做法是 `NSPasteboard.pasteboardItems()` + `item.copy()` 保留全部 UTI 与数据；
+
+正确做法是 `NSPasteboard.pasteboardItems()`，但**不能**照文档写 `item.copy()`：
+`NSPasteboardItem` 没有 `copyWithZone:`，真机上调它会抛 `NSInvalidArgumentException`
+（`-[NSPasteboardItem copyWithZone:]: unrecognized selector`），整个快照函数进 except
+返回 `None`，而还原对 `None` 的处理是「什么都不做」——于是每次 `type_text` 都把用户的
+剪贴板永久换成了粘贴的文本。实测：写入哨兵 → `type_text` → 哨兵消失。
+正确实现是按 UTI 逐个 `dataForType:` 深拷贝成 `(uti, bytes)`，还原时用
+`NSPasteboardItem` + `setData_forType:` 重建。
+
+还原的**时机**同样关键：`Cmd+V` 只是把请求投进目标应用的事件队列，应用随后才去读剪贴板。
+发完立刻还原，应用读到的是旧内容——表现是「`type_text` 返回 ok，一个字没进去」。
+真机实测（文本编辑、冷启动进程）：还原前不等待，连续 4/4 次丢失；等待 0.02s 起稳定落地。
+因此 `PASTE_RESTORE_DELAY_SEC = 0.08`，代价是每次粘贴多 80ms。
+
 快照本身没拿到（`None`）时**什么都不做**：宁可留下我们写入的文本（可撤销），
 也不能用空内容覆盖用户的剪贴板。
 
@@ -749,9 +786,9 @@ computer-use/
 | 模块 | 状态 |
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
-| ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 仅离线验证（Windows 沙箱专门排查过一轮：完整性 High、session 1、`SetThreadDesktop` 能切到 `Default`、`SetCursorPos` 能移光标，但 `MOVE`/`LEFTDOWN`/`LEFTUP` 一律返回 `0` + `ERROR_ACCESS_DENIED(5)`，`BlockInput(FALSE)` 也解不开；夹具窗口又只能建在隔离桌面 `exebox-*` 而注入只去 `Default`。属环境限制而非功能判定，换能注入的桌面再验）；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，Windows 实测 673 passed / 6 skipped（共 679 项；6 项跳过全因缺 pyobjc，是 macOS 专属用例。macOS 侧数字另计，本轮未复跑；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`） |
+| ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus / increment / decrement 均生效；采集 5~544 节点，噪声已裁剪）。`increment`/`decrement` 实测于系统设置「声音」页的输出音量滑块：0.3125 → 0.4125 → 0.5125 → 0.4125，min/max 0.0~1.0；滑块已在最大值时 `increment` 返回 ok 但值不变（宿主侧无变化）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 已在 macOS 真机验证（文本编辑文档内拖拽选区，305ms，回读 `AXSelectedText` 从空变非空）；`activate` 两条路都验过：同应用两窗口时 z-order `[782,754]→[754,782]` 且前台未变，而对 `AXHelpTag`（`AXRaise`→-25206、`AXFocused`→-25205）如实报 `NOT_QUIET_CAPABLE`——本次修掉了「不检查 AX 返回码、把被拒写入报成 ok」（Windows 侧 `drag` 仍仅单测：沙箱 `SendInput` 全拒 `ERROR_ACCESS_DENIED(5)`，属环境限制；但走查中发现并修掉了两处 Windows 拖拽缺陷：中间帧像素直塞 `MOUSEEVENTF_ABSOLUTE` 的 0..65535 空间（轨迹全塌在屏幕左上角），以及 `ABSOLUTE` 单独使用时只映射主屏、与 `SetCursorPos` 的虚拟桌面坐标混用会把副屏起点搬到主屏边缘）；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
+| resolver / dispatcher | 已实现，macOS 实测 687 passed / 8 skipped（8 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧上一轮 673 passed / 6 skipped（6 项跳过全因缺 pyobjc，是 macOS 专属用例）。覆盖降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`、降级链失败时保留原动作名、Windows `drag` 中间帧归一化 |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期；节点带 `actions`（按角色 + `focusable`/`disabled`/`readonly` 推断，见 §7.5，真机核对 press 真触发监听器、`type_text` 真改 value、禁用控件不报） |
