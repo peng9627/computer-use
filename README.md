@@ -15,11 +15,11 @@
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms） |
 | UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
-| Resolver / Dispatcher / 安全检查 | ✅ 657 项单测通过（共 662 项，另 5 项为 Windows 专属用例，macOS 上自动跳过：需 PowerShell 5.1 与真 WPF 窗口）；覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions` |
+| Resolver / Dispatcher / 安全检查 | ✅ Windows 实测 673 passed / 6 skipped（共 679 项；6 项跳过全因缺 pyobjc，即 macOS 专属用例在 Windows 上跑不了）。macOS 侧数字另计且本轮未复跑，不要用 Windows 的数字反推。覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、真机 WPF ScrollPattern（含边界与不可滚判定）、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions`、CDP JS 异常上抛与滚动边界 `AT_EDGE` |
 | 树节点 `actions` | ✅ **真机验证**：`get_ui_tree` 返回的节点带支持的动作（AX 由 `AXUIElementCopyActionNames` 映射、UIA 由 Pattern 实测、CDP 按角色 + `focusable`/`disabled`/`readonly` 属性推断），不靠模型猜；`set_value` 额外探 `AXUIElementIsAttributeSettable`（它不是动作名，探测不出来），密码框不探也不报。只在非空时输出，静态文本不占 token |
 | 采集预算（`get_ui_tree`） | ✅ 单测覆盖：`max_nodes` / `max_depth` / `text_limit` 可按调用收紧，不传时默认值等于各通道历史常量（AX 3000/40/不截、UIA 4000/1000），输出与旧版逐字节相同；被裁时带 `truncated_reason` |
 | 工具注解 | ✅ 端到端验证：七个工具全部声明 `ToolAnnotations`，`act` 是唯一的 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree`）标 `readOnlyHint` + `idempotentHint` |
-| `type_text` 键盘落点校验（Windows） | ⚠️ 单测覆盖，未真机验证：注入前读 UIA `FocusedElement`，焦点 ≠ 目标 / 不在本窗口 / 不是可编辑控件 / 只读一律拒绝，且拒绝发生在注入之前。读不了焦点时只放行「窗口内唯一可编辑控件」 |
+| `type_text` 键盘落点校验（Windows） | ✅ 拒绝侧真机验证 + 放行侧单测：注入前读 UIA `FocusedElement`，焦点 ≠ 目标 / 不在本窗口 / 不是可编辑控件 / 只读一律拒绝，且拒绝发生在注入之前。读不了焦点时只放行「窗口内唯一可编辑控件」。真机（隔离桌面上的 WPF 夹具）实测两个输入框都被拒为 `RISKY_BLOCKED`——该桌面上的夹具拿不到真实键盘焦点（`in_window=false`），这正好是「焦点不在本窗口」这条分支；放行分支只有单测 |
 | 截图几何 fail-closed | ✅ 单测覆盖：`screens.fit_rect` 先判窗口是否完整落在一块显示器内，不完整或比例不自洽时 `screenshot` / 视觉降级**不交出图**，返回 `OUT_OF_BOUNDS` + 恢复指引；`register_points(pixel=true)` 同样拒换算 |
 | AX 动作结果三态 | ✅ 单测覆盖：`SUCCESS` / `REJECTED` / `UNCERTAIN`。超时类错误（`kAXErrorCannotComplete`）归入不确定，**不降级为点击**、不重试，返回「结果不确定，请重新观察」，审计记 `uncertain` |
 | UIA 密码字段与写后回读 | ✅ 单测覆盖：快照读 `IsPassword`，密码控件不读值（输出 `password: true`）、不报 `set_value`、写入口直接拒；`set_value` 写完回读精确比对，不一致报 `VALUE_NOT_APPLIED` 且只重读不重写 |
@@ -27,8 +27,10 @@
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
 | CDP 浏览器通道 | ✅ **真机验证**：example.com 37 节点，`c0` DOM 点击成功跳转 iana.org；`focus` 与 `click` 已分离；节点带 `actions`（按角色 + 属性推断，已验 press 真触发监听器、`type_text` 真改 value）；`c*` 句柄绑定 `target_id` 并 30s 过期 |
+| CDP 指针动作（`right_click` / `double_click` / `scroll`） | ✅ **真机验证**（headless Chrome + 自带事件记录页面）：右键得到 `[contextmenu, detail=0, button=2]` 且不混入普通 `click`；双击得到 `[click detail=1, click detail=2, dblclick detail=2]`；`scroll down:3` 使 `scrollY` 0→1932；容器内滚动作用在 `overflow:auto` 祖先上（`pane.scrollTop` 0→192）而窗口不动；滚到上下边界都报 `AT_EDGE`（容器 0→0 / 1380→1380） |
 | AXObserver 增量等待（`wait_change`） | ✅ **真机验证**：Chrome 窗口 resize → `AXWindowResized`（`registered=6`, 13ms 返回） |
 | 坐标注入动作面 | ✅ **真机验证**：`click` / `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / `type_text` / `key_press`（多修饰键）；中键与三击用 CGEventTap 被动监听验过 `clickCount` 递到 3、`buttonNumber == 2` |
+| UIA 语义滚动（`scroll` → `ScrollPattern`） | ✅ **真机验证**（WPF 夹具，可滚 `ScrollViewer` 内 60 行文本）：`down:1` 0%→1.10%、`down:3` 1.10%→10.68%、`up:1` 10.68%→9.59%，全程前台窗口未变；滚到边界报 `AT_EDGE`。`actions` 只在控件**自报可滚**时才给 `scroll`——静态容器同样暴露 `ScrollPattern` 但 `VerticallyScrollable=false` |
 | 动作后界面变化校验（`verify=true`） | ✅ **真机验证**：打字 `0.00477`、放大一档 `0.01302`、静帧 `0.0`、点偏 `0.0`；AX 语义动作同样生效 |
 | 危险动作清单可配置 | ✅ 真机验证：`~/.config/computer-use/risky.json` 的 `words` / `allow` 均生效，`sender` 不误伤 |
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
@@ -142,6 +144,28 @@ COM 对象，不能跨进程持有。
 | UIA 动作失败后报「动作 click 需要前台」 | 降级链把 `press` 换成 `click` 后才过闸门 | 闸门判断前置到换名之前，错误消息保留原动作名 |
 | `type_text` 把明文打进另一个输入框且不报错 | 注入的是全局键盘事件，落点是**当前焦点控件**而不是 `element_id`；窗口在前台也证明不了焦点位置 | 注入前先读一次 UIA `FocusedElement`：焦点控件 ≠ 目标 → `RISKY_BLOCKED`；不在本窗口 → `RISKY_BLOCKED`；不是 Edit/Document 或只读 → `ACTION_UNSUPPORTED`；焦点完全查不出且窗口内有多个可编辑控件 → `UNRESOLVABLE`。`quiet=false` 也不放行 |
 | `json.loads` 报 `Unexpected UTF-8 BOM` | PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM | 读的时候用 `utf-8-sig` |
+
+### 语义滚动（`scroll` → `ScrollPattern`）
+
+Windows 的滚动原先只有鼠标注入一条路，而注入要求前台。现在 UIA 目标上 `scroll` 走
+`ScrollPattern`，参数语法与坐标通道完全一致（`down`/`up`/`left`/`right`、`方向:格数`），
+因为它复用同一个 `parse_scroll`——换通道不该换写法。
+
+```python
+act("e12", "scroll", value="down:3")   # 纯 IPC，不动前台、不抢焦点
+```
+
+`|格数| >= 3` 走 `ScrollLarge`，否则 `ScrollSmall`（UIA 只提供两档，没有像素级增量）。
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| 树里几乎所有容器都挂上 `scroll`，一发就报不支持 | 静态容器也暴露 `ScrollPattern`，只是自报 `VerticallyScrollable=false` | `actions` 只在**实测可滚**时才加 `scroll`，不按 Pattern 是否存在判断 |
+| 滚到边界返回成功，实际一动不动 | `Scroll()` 到边界不抛异常，只是不动作 | 滚完回读 `VerticalScrollPercent`，没变就是 `AT_EDGE`，不报成功 |
+| 调用方拿到「不支持」就去换目标或降级滚轮，白折腾 | 边界被报成 `ACTION_UNSUPPORTED` | `AT_EDGE` 是独立错误码：终态结论，不重试也不降级 |
+| 自绘列表 `VerticalScrollPercent` 恒为 `-1` | 控件不报进度 | 回读不到时既不说成功也不说失败：`ok=true` + `uncertain=true` + `percent_known=false`，附一句「位移无法回读验证」 |
+
+`quiet=true` 时语义滚动失败**不静默降级**成滚轮注入，错误里直接给出 `quiet=false` 这条路；
+`AT_EDGE` 在任何 `quiet` 取值下都不降级——降级也只会把边界再撞一次。
 
 ## 真实 AX 采集里踩到的坑（已修复，均写入单测）
 
@@ -514,7 +538,14 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - Windows 上的 `type_text` 是 SendInput Unicode 事件流，落点是当前焦点控件。注入前会校验 UIA 焦点，
   不匹配就报 `RISKY_BLOCKED` / `ACTION_UNSUPPORTED` / `UNRESOLVABLE`（`quiet=false` 不放行这类拒绝）；
   焦点查不出来时只放行「窗口内唯一可编辑控件」，多个可编辑控件一律拒绝。macOS 侧暂未加这条校验
-- 坐标注入强制要求目标窗口是**前台窗口**，否则拒绝执行
+- 坐标注入强制要求目标窗口是**前台窗口**，否则拒绝执行。UIA 语义动作（含 `scroll`）不受这条约束——
+  它们是进程内 IPC，不进系统事件流。只有语义滚动失败后落到滚轮注入才需要前台
+- `scroll` 在 Windows 的 UIA 目标上走 `ScrollPattern`：不动前台、不抢焦点，滚到边界报 `AT_EDGE`
+  （终态，不重试也不降级）。`quiet=true` 时语义滚动失败不会静默降级成滚轮注入；
+  想让它降级得显式传 `quiet=false`。AX 侧没有滚屏语义等价物，macOS 的 `scroll` 仍走坐标注入
+- `ScrollPattern` 只提供 Small / Large 两档，没有像素级增量；`|格数| >= 3` 走 Large
+- 控件不报 `VerticalScrollPercent`（自绘列表常见）时，滚动的位移无法验证，结果标 `uncertain=true`。
+  这既不是成功也不是失败——拿不到读数就不冒充读数
 - `quiet` 默认 `true`：所有注入类动作在目标不在前台时直接拒绝（`NOT_QUIET_CAPABLE`），而不是帮你切台。
   若你的脚本确实需要点击后台窗口，显式传 `quiet=false`，并自行承担抢焦点的后果
 - 没给 `window_id` 时，所有注入类动作**一律拒绝**（包括 `type_text` / `key_press`）：
@@ -531,14 +562,21 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - CDP 的 `bounds` 是页面 CSS 像素、原点在页面而不是屏幕，**不能**直接喂给坐标注入
 - CDP 的 `type_text` 是设 value 后派发 `input`/`change` 事件，与真实键入有差异（不触发逐字符的 keydown）
 - CDP 要求浏览器带 `--remote-debugging-port` 启动；默认不允许远程调试的实例不会被接管
-- CDP 的 `right_click` / `double_click` / `scroll` 走页面内事件（`contextmenu` / 两次带 `detail` 的 `click` + `dblclick` / 找最近可滚祖先 + `scrollBy`），
-  不产生系统级输入事件；只在「JS 函数体契约」层面验证过，未做逐站点的语义验收
+- CDP 的 `right_click` / `double_click` / `scroll` 走页面内事件（`contextmenu` / 两次带 `detail` 的 `click` + `dblclick` / 找最近可滚祖先 + `scrollTo`），
+  不产生系统级输入事件。真机验收（headless Chrome + 自带事件记录的页面）：右键得到 `[contextmenu, detail=0, button=2]` 且不混入普通 `click`；
+  双击得到 `[click detail=1, click detail=2, dblclick detail=2]`；`scroll down:3` 使 `scrollY` 0→1932；
+  容器内滚动落在 `overflow:auto` 祖先上（`pane.scrollTop` 0→192）而窗口不动
+- CDP 滚动的「目标」可以是文本节点：无障碍树里文本节点的 `backendDOMNodeId` 指向 `#text`，
+  对它调 `scrollIntoView` 会抛 `TypeError`，所以实现先回退到 `parentElement`
+- CDP 滚动会回读滚动位置，没位移就报 `AT_EDGE`（终态）；只在目标确实看不见时才
+  `scrollIntoView`，否则 `block:'start'` 会把容器拉回顶部，连续滚动永远到不了底
 - 坐标通道支持 `click` / `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / `type_text` / `key_press`，其余语义动作（`set_value`、`increment`、`decrement`）无等价物
 - `verify` 只看**目标窗口**有没有变化，识别不了「变化发生在别处」（例如点偏后另一个窗口弹出了菜单）
 - `verify` 的 48×48 粒度抓不住逐行文字级的小改动（见上文「校验粒度有上限」）
 - `sips` 采样对受保护内容（视频/DRM）可能挂住，硬超时 8s，超时按 `unknown` 上报
 - 多屏只在单屏真机上验证过；负 origin 与混合 scale 仅单测覆盖
-- 滚动只验证过浏览器长页面与原生可滚视图，未覆盖触控板式惯性动画会反向回弹的应用
+- 坐标通道的滚动只验证过浏览器长页面与原生可滚视图，未覆盖触控板式惯性动画会反向回弹的应用
+- `drag` 目前仍只有单测覆盖，两侧都没拿到真机证据：macOS 侧未做；Windows 沙箱里 `SendInput` 被整体禁止（`MOVE`/`LEFTDOWN`/`LEFTUP` 全部返回 `0` + `ERROR_ACCESS_DENIED(5)`，而 `SetCursorPos` 正常，`BlockInput(FALSE)` 也返回 5 解不开），且夹具窗口只能建在隔离桌面 `exebox-*` 而注入只投递到 `Default`。这属于环境限制，不是功能判定——已在 Windows 上专门排查过一轮（沙箱完整性为 High、会话为 1、`SetThreadDesktop` 可切到 `Default`、光标可移动，唯独 `SendInput` 一律被拒），换个能注入的桌面再验
 - UIA 每次动作都要重起一次 PowerShell 桥接进程（冷启动 200~400ms）：`AutomationElement` 是 COM 对象，无法跨进程持有，这不是可优化点
 - 树采集预算只在**输出侧**生效：收紧 `max_nodes` / `max_depth` 不会减少 IPC 次数，省的是返回体积与上下文 token，不是采集时间（要省时间请用 `query` 或窄化 `window_id`）
 - `text_limit` 默认不截断（AX 侧）；UIA 侧默认 1000 字符且有上限，两条通道的默认值不同是因为各自的历史行为不同，改了任何一个都会让老调用方的输出突变
@@ -559,6 +597,6 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 | 轮次结束协议 | `notifications/turn-ended` **不是 MCP 标准方法**，宿主永不发；`mcp 2.3.0` 的 `MCPServer` 也没有注册通知回调的入口 | 30s 句柄 TTL + `prune_shots` 已经够了 |
 | 统一配置文件 | 现有常量都是真机实测收敛出来的，过早配置化抬高「点偏」的归因成本 | 三套 env 机制；只有危险词清单需要用户自定义，那已有 `policy` 文件 |
 
-**还有一项确实缺、且不声称已验证**：UIA `ScrollPattern`。Windows 上的滚动目前只能靠鼠标注入，
-而注入要求前台。它**未实现**，且开发机是 macOS、无 Windows 环境，写出来也只能给单测——
-所以不做半成品，也不把它算进上表的「已完成」里。
+上表的取舍都是证据核对后的结论。原先列在这里的第六项——UIA `ScrollPattern`——**已经补上了**：
+当时不做是因为开发机没有 Windows 环境，写出来只能给单测。现在有 Windows + WPF 环境，
+就按真机验证的标准实现了，细节见上文「Windows 语义通道」与 DESIGN.md §12。

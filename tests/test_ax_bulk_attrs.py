@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from computer_use.ax import provider  # noqa: E402
+from computer_use.types import ComputerUseError, ErrorCode  # noqa: E402
 
 
 class _FakeAXValue:
@@ -188,6 +189,27 @@ def test_no_action_for_static_roles_skips_ipc(monkeypatch):
     node = b.build_full(_FakeEl(AXRole="AXStaticText", AXValue="hello"))
     assert node.has_action is False
     assert touched == []
+
+
+def test_actions_of_degrades_when_ax_unavailable(monkeypatch):
+    """动作探测属于附赠信息：拿不到 AX 框架时返回空，不能让整次采集炸掉。
+
+    ``build_full`` 现在每个节点都查一次动作列表，所以 ``actions_of`` 一旦
+    把「没有 ApplicationServices」抛出去，取树在非 macOS 上就全挂。
+    与 ``value_settable`` 同一条契约：能力缺失只降级，不阻断采集。
+    """
+
+    def no_framework():
+        raise ComputerUseError(ErrorCode.PLATFORM_UNSUPPORTED, "没有 AX")
+
+    monkeypatch.setattr(provider, "_AS", no_framework)
+    assert provider.actions_of(object()) == ()
+
+    # 让 build_full 走完整条路径：动作查不到也必须返回节点，而不是抛
+    b, _ = _builder(monkeypatch, bulk=False)
+    node = b.build_full(_FakeEl(AXRole="AXButton", AXTitle="确定"))
+    assert node.label == "确定"
+    assert node.has_action is False
 
 
 def test_unnamed_title_bar_button_survives_with_action(monkeypatch):

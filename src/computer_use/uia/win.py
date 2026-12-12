@@ -203,6 +203,15 @@ try {
               [void]$acts.Add('increment'); [void]$acts.Add('decrement')
             } catch { }
           }
+          # 滚动能力必须判 Scrollable 而不能只判 Pattern 存在：静态容器（外层面板、
+          # 固定布局的 Pane）同样暴露 ScrollPattern，但自报不可滚。只判存在会让树里
+          # 挂满 scroll，模型照着发过去只会拿到 NOT_SCROLLABLE——比不提更糟。
+          try {
+            $sp = $el.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+            if ($sp.Current.VerticallyScrollable -or $sp.Current.HorizontallyScrollable) {
+              [void]$acts.Add('scroll')
+            }
+          } catch { }
           if ($acts.Count -gt 0) { $item['actions'] = @($acts) }
           [void]$items.Add($item)
           $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
@@ -342,6 +351,155 @@ try {
       $pat.SetValue($v)
       [ordered]@{ ok = $true; value = $v; automation_id = $el.Current.AutomationId; name = $el.Current.Name } | ConvertTo-Json -Compress
     }
+    'scroll' {
+      # ScrollPattern 是跨进程 IPC：不动光标、不改前台、不往输入队列投事件。
+      # 这正是它存在的意义——坐标通道的滚轮注入必须让目标窗口在前台，
+      # 而「只读地往下看一屏」不该把用户的窗口抢过来。
+      $id = $env:CU_UIA_TARGET
+      if ([string]::IsNullOrEmpty($id)) {
+        # 没有定位键时滚窗口根：调用方可能只想「把这个窗口往下翻」，
+        # 而窗口根自己往往没有 AutomationId。
+        $el = $root
+      } else {
+        $el = Find-Target $id
+        if ($null -eq $el) {
+          [ordered]@{ ok = $false; error = 'NOT_FOUND'; target = $id } | ConvertTo-Json -Compress
+          return
+        }
+      }
+      $dy = 0
+      $dx = 0
+      $raw = $env:CU_UIA_SCROLL
+      if (-not [string]::IsNullOrEmpty($raw)) {
+        $pair = $raw.Split(',')
+        if ($pair.Length -ge 2) { $dy = [int]$pair[0]; $dx = [int]$pair[1] }
+      }
+      try {
+        $pat = $el.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+      } catch {
+        # 「有这个控件但没有这个 Pattern」与「Pattern 有但不可滚」是两种情形，
+        # 但调用方的处置相同（换目标或换通道），所以合成一个错误码。
+        [ordered]@{
+          ok = $false
+          error = 'NOT_SCROLLABLE'
+          message = '元素不暴露 ScrollPattern'
+          automation_id = $el.Current.AutomationId
+          control_type = $el.Current.ControlType.ProgrammaticName
+        } | ConvertTo-Json -Compress
+        return
+      }
+      $vCan = $false
+      $hCan = $false
+      $beforeV = -1
+      $beforeH = -1
+      try {
+        $cur = $pat.Current
+        $vCan = $cur.VerticallyScrollable
+        $hCan = $cur.HorizontallyScrollable
+        $beforeV = [double]$cur.VerticalScrollPercent
+        $beforeH = [double]$cur.HorizontalScrollPercent
+      } catch { }
+      if (-not $vCan -and -not $hCan) {
+        # 必须判 Scrollable 而不能只判 Pattern 存在：静态容器同样暴露 ScrollPattern，
+        # 对它发 Scroll 会抛 InvalidOperationException，把「这里根本不能滚」报成内部错误。
+        [ordered]@{
+          ok = $false
+          error = 'NOT_SCROLLABLE'
+          message = '控件自报不可滚动'
+          automation_id = $el.Current.AutomationId
+          control_type = $el.Current.ControlType.ProgrammaticName
+        } | ConvertTo-Json -Compress
+        return
+      }
+      # 只对「请求了且真的可滚」的轴发指令：对不可滚的轴传 NoAmount，
+      # 否则 Scroll() 会为那一个轴抛异常，把整次本可成功的滚动变成失败。
+      $SA = [System.Windows.Automation.ScrollAmount]
+      $hAmt = $SA::NoAmount
+      $vAmt = $SA::NoAmount
+      if ($dx -ne 0 -and $hCan) {
+        # |n| >= 3 按「大增量」，否则按「小增量」：与坐标通道「1 格 = 一行」的
+        # 直觉对齐，又不至于让 down:5 需要发五次 IPC。
+        if ([math]::Abs($dx) -ge 3) {
+          $hAmt = if ($dx -gt 0) { $SA::LargeIncrement } else { $SA::LargeDecrement }
+        } else {
+          $hAmt = if ($dx -gt 0) { $SA::SmallIncrement } else { $SA::SmallDecrement }
+        }
+      }
+      if ($dy -ne 0 -and $vCan) {
+        if ([math]::Abs($dy) -ge 3) {
+          $vAmt = if ($dy -gt 0) { $SA::LargeIncrement } else { $SA::LargeDecrement }
+        } else {
+          $vAmt = if ($dy -gt 0) { $SA::SmallIncrement } else { $SA::SmallDecrement }
+        }
+      }
+      if ($hAmt -eq $SA::NoAmount -and $vAmt -eq $SA::NoAmount) {
+        [ordered]@{
+          ok = $false
+          error = 'NOT_SCROLLABLE'
+          message = '请求的方向在该控件上不可滚动'
+          vertically_scrollable = $vCan
+          horizontally_scrollable = $hCan
+          dy = $dy
+          dx = $dx
+          automation_id = $el.Current.AutomationId
+          control_type = $el.Current.ControlType.ProgrammaticName
+        } | ConvertTo-Json -Compress
+        return
+      }
+      $pat.Scroll($hAmt, $vAmt)
+      # 回读验证：Scroll() 不会因为「已经到底」而抛异常，只是什么都不做。
+      # 不回读就等于把「一动不动」报成滚动成功，调用方据此以为翻页了。
+      $afterV = -1
+      $afterH = -1
+      try {
+        $after = $pat.Current
+        $afterV = [double]$after.VerticalScrollPercent
+        $afterH = [double]$after.HorizontalScrollPercent
+      } catch { }
+      $movedV = ($vAmt -ne $SA::NoAmount -and $afterV -ne $beforeV)
+      $movedH = ($hAmt -ne $SA::NoAmount -and $afterH -ne $beforeH)
+      $moved = ($movedV -or $movedH)
+      # 进度百分比读不到（自绘列表常报 -1）时无法回读验证。这时**不能**声称滚成功，
+      # 也不能罐报失败：前者是数据造假，后者会诱发一次重复滚动。
+      $known = ($beforeV -ge 0 -or $beforeH -ge 0)
+      $atEdge = $false
+      if (-not $moved) {
+        if ($vAmt -ne $SA::NoAmount) {
+          if ($dy -gt 0 -and $beforeV -ge 100) { $atEdge = $true }
+          if ($dy -lt 0 -and $beforeV -le 0) { $atEdge = $true }
+        }
+        if ($hAmt -ne $SA::NoAmount) {
+          if ($dx -gt 0 -and $beforeH -ge 100) { $atEdge = $true }
+          if ($dx -lt 0 -and $beforeH -le 0) { $atEdge = $true }
+        }
+      }
+      $err = $null
+      if (-not $moved) {
+        # 边界与「滚了但没动」都归为失败，但用 at_edge 区分：
+        # 前者是「内容就这么多」，后者可能是自绘控件不吃 ScrollPattern 的增量。
+        if (-not $known) { $err = 'UNVERIFIED' }
+        elseif ($atEdge) { $err = 'AT_EDGE' }
+        else { $err = 'NOT_SCROLLED' }
+      }
+      [ordered]@{
+        ok = $moved
+        error = $err
+        pattern = 'ScrollPatternIdentifiers.Pattern'
+        moved = $moved
+        at_edge = $atEdge
+        percent_known = $known
+        dy = $dy
+        dx = $dx
+        before_v = $beforeV
+        after_v = $afterV
+        before_h = $beforeH
+        after_h = $afterH
+        vertically_scrollable = $vCan
+        horizontally_scrollable = $hCan
+        automation_id = $el.Current.AutomationId
+        name = $el.Current.Name
+      } | ConvertTo-Json -Compress
+    }
     'read' {
       $el = Find-Target $env:CU_UIA_TARGET
       if ($null -eq $el) {
@@ -453,6 +611,30 @@ try {
 """
 
 
+#: 常驻在命令行里的引导脚本，它从 stdin 读完剩下的 base64 再执行。
+#: 为什么不能直接把 ``_PS_SCRIPT`` 塞进 ``-EncodedCommand``：base64(UTF-16-LE)
+#: 是原长的 2.67 倍，脚本涨到 16k 字符后编码出 43.8k，超过 ``CreateProcess``
+#: 32767 字符的命令行上限，报 ``WinError 206``。跨过上限唯一稳的办法是不把
+#: 脚本放进命令行——引导脚本本身固定在 400 字符量级，永远够用。
+_BOOTSTRAP = r"""
+$b = [Console]::In.ReadToEnd().Trim()
+$code = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String($b))
+Invoke-Expression $code
+"""
+
+
+def _encode(script: str) -> str:
+    """PowerShell 的 ``-EncodedCommand`` / stdin 通道统一用 base64(UTF-16-LE)。
+
+    UTF-16-LE 是 ``-EncodedCommand`` 规定的编码；stdin 这条路上我们自己也用同一种，
+    这样脚本里的中文注释不会因为控制台代码页被截成乱码。
+    """
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+_BOOTSTRAP_ENCODED = _encode(_BOOTSTRAP)
+
+
 def _powershell() -> str | None:
     """Windows PowerShell 5.1 的绝对路径；不存在返回 None。
 
@@ -528,7 +710,6 @@ def _run(
     if extra_env:
         env.update(extra_env)
 
-    encoded = base64.b64encode(_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         cp = subprocess.run(
@@ -540,8 +721,9 @@ def _run(
                 "-ExecutionPolicy",
                 "Bypass",
                 "-EncodedCommand",
-                encoded,
+                _BOOTSTRAP_ENCODED,
             ],
+            input=_encode(_PS_SCRIPT),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -573,6 +755,13 @@ def _run(
 
     error = str(data.get("error") or "INTERNAL")
     message = str(data.get("message") or "")
+    if error == "UNVERIFIED":
+        # 控件自报可滚、Scroll() 也没抛异常，但进度百分比读不到（自绘列表常报 -1），
+        # 因此无法回读验证。此时**既不声称成功也不报失败**：前者是数据造假，
+        # 后者会诱发一次重复滚动。交给上层标 uncertain。
+        return data
+    if error in ("NOT_SCROLLABLE", "NOT_SCROLLED", "AT_EDGE"):
+        raise _scroll_error(error, data, target)
     if error == "DESKTOP_UNAVAILABLE":
         # 拿不到目标桌面访问权不是「窗口没了」：让调用方去查窗口是徒劳的，
         # 真实原因是代理进程被隔离在另一张桌面上。
@@ -624,6 +813,49 @@ def _run(
         ErrorCode.INTERNAL,
         f"UIA {action} 失败：{error}",
         message or "未提供详细信息",
+    )
+
+
+def _scroll_error(error: str, data: dict[str, Any], target: str | None) -> ComputerUseError:
+    """把 ``ScrollPattern`` 的四种失败翻成有处置方向的错误。
+
+    四种情形对调用方的含义完全不同，混成一个码会让排查方向全错：
+
+    * ``NOT_SCROLLABLE`` —— 元素没有 ``ScrollPattern``，或自报两轴都不可滚，
+      或请求的方向恰好不可滚。**该换目标或换通道**，重试同一目标没用。
+    * ``AT_EDGE`` —— 滚动生效了，但已经到头/到尾。这是**幂等的好消息**：
+      内容就这么多，不需要再滚，也不该降级成鼠标注入。
+    * ``NOT_SCROLLED`` —— 控件收下了调用却没动。自绘列表不吃增量滚动时如此，
+      可以降级成滚轮注入（要前台）或换 ``set_value`` 定位。
+    * ``UNVERIFIED`` 不走这里（它在上面被放行成 uncertain）。
+    """
+    aid = str(data.get("automation_id") or target or "")
+    ctype = str(data.get("control_type") or "")
+    where = f"{aid!r}（{ctype}）" if ctype else f"{aid!r}"
+    if error == "NOT_SCROLLABLE":
+        return ComputerUseError(
+            ErrorCode.ACTION_UNSUPPORTED,
+            f"元素 {where} 不支持在该方向滚动"
+            f"（vertically_scrollable={data.get('vertically_scrollable')}, "
+            f"horizontally_scrollable={data.get('horizontally_scrollable')}）"
+            + (f"：{data.get('message')}" if data.get("message") else ""),
+            "换一个真正可滚的祖先/容器（快照里带 scroll 动作的节点），"
+            "或传 quiet=false 走滚轮注入",
+        )
+    if error == "AT_EDGE":
+        return ComputerUseError(
+            ErrorCode.AT_EDGE,
+            f"元素 {where} 已经滚到边界（before_v={data.get('before_v')}, "
+            f"after_v={data.get('after_v')}），没有更多内容",
+            "这是内容边界，不是执行失败：不需要重试，也不需要降级成滚轮注入；"
+            "要确认结果请重新 get_ui_tree 观察当前可见内容",
+        )
+    return ComputerUseError(
+        ErrorCode.ACTION_UNSUPPORTED,
+        f"元素 {where} 接受了滚动调用但没有位移"
+        f"（before_v={data.get('before_v')}, after_v={data.get('after_v')}）",
+        "该控件可能不吃 ScrollPattern 的增量（自绘列表常见）："
+        "传 quiet=false 走滚轮注入，或先 focus 目标再滚",
     )
 
 
@@ -702,6 +934,39 @@ def increment(window_id: int, automation_id: str, timeout: float = DEFAULT_TIMEO
 def decrement(window_id: int, automation_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
     """把 ``RangeValuePattern`` 的值减一个 ``SmallChange``。"""
     return _run("decrement", window_id, target=automation_id, timeout=timeout)
+
+
+def scroll(
+    window_id: int,
+    automation_id: str | None = None,
+    dy: int = 0,
+    dx: int = 0,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
+    """用 ``ScrollPattern`` 滚动，纯 IPC：不动光标、不改前台、不投系统事件。
+
+    为什么非要有这条路：坐标通道的滚轮注入由**前台应用**接收，所以 ``quiet``
+    模式下必须先抢前台。而「往下看一屏」是纯读取意图中最常见的一种，
+    它不该以打扰用户为代价。``ScrollPattern.Scroll`` 是跨进程方法调用，与前台无关。
+
+    ``dy > 0`` 向下看内容（与 ``vision.coords.parse_scroll`` 同向），
+    ``dx > 0`` 向右；``|n| >= 3`` 按大增量（一屏），否则按小增量（一行）。
+
+    ``automation_id`` 为空时滚窗口根：调用方只想「把这个窗口翻一页」，
+    而窗口根通常没有 AutomationId。
+
+    回读验证是这条路的核心：``Scroll()`` 滚到边界时**不抛异常只是不动作**，
+    不回读就会把「一动不动」报成成功。所以结果里带 ``before_v`` / ``after_v``，
+    两者相等即判失败（``AT_EDGE`` 表示本来就到底了，``NOT_SCROLLED`` 表示
+    控件收下了调用但没动），``percent_known=false`` 时判 ``UNVERIFIED``。
+    """
+    return _run(
+        "scroll",
+        window_id,
+        target=automation_id,
+        timeout=timeout,
+        extra_env={"CU_UIA_SCROLL": f"{int(dy)},{int(dx)}"},
+    )
 
 
 def read(window_id: int, automation_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:

@@ -291,11 +291,90 @@ def test_secondary_click_double_uses_dblclick(monkeypatch):
 
 
 def test_scroll_backend_uses_scrollby(monkeypatch):
+    """函数体必须：回退到父元素、用 instant 滚动、并回读前后位置。
+
+    原实现用两参数 ``scrollBy``。改成 ``scrollTo({behavior:'instant'})`` 是因为
+    页面若设了 ``scroll-behavior: smooth``，两参数形式会启动动画，立刻回读只能读到
+    起点，把「正在滚」误判成「到边界」。
+    """
     rec = []
     _fake_session(monkeypatch, rec)
     cdp.scroll_backend(9222, "ws://x", 7, dy=2)
     body = next(p["functionDeclaration"] for m, p in rec if m == "Runtime.callFunctionOn")
-    assert "scrollBy" in body and "scrollIntoView" in body
+    assert "scrollTo" in body and "behavior:'instant'" in body
+    assert "parentElement" in body, "文本节点没有 scrollIntoView，必须回退到父元素"
+    assert "before" in body and "after" in body and "moved" in body
+    # 只在目标确实看不见时才 scrollIntoView：block:'start' 会把容器拉回顶部，
+    # 连续滚动时每次都先归零，永远到不了底（真机实测连滚 11 次没碰到下边界）。
+    assert "getBoundingClientRect" in body and "seen" in body
+    assert "block:'center'" in body
+
+
+def test_scroll_backend_raises_at_edge_instead_of_reporting_success(monkeypatch):
+    """滚不动时必须报 ``AT_EDGE``，而不是安静地返回。
+
+    真机实测：无障碍树里文本节点的 backendNodeId 指向 ``#text``，对它调
+    ``scrollIntoView`` 抛 TypeError 被当成「成功但值为 None」漏过去，
+    滚动一动不动却报 ok。这条用例钉住「没位移 ≠ 成功」。
+    """
+    rec = []
+    _fake_session(monkeypatch, rec)
+
+    class _S:
+        def __init__(self, ws, timeout=8.0):
+            pass
+
+        def call(self, method, params=None):
+            if method == "DOM.resolveNode":
+                return {"object": {"objectId": "obj-1"}}
+            return {"result": {"value": {
+                "moved": False, "target": "window",
+                "before": [0, 0], "after": [0, 0],
+            }}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cdp, "Session", _S)
+    with pytest.raises(ComputerUseError) as ei:
+        cdp.scroll_backend(9222, "ws://x", 7, dy=3)
+    assert ei.value.code is ErrorCode.AT_EDGE
+
+
+def test_cdp_call_surfaces_js_exception_instead_of_none(monkeypatch):
+    """``Session.call`` 必须把 ``exceptionDetails`` 抛出来。
+
+    只判协议层的 ``error`` 会把「被调 JS 抛了异常」读成 ``result.value`` 为
+    None 的成功。调用方拿到 None 后会报 ok=true，动作看似完成、实际零效果。
+    """
+    payload = {
+        "id": 1,
+        "result": {
+            "result": {"type": "object", "subtype": "error",
+                       "description": "TypeError: el.scrollIntoView is not a function"},
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": {"description": "TypeError: el.scrollIntoView is not a function"},
+            },
+        },
+    }
+
+    class _WS:
+        def send(self, text):
+            pass
+
+        def recv(self):
+            return json.dumps(payload)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cdp, "_WS", lambda url, timeout=5.0: _WS())
+    sess = cdp.Session("ws://x")
+    with pytest.raises(ComputerUseError) as ei:
+        sess.call("Runtime.callFunctionOn", {})
+    assert ei.value.code is ErrorCode.INTERNAL
+    assert "scrollIntoView" in ei.value.message
 
 
 def test_scroll_backend_rejects_nothing_but_reports(monkeypatch):

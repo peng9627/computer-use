@@ -225,6 +225,53 @@ class Dispatcher:
         degraded_from_ax: bool,
         degrade_note: str | None,
     ) -> ActionResult:
+        # 0) UIA 的 scroll 有语义实现（``ScrollPattern``），走它就不必抢前台。
+        #    为什么单独一支而不是把 scroll 塞进 SEMANTIC_ACTIONS：AX 侧没有等价物
+        #    （macOS 滚屏只能注入滚轮事件），放进去会让 macOS 的滚动走进一条
+        #    立刻失败、又没有坐标原语可降级的死路。
+        #    失败时不静默降级：滚轮注入要前台，那正是这条路要避免的事。
+        #    只有调用方显式 ``quiet=false``（已同意打扰）才落到坐标通道。
+        if action == "scroll" and target.kind == "ax" and target.channel == "uia":
+            if window_id is None:
+                raise ComputerUseError(
+                    ErrorCode.UNRESOLVABLE,
+                    "UIA 滚动需要 window_id 才能定位控件",
+                    "传 window_id（先用 list_windows 取）",
+                )
+            baseline = self._take_baseline(window_id, verify)
+            try:
+                res = self._try_semantic(target, action, value, window_id)
+            except ComputerUseError as e:
+                self._discard_baseline(baseline)
+                if e.code is ErrorCode.AT_EDGE:
+                    # 边界是终态结论，降级成滚轮注入只会再撞一次边界。
+                    raise
+                if quiet:
+                    # 安静模式下不做降级：滚轮注入由前台应用接收。
+                    # 消息里必须保留原始的语义失败原因，否则调用方会去查前台。
+                    raise ComputerUseError(
+                        e.code,
+                        f"{e.message}（语义滚动失败；安静模式不降级为滚轮注入）",
+                        f"{e.hint}；若确认要改用滚轮注入，传 quiet=false",
+                    ) from e
+                projected = self._degrade_to_coord(target)
+                if projected is None:
+                    raise
+                target = projected
+                degraded_from_ax = True
+                degrade_note = (
+                    f"UIA {action} 失败（{e.message}），已降级为滚轮注入"
+                )
+            else:
+                self._apply_change(res, window_id, baseline, verify)
+                res.elapsed_ms = (time.perf_counter() - started) * 1000
+                if res.uncertain:
+                    res.detail = (
+                        f"{res.detail}；结果不确定，未做任何降级或重试，"
+                        "请重新获取树/截图确认当前可见内容"
+                    )
+                return res
+
         # 1) 语义动作优先走语义通道（AX / UIA）
         #    注意排除「语义通道侧没有对应实现」的动作：type_text / key_press / activate
         #    只能走坐标/键盘通道。早期版本没排除，调用方对 AX 元素直接打字会在
@@ -656,8 +703,9 @@ class Dispatcher:
                 "而当前它不在前台。安静模式拒绝切台。"
             )
             hint = (
-                "改用 AX 语义动作（press / set_value / focus / increment / decrement）"
-                "或 CDP 通道——它们不需要前台。确实需要点击时传 quiet=false。"
+                "改用语义动作（AX / UIA：press / set_value / focus / increment / "
+                "decrement，Windows 上 scroll 走 UIA ScrollPattern）或 CDP 通道"
+                "——它们不需要前台。确实需要注入时传 quiet=false。"
             )
         else:
             msg = (

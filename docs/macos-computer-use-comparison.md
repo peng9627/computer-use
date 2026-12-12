@@ -264,18 +264,27 @@ stdin 读循环上的 pool 从不 drain，截图 bitmap 会一路累积。本仓
   审计日志脱敏是更可靠的一层，不能退回到名单匹配。
 
 另五项是「ocu 有、本项目刻意不做」的取舍，每项都有证据，详见
-[DESIGN.md §15](./DESIGN.md)：采集侧定向查找（采集期剪枝会**静默漏掉**命中项，真实耗时在空爬，
+[DESIGN.md §15](../DESIGN.md)：采集侧定向查找（采集期剪枝会**静默漏掉**命中项，真实耗时在空爬，
 停爬后 Chrome 4236ms → 94ms）；`select_text`（选区语义在三条通道各不相同，`focus` + `set_value`
 已能覆盖）；应用启动（启动必然抢前台，与 `quiet` 默认开启相矛盾）；轮次结束协议
 （`notifications/turn-ended` 不是 MCP 标准方法，`mcp 2.3.0` 也没有注册回调的入口）；
 统一配置文件（常量都是真机实测收敛出来的，过早配置化抬高「点偏」的归因成本）。
-还剩一项确实缺但本轮不做：UIA `ScrollPattern`——开发机无 Windows 环境，写出来只能给单测，
-不做半成品，也不把它算进已验证清单。
+这批差距里原先还剩一项「确实缺但没做」：UIA `ScrollPattern`。当时不做是因为开发机是 macOS，
+写出来只能给单测。现在有 Windows + WPF 环境，已按真机验证的标准补齐——可滚 `ScrollViewer`
+内 60 行文本，`down:1` 0% → 1.10%、`down:3` 1.10% → 10.68%、`up:1` 10.68% → 9.59%，
+滚动前后前台窗口未变，滚到 0% 报 `AT_EDGE`。它与这张表里的五项不同：那五项是权衡后判定
+**不该做**，这一项只是当时的环境不允许验证。取舍细节见 [DESIGN.md §15](../DESIGN.md) 末节。
 
 ## 6. 复核方式
 
 ```bash
-.venv/bin/python -m pytest -q                      # 657 passed / 5 skipped
+.venv/bin/python -m pytest -q                      # Windows 实测：673 passed / 6 skipped
+# 本文记录的 macOS 数字（657 passed / 5 skipped）是在补 UIA 滚动之前取得的，
+# 本轮没有 macOS 环境复跑，不再当成现状引用。Windows 的 6 项跳过全是缺 pyobjc
+# 的 macOS 专属用例；两个平台的数字不能互相反推。
+# `drag` 在两个平台都还没有真机证据：Windows 沙箱里 SendInput 被整体禁止
+# （MOVE/LEFTDOWN/LEFTUP 全返回 0 + ERROR_ACCESS_DENIED(5)，SetCursorPos 正常，
+# BlockInput(FALSE) 也返回 5），属环境限制，不能记成功能判定。
 # 快路径与回退的耗时对照（需要一个可见窗口）
 .venv/bin/python - <<'PY'
 import sys, time; sys.path.insert(0, "src")

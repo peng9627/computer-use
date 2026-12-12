@@ -546,7 +546,22 @@ class Session:
                 raise ComputerUseError(
                     ErrorCode.INTERNAL, f"CDP {method} 失败：{msg['error']}"
                 )
-            return msg.get("result", {})
+            result = msg.get("result", {})
+            # ``exceptionDetails`` 是「协议调用成功、但被调 JS 抛了异常」。
+            # 只判 ``error`` 会把它读成 `result.value` 为 None 的成功：
+            # 真机实测在文本节点上滚屏抛 ``el.scrollIntoView is not a function``，
+            # 上层拿到 None 后报 ok=true，滚动一动不动却显示成功。
+            exc = result.get("exceptionDetails")
+            if exc:
+                detail = ((exc.get("exception") or {}).get("description")
+                          or exc.get("text") or "")
+                raise ComputerUseError(
+                    ErrorCode.INTERNAL,
+                    f"CDP {method} 里的脚本抛异常：{detail.strip().splitlines()[0] if detail else exc}",
+                    "页面内的目标节点可能不是 Element（如文本节点），或页面结构在采集后变了",
+                )
+            return result
+
 
     def close(self) -> None:
         self._ws.close()
@@ -971,7 +986,7 @@ def secondary_click_backend(
 
 def scroll_backend(
     port: int, ws_url: str, backend_node_id: int, dy: int, dx: int = 0, timeout: float = 8.0
-) -> None:
+) -> dict[str, Any] | None:
     """滚到目标元素可见，再额外滚 ``dy`` 个可视区高度。
 
     为什么要分两步：``scrollIntoView`` 只保证元素进入视野，调用方说「往下滚」
@@ -979,27 +994,76 @@ def scroll_backend(
 
     实现故意用**页面滚动容器**（找不到就退回 window），而不是元素自身的 scrollTop：
     大多数网页的滚动体是 document 或某个祖先 ``overflow:auto`` 容器。
+
+    四条来自真机缺陷的约束：
+
+    1. **``this`` 可能不是 Element**。无障碍树里文本节点的 ``backendDOMNodeId``
+       指向 ``#text``，对文本节点调 ``scrollIntoView`` 直接抛
+       ``TypeError: el.scrollIntoView is not a function``。真机实测这条异常被
+       ``Session.call`` 当成「成功但值为 None」漏过去，滚动一动不动却报 ok。
+       这里先回退到 ``parentElement``。
+    2. **必须回读滚动位置**。``scrollTo`` 到了边界不会报错，只是不动；
+       不回读就会把「没动」报成成功，调用方继续往下走并在下一步莫名失败。
+    3. **``behavior:'instant'``**。页面若设了 ``scroll-behavior: smooth``，
+       两参数形式的 ``scrollBy`` 会启动动画，立刻回读只能读到起点，
+       会把「正在滚」误判成「到边界」。
+    4. **只在目标确实看不见时才 ``scrollIntoView``**。``block:'start'`` 会把
+       元素所在的滚动容器**拉回顶部**；对同一个元素连续滚动时，每次都先归零
+       再叠加位移，永远到不了底。真机实测连滚 11 次都没碰到下边界，
+       而单次滚动看起来完全正常。
     """
     body = (
-        "var el=this;"
-        "el.scrollIntoView({block:'start'});"
-        f"var dy={int(dy)*0.8}, dx={int(dx)*0.8};"
-        "var sc=el.closest('*');"
+        # 文本节点没有 scrollIntoView / closest，只能靠 parentElement
+        "var el=(this&&this.nodeType===1)?this:(this&&this.parentElement);"
+        "if(!el) return {moved:false,target:'none',before:[0,0],after:[0,0]};"
+        "var sc=el;"
         "while(sc && sc!==document.body){"
         "  var st=getComputedStyle(sc);"
         "  if(/(auto|scroll)/.test(st.overflowY) || /(auto|scroll)/.test(st.overflowX)) break;"
         "  sc=sc.parentElement;"
         "}"
-        "var t=(sc && sc!==document.body) ? sc : window;"
-        "if(t===window){ window.scrollBy(dx*window.innerWidth, dy*window.innerHeight); }"
-        "else { t.scrollBy(dx*t.clientWidth, dy*t.clientHeight); }"
-        "return [window.scrollX, window.scrollY];"
+        "var t=(sc && sc!==document.body) ? sc : null;"
+        "var isWin=!t;"
+        "var vr=isWin?{left:0,top:0,"
+        "  right:window.innerWidth,bottom:window.innerHeight}:t.getBoundingClientRect();"
+        "var er=el.getBoundingClientRect();"
+        "var seen=er.bottom>vr.top && er.top<vr.bottom && er.right>vr.left && er.left<vr.right;"
+        "if(!seen && typeof el.scrollIntoView==='function')"
+        "  el.scrollIntoView({block:'center',behavior:'instant'});"
+        f"var dy={int(dy)}, dx={int(dx)};"
+        "var before=isWin?[window.scrollX,window.scrollY]:[t.scrollLeft,t.scrollTop];"
+        "if(isWin){"
+        "  window.scrollTo({left:before[0]+dx*0.8*window.innerWidth,"
+        "                   top:before[1]+dy*0.8*window.innerHeight,"
+        "                   behavior:'instant'});"
+        "} else {"
+        "  t.scrollTo({left:before[0]+dx*0.8*t.clientWidth,"
+        "              top:before[1]+dy*0.8*t.clientHeight,"
+        "              behavior:'instant'});"
+        "}"
+        "var after=isWin?[window.scrollX,window.scrollY]:[t.scrollLeft,t.scrollTop];"
+        "return {moved:(before[0]!==after[0]||before[1]!==after[1]),"
+        "        target:isWin?'window':'element', before:before, after:after};"
     )
     sess = Session(ws_url, timeout=timeout)
     try:
-        _call_on_node(sess, backend_node_id, body)
+        res = _call_on_node(sess, backend_node_id, body)
     finally:
         sess.close()
+    if not isinstance(res, dict) or "moved" not in res:
+        # 拿不到读数就不冒充读数：既不说成功也不说失败。
+        return None
+    if not res.get("moved"):
+        before = res.get("before") or [0, 0]
+        after = res.get("after") or [0, 0]
+        raise ComputerUseError(
+            ErrorCode.AT_EDGE,
+            f"CDP 滚动没有产生位移（{res.get('target')} "
+            f"{before[1]}→{after[1]}），已到边界或该容器根本没有可滚内容",
+            "这是终态结论：不需要重试，也不需要换通道——换个可滚祖先或换目标元素才有意义",
+        )
+    return res
+
 
 
 def type_backend(

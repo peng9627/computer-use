@@ -25,7 +25,16 @@ from computer_use import platform as plat_mod
 from computer_use.dispatcher import Dispatcher
 from computer_use.mcp_server import ComputerUse
 from computer_use.resolver import Resolver, refresh_uia
-from computer_use.types import ActionResult, ComputerUseError, ErrorCode, Role, Target, TreeSnapshot, TreeNode
+from computer_use.types import (
+    ActionResult,
+    ComputerUseError,
+    ErrorCode,
+    Rect,
+    Role,
+    Target,
+    TreeSnapshot,
+    TreeNode,
+)
 from computer_use.uia import actions as uia_actions
 from computer_use.uia import tree as uia_tree
 from computer_use.uia import win as uia_win
@@ -359,6 +368,282 @@ def test_read_reports_is_password(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# 2c) 桥接脚本的投递方式：命令行只放引导，正文走 stdin
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_script_travels_over_stdin_not_command_line(monkeypatch):
+    """桥接脚本不能整个塞进命令行：Windows 的命令行上限是 32767 字符。
+
+    ``base64(UTF-16-LE)`` 是源码的 2.67 倍。脚本涨到 16k 字符后编码出 43.8k，
+    整条命令行超限，``CreateProcess`` 直接抛 ``WinError 206``——UIA 通道在
+    Windows 上整体不可用，而报错文案指向「文件名太长」，与真实原因毫无关系。
+
+    这里把「命令行长度」变成断言：引导走 ``-EncodedCommand``，正文走 stdin。
+    """
+    import base64
+    import subprocess as sp
+
+    seen: dict[str, object] = {}
+
+    class _CP:
+        returncode = 0
+        stdout = json.dumps({"ok": True, "elements": [], "truncated": False})
+        stderr = ""
+
+    def fake_run(argv, **kw):
+        seen["argv"] = list(argv)
+        seen["input"] = kw.get("input")
+        return _CP()
+
+    monkeypatch.setattr(uia_win, "_powershell", lambda: "C:/fake/powershell.exe")
+    monkeypatch.setattr(sp, "run", fake_run)
+
+    uia_win.snapshot(1234)
+
+    argv = seen["argv"]
+    assert isinstance(argv, list)
+    # 命令行里只有短引导，正文一个字都不在
+    assert uia_win._encode(uia_win._PS_SCRIPT) not in argv
+    assert all(len(str(a)) < 2000 for a in argv), "命令行出现超长参数，会撞 32767 上限"
+    assert sum(len(str(a)) + 1 for a in argv) < 8000
+
+    # 正文确实走了 stdin，编码与 -EncodedCommand 一致（UTF-16-LE 的 base64）
+    payload = seen["input"]
+    assert isinstance(payload, str)
+    assert base64.b64decode(payload).decode("utf-16-le") == uia_win._PS_SCRIPT
+
+
+# ---------------------------------------------------------------------------
+# 2d) ScrollPattern：Windows 上的滚动走语义通道
+# ---------------------------------------------------------------------------
+
+
+def _scroll_target(native=None) -> Target:
+    return Target(
+        kind="ax",
+        element_id="e3",
+        role=Role.TEXT_AREA,
+        label="列表",
+        channel="uia",
+        native=native or {"automation_id": "scrollHost"},
+    )
+
+
+def test_scroll_is_semantic_on_uia_but_not_on_ax():
+    """``scroll`` 只在 UIA 侧有语义实现，不能进三个通道共用的语义动作集。
+
+    一旦进了 ``SEMANTIC_ACTIONS``，macOS 的滚动就会先走一条必然失败的语义路径，
+    而 AX 侧又没有坐标等价原语可降级——一次本来能工作的滚动会变成报错。
+    """
+    from computer_use.types import SEMANTIC_ACTIONS, UIA_SEMANTIC_ACTIONS
+
+    assert "scroll" in UIA_SEMANTIC_ACTIONS
+    assert "scroll" not in SEMANTIC_ACTIONS
+    assert "scroll" in uia_actions._IMPL
+
+
+def test_scroll_reuses_coord_parameter_syntax(monkeypatch):
+    """``down:3`` / ``up`` / ``right:2`` 的解析必须与坐标通道共用一套。
+
+    两套语法只会让调用方换个通道就踩到行为差异，而滚动没有通道特有的参数含义。
+    """
+    seen: list[tuple[int, str, int, int]] = []
+    monkeypatch.setattr(
+        uia_actions.uia_win, "scroll",
+        lambda wid, aid, dy=0, dx=0: seen.append((wid, aid, dy, dx)) or {
+            "ok": True, "pattern": "ScrollPatternIdentifiers.Pattern",
+            "moved": True, "percent_known": True,
+            "dy": dy, "dx": dx, "before_v": 0.0, "after_v": 40.0,
+            "before_h": -1.0, "after_h": -1.0,
+        },
+    )
+    for value in ("down:3", "up", "right:2", None):
+        uia_actions.execute(_scroll_target(), "scroll", value, 7)
+    assert seen == [
+        (7, "scrollHost", 3, 0),
+        (7, "scrollHost", -1, 0),
+        (7, "scrollHost", 0, 2),
+        (7, "scrollHost", 1, 0),
+    ]
+
+
+def test_scroll_detail_carries_percent_change(monkeypatch):
+    """「滚过了」这句话本身没有信息量，detail 必须带位移百分比。"""
+    monkeypatch.setattr(
+        uia_actions.uia_win, "scroll",
+        lambda wid, aid, dy=0, dx=0: {
+            "ok": True, "pattern": "ScrollPatternIdentifiers.Pattern",
+            "moved": True, "percent_known": True, "dy": dy, "dx": dx,
+            "before_v": 12.5, "after_v": 62.5, "before_h": -1.0, "after_h": -1.0,
+        },
+    )
+    res = uia_actions.execute(_scroll_target(), "scroll", "down:3", 7)
+    assert res.ok is True and res.uncertain is False
+    assert "12.5→62.5%" in res.detail
+
+
+def test_scroll_without_percent_is_uncertain_not_success(monkeypatch):
+    """控件不报进度百分比时无法回读验证。
+
+    报成功是数据造假，报失败会诱发一次重复滚动——只能标 uncertain。
+    """
+    monkeypatch.setattr(
+        uia_actions.uia_win, "scroll",
+        lambda wid, aid, dy=0, dx=0: {
+            "ok": False, "error": "UNVERIFIED", "pattern": "ScrollPatternIdentifiers.Pattern",
+            "moved": False, "percent_known": False, "dy": dy, "dx": dx,
+            "before_v": -1.0, "after_v": -1.0, "before_h": -1.0, "after_h": -1.0,
+        },
+    )
+    res = uia_actions.execute(_scroll_target(), "scroll", "down", 7)
+    assert res.ok is True
+    assert res.uncertain is True
+    assert "无法回读验证" in res.detail
+
+
+def test_scroll_at_edge_is_a_terminal_conclusion(monkeypatch):
+    """滚到边界不是「执行失败」，必须给独立的错误码。
+
+    报成 ACTION_UNSUPPORTED 会让调用方去换目标或降级成滚轮注入，
+    而这两种处置都不会有结果——内容就这么多。
+    """
+    _bridge(
+        monkeypatch,
+        {"ok": False, "error": "AT_EDGE", "before_v": 100.0, "after_v": 100.0,
+         "automation_id": "scrollHost", "control_type": "ControlType.Pane"},
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.scroll(42, "scrollHost", dy=3)
+    assert ei.value.code is ErrorCode.AT_EDGE
+    assert "不需要重试" in (ei.value.hint or "")
+
+
+def test_scroll_not_scrollable_points_at_another_target(monkeypatch):
+    """不可滚时报 ACTION_UNSUPPORTED，提示必须指向「换目标/换通道」。"""
+    _bridge(
+        monkeypatch,
+        {"ok": False, "error": "NOT_SCROLLABLE", "message": "控件自报不可滚动",
+         "vertically_scrollable": False, "horizontally_scrollable": False,
+         "automation_id": "staticPanel", "control_type": "ControlType.Pane"},
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.scroll(42, "staticPanel", dy=1)
+    assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
+    assert "staticPanel" in ei.value.message
+    hint = ei.value.hint or ""
+    assert "可滚" in hint and "quiet=false" in hint
+
+
+def test_scroll_passes_direction_through_env(monkeypatch):
+    """``dy/dx`` 必须真的传到桥接进程：方向错了会往上滚，而且看起来一切正常。"""
+    import subprocess as sp
+
+    seen: dict[str, object] = {}
+
+    class _CP:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps({
+            "ok": True, "pattern": "ScrollPatternIdentifiers.Pattern",
+            "moved": True, "percent_known": True, "dy": -2, "dx": 1,
+            "before_v": 50.0, "after_v": 10.0, "before_h": 0.0, "after_h": 5.0,
+        })
+
+    def fake_run(argv, **kw):
+        seen["env"] = kw.get("env") or {}
+        return _CP()
+
+    monkeypatch.setattr(uia_win, "_powershell", lambda: "C:/fake/powershell.exe")
+    monkeypatch.setattr(sp, "run", fake_run)
+    uia_win.scroll(9, "scrollHost", dy=-2, dx=1)
+    env = seen["env"]
+    assert isinstance(env, dict)
+    assert env["CU_UIA_ACTION"] == "scroll"
+    assert env["CU_UIA_SCROLL"] == "-2,1"
+    assert env["CU_UIA_TARGET"] == "scrollHost"
+
+
+def test_uia_scroll_does_not_require_foreground(monkeypatch):
+    """UIA 目标的 scroll 走 IPC，安静模式下不该被前台闸门拦下。
+
+    这正是补 ScrollPattern 的全部意义：坐标通道的滚轮注入由前台应用接收，
+    所以「往下看一屏」过去必须抢前台。
+    """
+    from computer_use import windows as win_mod
+    from computer_use.types import Rect, WindowInfo
+
+    monkeypatch.setattr(
+        uia_actions, "execute",
+        lambda *a, **kw: ActionResult(
+            ok=True, element_id="e0", action="scroll", channel="uia",
+            detail="UIA ScrollPattern 0→40%",
+        ),
+    )
+    r = Resolver()
+    node = TreeNode(element_id="e0", role=Role.TEXT_AREA, label="列表",
+                    bounds=Rect(10, 10, 200, 120))
+    snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
+    r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "scrollHost"}])
+
+    monkeypatch.setattr(
+        win_mod, "get_window",
+        lambda wid: WindowInfo(window_id=wid, pid=1, app="x", title="t",
+                               bounds=Rect(0, 0, 800, 600)),
+    )
+    monkeypatch.setattr(win_mod, "is_front_window", lambda wid: False)
+
+    res = Dispatcher(r).act(pid=1, window_id=2, element_id="e0",
+                            action="scroll", value="down:3", quiet=True)
+    assert res.ok is True
+    assert res.channel == "uia"
+    assert res.degraded is False
+
+
+def test_uia_scroll_at_edge_does_not_degrade_to_wheel(monkeypatch):
+    """边界是终态结论：降级成滚轮注入只会再撞一次边界，还顺手抢了前台。"""
+
+    def boom(*a, **kw):
+        raise ComputerUseError(ErrorCode.AT_EDGE, "已经滚到底部")
+
+    monkeypatch.setattr(uia_actions, "execute", boom)
+    r = Resolver()
+    node = TreeNode(element_id="e0", role=Role.TEXT_AREA, label="列表",
+                    bounds=Rect(10, 10, 200, 120))
+    snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
+    r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "scrollHost"}])
+
+    with pytest.raises(ComputerUseError) as ei:
+        Dispatcher(r).act(pid=1, window_id=2, element_id="e0",
+                          action="scroll", value="down", quiet=True)
+    assert ei.value.code is ErrorCode.AT_EDGE
+
+
+def test_uia_scroll_failure_in_quiet_mode_names_both_paths(monkeypatch):
+    """语义滚动失败且安静模式不降级时，消息要同时给出原因与出口。
+
+    只说「不支持」会让调用方去换目标；只说「要前台」会让它以为是自己发了滚轮。
+    """
+
+    def boom(*a, **kw):
+        raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "控件接受了调用但没有位移")
+
+    monkeypatch.setattr(uia_actions, "execute", boom)
+    r = Resolver()
+    node = TreeNode(element_id="e0", role=Role.TEXT_AREA, label="列表",
+                    bounds=Rect(10, 10, 200, 120))
+    snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
+    r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "scrollHost"}])
+
+    with pytest.raises(ComputerUseError) as ei:
+        Dispatcher(r).act(pid=1, window_id=2, element_id="e0",
+                          action="scroll", value="down", quiet=True)
+    assert "没有位移" in ei.value.message
+    assert "不降级为滚轮注入" in ei.value.message
+    assert "quiet=false" in (ei.value.hint or "")
+
+
+# ---------------------------------------------------------------------------
 # 3) resolver：UIA 快照必须标成 uia，而不是冒充 ax
 # ---------------------------------------------------------------------------
 
@@ -571,6 +856,15 @@ $xaml = @"
     <CheckBox x:Name="chkToggle"
               AutomationProperties.AutomationId="chkToggle"
               Margin="0,16,0,0" Content="Toggle"/>
+    <!-- 可滚容器：ScrollPattern 的真实宿主。
+         必须放足够多的子项，否则内容不满一屏时 VerticallyScrollable 为 False，
+         用例会退化成「控件自报不可滚」而不是验证滚动本身。 -->
+    <ScrollViewer x:Name="scrollHost"
+                  AutomationProperties.AutomationId="scrollHost"
+                  Margin="0,16,0,0" Height="80"
+                  VerticalScrollBarVisibility="Visible">
+      <StackPanel x:Name="scrollList"/>
+    </ScrollViewer>
   </StackPanel>
 </Window>
 "@
@@ -583,9 +877,18 @@ $win = [System.Windows.Markup.XamlReader]::Load([System.Xml.XmlReader]::Create($
 $lbl = $win.FindName('lblState')
 $btn = $win.FindName('btnPress')
 $chk = $win.FindName('chkToggle')
+$list = $win.FindName('scrollList')
 
 $btn.Add_Click({ $lbl.Text = 'INVOKED' })
 $chk.Add_Click({ $lbl.Text = 'TOGGLED' })
+
+# 60 项 × 20px 远高于 80px 的可视高度，保证内容真的溢出、ScrollPattern 自报可滚。
+for ($i = 0; $i -lt 60; $i++) {
+  $row = New-Object System.Windows.Controls.TextBlock
+  $row.Text = "row $i"
+  $row.Height = 20
+  [void]$list.Children.Add($row)
+}
 
 $win.Show()
 $handle = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle
@@ -693,6 +996,52 @@ def test_press_checkbox_uses_toggle_pattern(wpf_fixture):
     hwnd = int(wpf_fixture["hwnd"])
     data = uia_win.press(hwnd, "chkToggle")
     assert data["pattern"] == "TogglePatternIdentifiers.Pattern"
+
+
+@requires_wpf
+def test_snapshot_marks_scroll_only_when_scrollable(wpf_fixture):
+    """树里的 ``scroll`` 必须来自「实测可滚」，不能来自「有这个 Pattern」。
+
+    静态容器同样暴露 ScrollPattern 却自报不可滚；只判 Pattern 存在会让树里
+    挂满 scroll，模型照着发过去只会拿到 NOT_SCROLLABLE。
+    """
+    hwnd = int(wpf_fixture["hwnd"])
+    elements, _, _ = uia_win.snapshot(hwnd)
+    by_id = {e["automation_id"]: e for e in elements if e.get("automation_id")}
+    assert "scrollHost" in by_id, "夹具里的可滚容器没被采到"
+    assert "scroll" in (by_id["scrollHost"].get("actions") or [])
+    # 按钮不是滚动的宿主：它不该挂 scroll，否则模型会以为按钮能滚
+    assert "scroll" not in (by_id.get("btnPress", {}).get("actions") or [])
+
+
+@requires_wpf
+def test_scroll_pattern_changes_vertical_percent(wpf_fixture):
+    """真机：``ScrollPattern`` 真的把内容滚下去了，且回读百分比确实变大。
+
+    这条是整个 ScrollPattern 实现的存在理由——用替身只能证明「我们调了
+    ``Scroll()``」，证明不了「内容真的动了」。
+    """
+    hwnd = int(wpf_fixture["hwnd"])
+    data = uia_win.scroll(hwnd, "scrollHost", dy=1)
+    assert data["pattern"] == "ScrollPatternIdentifiers.Pattern"
+    assert data["vertically_scrollable"] is True
+    assert data["after_v"] > data["before_v"], (
+        f"滚动后百分比没变：{data['before_v']} → {data['after_v']}"
+    )
+
+
+@requires_wpf
+def test_scroll_back_to_edge_is_reported_as_at_edge(wpf_fixture):
+    """滚回顶部后再往上滚：必须报 AT_EDGE，而不是「成功但什么都没动」。"""
+    hwnd = int(wpf_fixture["hwnd"])
+    # 先确保不在顶部（上一个用例可能已经滚过；顺序无关地先往下走一格）
+    uia_win.scroll(hwnd, "scrollHost", dy=1)
+    up = uia_win.scroll(hwnd, "scrollHost", dy=-1)
+    assert up["before_v"] > up["after_v"] or up["after_v"] == 0.0
+
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.scroll(hwnd, "scrollHost", dy=-1)
+    assert ei.value.code is ErrorCode.AT_EDGE
 
 
 @requires_wpf

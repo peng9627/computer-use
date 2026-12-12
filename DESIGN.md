@@ -500,8 +500,13 @@ CDP 节点的 ID 前缀 `c*`。`act('c0','click')` 在页面内 `scrollIntoView(
 
 `right_click` / `double_click` / `scroll` 同样在页面内派发：右键发 `contextmenu`（`button: 2`，
 不能用 `click()`，后者只产生主键语义）；双击发两次带 `detail` 的 `click` 再补 `dblclick`；
-滚动先 `scrollIntoView()`，再找最近的 `overflow: auto|scroll` 祖先（退回 window）做 `scrollBy`，
-步长取可视区的 0.8 倍。
+滚动先判定目标是否真在可视区内（`getBoundingClientRect` 与视口/祖先相交），只有看不见时才
+`scrollIntoView({block:'center'})`；随后找最近的可滚祖先（`overflow` 为 `auto`/`scroll`，元素本身不可滚时
+先回退到 `parentElement`，因为无障碍树里的文本节点 `backendDOMNodeId` 指向 `#text`，而 `#text` 没有
+`scrollIntoView`），用 `scrollTo({top, behavior:'instant'})` 滚一步（步长取可视区 0.8 倍），
+再回读位置：没位移就报 `AT_EDGE`（终态，不假装成功）。两个约束都源自实测：
+两参数 `scrollBy` 在页面设了 `scroll-behavior: smooth` 时只启动动画，立即回读会把动画未起步误判成到边；
+而无条件 `scrollIntoView({block:'start'})` 会把容器拉回顶部，连续滚动永远到不了底。
 
 `middle_click` 与 `triple_click` **刻意不在本通道实现**：DOM 派发的 `auxclick` 不会打开新标签页，
 三击也选不中整行（浏览器原生行为不在 JS 事件层复现），做一个「看起来支持」的动作名，
@@ -604,6 +609,7 @@ flowchart TD
 
 `act` 的 `action`：`press / set_value / focus / increment / decrement`（语义）与
 `click / right_click / middle_click / double_click / triple_click / scroll / drag / type_text / key_press`（注入）。
+`scroll` 在 Windows 的 UIA 目标上会先走 `ScrollPattern`（语义，见下方参数表后的说明），失败或不可滚时才落到注入。
 
 > [!IMPORTANT]
 > `screenshot` 的 `fmt` 是**白名单**：`png / jpeg / jpg / tiff`。`fmt` 会被拼进输出文件名，
@@ -627,6 +633,13 @@ flowchart TD
 | `scroll` | `up` / `down` / `left` / `right` / `方向:格数` | 先 `move()` 再滚；缺省 `down` |
 | `drag` | `"x,y"` | 终点必须是**全局逻辑坐标**（与 `list_windows` 的 bounds 同系），不提供相对位移 |
 | `key_press` | `cmd+shift+t` | 修饰键按 `+` 分隔；连续 `++` 之间的空段视为字面 `+` |
+
+`scroll` 是唯一会**按通道改变实现**的注入动作：目标在 UIA 通道上且控件实测可滚时，
+走 `ScrollPattern`（纯 IPC、不要求前台、无需 `quiet=false`），参数仍由同一个
+`parse_scroll` 解析，所以 `down:3` 在两条路径上含义一致；控件不可滚、语义调用失败且
+`quiet=false` 时才投影成坐标目标做滚轮注入。`AT_EDGE` 在任何情况下都不投影——
+边界不是注入能解决的问题，投影只会再撞一次边界。AX 侧没有语义等价物，`scroll`
+在那里始终是注入动作。
 
 中键与三击各自有一条不出现在参数表里的实现约束：
 
@@ -716,7 +729,7 @@ computer-use/
 │   │   ├── actions.py         # 语义动作
 │   │   └── observer.py        # AXObserver 变更等待
 │   ├── uia/                   # Windows 语义通道（与 ax/ 同级，只共享 TreeSnapshot）
-│   │   ├── win.py             # PowerShell 桥接：snapshot / press / set_value / focus / increment / decrement / read
+│   │   ├── win.py             # PowerShell 桥接：snapshot / press / set_value / focus / increment / decrement / scroll / read
 │   │   ├── tree.py            # 扁平 UIA 列表（带 depth）→ 压缩树，ControlType → Role
 │   │   └── actions.py         # 语义动作（按 AutomationId 重新定位）
 │   ├── vision/
@@ -737,8 +750,8 @@ computer-use/
 |---|---|
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus 均生效；采集 5~544 节点，噪声已裁剪）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
-| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 仅离线验证；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，657 项单测通过（共 662 项，5 项 Windows 专属用例在 macOS 上跳过：需要 Windows PowerShell 5.1 与真 WPF 窗口；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝） |
+| vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 仅离线验证（Windows 沙箱专门排查过一轮：完整性 High、session 1、`SetThreadDesktop` 能切到 `Default`、`SetCursorPos` 能移光标，但 `MOVE`/`LEFTDOWN`/`LEFTUP` 一律返回 `0` + `ERROR_ACCESS_DENIED(5)`，`BlockInput(FALSE)` 也解不开；夹具窗口又只能建在隔离桌面 `exebox-*` 而注入只去 `Default`。属环境限制而非功能判定，换能注入的桌面再验）；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
+| resolver / dispatcher | 已实现，Windows 实测 673 passed / 6 skipped（共 679 项；6 项跳过全因缺 pyobjc，是 macOS 专属用例。macOS 侧数字另计，本轮未复跑；含降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`） |
 | mcp_server | 已实现，7 个工具，工具层端到端验证 |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期；节点带 `actions`（按角色 + `focusable`/`disabled`/`readonly` 推断，见 §7.5，真机核对 press 真触发监听器、`type_text` 真改 value、禁用控件不报） |
@@ -750,6 +763,7 @@ computer-use/
 | 截图缓存清理（`prune_shots`） | 已实现；TTL、硬水位（按 mtime 删最旧）、单次批量上限、不碰外部文件均有单测，真机验证删除 3 个旧图 |
 | 安静模式（`quiet`） | 已实现，真机验证（后台 click/type_text/key_press 全拒且前台未变；press 降级拒绝保留原动作名） |
 | Windows 语义通道（`uia`） | 已实现，真机验证（计算器：`get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `8+8=16`，全程不动前台）。与 AX 并列、只共享 `TreeSnapshot`：AX 是逐属性 IPC 递归，UIA 是一次性取子树再内存重整，裁剪策略不能共用 |
+| UIA 语义滚动（`ScrollPattern`） | 已实现，真机验证（WPF 夹具 `ScrollViewer` 内 60 行文本，92 节点）：`down:1` 0% → 1.10%、`down:3` 1.10% → 10.68%、`up:1` 10.68% → 9.59%，`moved=true` 且滚动前后前台窗口 id 完全一致；再往上滚到 0% 报 `AT_EDGE`。`actions` 只在控件**自报** `VerticallyScrollable`/`HorizontallyScrollable` 时才给 `scroll`；`AT_EDGE` 是独立终态错误码，任何 `quiet` 取值下都不降级成滚轮注入；`VerticalScrollPercent` 读不到（自绘列表返回 -1）时标 `uncertain=true` 而不是冒充成功 |
 
 ## 13. 迭代顺序
 
@@ -841,6 +855,20 @@ computer-use/
     - 真机验证方式：`CGEventTap` 被动监听系统事件流（不看返回值）。三击实测
       `Down/Up × 3，clickState = 1,2,3`；中键实测 `OtherMouseDown(25)/OtherMouseUp(26)`
       且 `buttonNumber == 2`，无左键混入
+
+16. ~~UIA `ScrollPattern`：让 Windows 滚动也进「不打扰」行列~~ ✅
+    - 判据是「控件自报可滚」（`VerticallyScrollable` / `HorizontallyScrollable`）而不是
+      「有 ScrollPattern」：静态容器也暴露 Pattern，只判存在会让树里挂满不可用的 `scroll`
+    - 滚完回读 `VerticalScrollPercent` / `HorizontalScrollPercent`：`Scroll()` 到边界不抛异常、
+      只是不动作，不回读就会把「没动」报成成功
+    - 新增终态错误码 `AT_EDGE`，任何 `quiet` 取值下都不降级成滚轮注入——降级只会再撞一次边界
+    - `scroll` 单独放在 `UIA_SEMANTIC_ACTIONS`，不进共用 `SEMANTIC_ACTIONS`：AX 侧没有语义等价物，
+      并进去会让 macOS 滚动先走一条必然失败的路径且无坐标原语可降级
+    - 真机证据（WPF 夹具 `ScrollViewer` + 60 行文本，92 节点）：`down:1` 0% → 1.10%、
+      `down:3` 1.10% → 10.68%、`up:1` 10.68% → 9.59%，`moved=true`；
+      滚动前后前台窗口 id 一致；再往上滚报 `AT_EDGE`
+    - `tests/test_uia.py`(13)：通道归属、参数复用、detail 带百分比、无百分比标 uncertain、
+      边界是终态、不可滚时指向另一个目标、方向透传、不需前台、边界不降级、安静模式失败点明两条路
     - `tests/test_coords_actions.py`：三击 `clickState` 曲线、中键事件类型与按钮号、
       未知按钮名零事件、`count` 取 `0/-1/4` 均拒绝
 
@@ -923,8 +951,23 @@ computer-use/
 替代手段：要改行为就改代码并在测试里留下依据。真正需要用户自定义的只有危险词清单，
 那已经有 `policy` 文件了。
 
-### 仍未实现、且不打算声称已验证的一项
+### 曾经的第六项：UIA `ScrollPattern`（已补齐）
 
-**UIA `ScrollPattern`**：Windows 上的滚动目前只能靠鼠标注入，而注入要求前台。补上 Pattern
-能让 Windows 滚动也进「不打扰」行列。它**未实现**，且开发机是 macOS、无 Windows 环境，
-即使现在写也只能给单测——所以不做半成品，也不把它写进任何「已验证」清单。
+原记录是「不做」：Windows 上的滚动只能靠鼠标注入，而注入要求前台，补上 `ScrollPattern`
+能让 Windows 滚动也进「不打扰」行列；但当时开发机是 macOS，写出来只能给单测，
+不做半成品。现在有 Windows + WPF 环境，按同一套标准（真机跑出数字才写进状态表）实现了。
+四条设计选择各自对应一种具体故障：
+
+1. **判「可滚」而不是判「有 Pattern」**。静态容器同样暴露 `ScrollPattern`，只是自报
+   `VerticallyScrollable=false`。只判 Pattern 存在会让树里几乎所有容器挂上 `scroll`，
+   模型照着发必然拿到 `NOT_SCROLLABLE`，而错误信息里没有任何线索指向「这个容器本来不滚」。
+2. **滚完回读百分比**。`Scroll()` 到边界**不抛异常、只是不动作**，不回读就会把「一动不动」
+   报成成功，调用方继续往下走并在下一步莫名失败。回读不变即 `AT_EDGE`。
+3. **`AT_EDGE` 独立成码**。它和 `ACTION_UNSUPPORTED` 的处置完全相反：后者该换目标或换通道，
+   前者只能接受。混在一起，调用方要么白白换目标，要么降级成滚轮注入把边界再撞一次。
+4. **读不到百分比时标 `uncertain`**。自绘列表的 `VerticalScrollPercent` 恒为 -1。
+   此时声称成功是数据造假（可能根本没动），报失败又诱发重复滚动，只能如实说「做了但验不了」。
+
+另一个刻意的克制：`scroll` **不进**共用的 `SEMANTIC_ACTIONS`，而是单独的
+`UIA_SEMANTIC_ACTIONS`。AX 侧没有滚屏语义等价物，把它并进去会让 macOS 的 `scroll`
+先走一条必然失败的语义路径，失败后又没有坐标等价原语可以降级——把本来能工作的滚动变成报错。

@@ -16,7 +16,14 @@ from __future__ import annotations
 
 import time
 
-from ..types import ActionResult, ComputerUseError, ErrorCode, SEMANTIC_ACTIONS, Target
+from ..types import (
+    ActionResult,
+    ComputerUseError,
+    ErrorCode,
+    SEMANTIC_ACTIONS,
+    Target,
+    UIA_SEMANTIC_ACTIONS,
+)
 from . import win as uia_win
 
 #: 有对应 UIA 实现的动作。 ``set_value`` 需要额外参数，``increment`` /
@@ -31,6 +38,7 @@ _IMPL: dict[str, str] = {
     "focus": "focus",
     "increment": "increment",
     "decrement": "decrement",
+    "scroll": "scroll",
 }
 
 
@@ -67,10 +75,10 @@ def _automation_id_of(target: Target) -> str:
 
 def execute(target: Target, action: str, value: str | None, window_id: int) -> ActionResult:
     started = time.perf_counter()
-    if action not in SEMANTIC_ACTIONS:
+    if action not in SEMANTIC_ACTIONS and action not in UIA_SEMANTIC_ACTIONS:
         raise ComputerUseError(
             ErrorCode.ACTION_UNSUPPORTED,
-            f"动作 {action} 不属于语义动作集 {SEMANTIC_ACTIONS}",
+            f"动作 {action} 不属于语义动作集 {SEMANTIC_ACTIONS + UIA_SEMANTIC_ACTIONS}",
         )
     fn_name = _IMPL.get(action)
     if fn_name is None:  # pragma: no cover - SEMANTIC_ACTIONS 与 _IMPL 同步维护
@@ -89,6 +97,13 @@ def execute(target: Target, action: str, value: str | None, window_id: int) -> A
                     ErrorCode.ACTION_UNSUPPORTED, "set_value 需要提供 value 参数"
                 )
             data = fn(window_id, automation_id, value)
+        elif action == "scroll":
+            # 语法必须与坐标通道共用一套：两套「down:3」的解析只会让调用方
+            # 在换通道时踩到行为差异，而滚动本身没有通道特有的参数含义。
+            from ..vision.coords import parse_scroll
+
+            dy, dx = parse_scroll(value)
+            data = fn(window_id, automation_id, dy=dy, dx=dx)
         else:
             data = fn(window_id, automation_id)
     except ComputerUseError as e:
@@ -112,6 +127,22 @@ def execute(target: Target, action: str, value: str | None, window_id: int) -> A
     # 不提供任何信息，调用方无法判断行为是否符合预期。
     pattern = str(data.get("pattern") or "")
     detail = f"UIA {pattern}" if pattern else f"UIA {action}"
+    uncertain = False
+    if action == "scroll":
+        # 滚动的成败只能靠位移证明，所以 detail 必须带百分比：调用方需要
+        # 「滚了多少」而不只是「滚过了」。读不到百分比时如实标 uncertain——
+        # 报成功是造假，报失败会诱发重复滚动。
+        before_v, after_v = data.get("before_v"), data.get("after_v")
+        before_h, after_h = data.get("before_h"), data.get("after_h")
+        detail = (
+            f"UIA ScrollPattern dy={data.get('dy')} dx={data.get('dx')}"
+            f"，垂直 {before_v}→{after_v}%，水平 {before_h}→{after_h}%"
+        )
+        if data.get("at_edge"):
+            detail += "（已到边界）"
+        if not data.get("percent_known", True):
+            uncertain = True
+            detail += "；控件不报进度百分比，位移无法回读验证"
     return ActionResult(
         ok=True,
         element_id=target.element_id,
@@ -119,4 +150,5 @@ def execute(target: Target, action: str, value: str | None, window_id: int) -> A
         channel="uia",
         elapsed_ms=(time.perf_counter() - started) * 1000,
         detail=detail,
+        uncertain=uncertain,
     )

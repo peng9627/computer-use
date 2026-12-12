@@ -844,8 +844,11 @@ def _select_siblings(builder: "_Builder", app, win, menu_bar) -> list[TreeNode]:
 
 def actions_of(el) -> tuple[str, ...]:
     # 注意：AXActions 不是可读属性，必须用 AXUIElementCopyActionNames 专门查询。
-    AS = _AS()
     try:
+        # ``_AS()`` 在非 macOS 上直接抛 PLATFORM_UNSUPPORTED。动作列表是采集的
+        # 附赠信息（``build_full`` 靠它判 has_action），不能让它把整次遍历带崩：
+        # 与 ``value_settable`` 同一条理由——能力缺失只降级，不抛。
+        AS = _AS()
         err, names = AS.AXUIElementCopyActionNames(el, None)
     except Exception:
         return ()

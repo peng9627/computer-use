@@ -589,8 +589,16 @@ class ComputerUse:
             detail = "DOM dblclick"
         elif action == "scroll":
             dy, dx = coords.parse_scroll(value)
-            cdp.scroll_backend(port, ws, backend, dy, dx)
-            detail = f"DOM scroll dy={dy} dx={dx}"
+            res = cdp.scroll_backend(port, ws, backend, dy, dx)
+            # 回读结果决定 detail 说什么：拿不到读数时不能编一个「已滚动」
+            if isinstance(res, dict) and res.get("before") and res.get("after"):
+                b, a = res["before"], res["after"]
+                detail = (
+                    f"DOM scroll dy={dy} dx={dx}，{res.get('target')} "
+                    f"({b[0]},{b[1]})→({a[0]},{a[1]})"
+                )
+            else:
+                detail = f"DOM scroll dy={dy} dx={dx}（位置未回读，位移无法验证）"
         elif action == "type_text":
             if not value:
                 raise ComputerUseError(ErrorCode.UNRESOLVABLE, "type_text 需要 value")

@@ -59,8 +59,18 @@ class Rect:
 
 Channel = Literal["ax", "vision", "cdp", "uia"]
 
-#: 走语义动作（不产生系统级输入事件），风险最低
+#: 走语义动作（不产生系统级输入事件），风险最低。
+#: 三个通道共同的语义动作都在这里；只在某一条通道成立的语义动作单独列出，
+#: 见 ``UIA_SEMANTIC_ACTIONS``。
 SEMANTIC_ACTIONS = ("press", "set_value", "focus", "increment", "decrement")
+
+#: 只有 UIA 通道有语义实现的动作。
+#:
+#: ``scroll`` 在 Windows 上走 ``ScrollPattern``（跨进程 IPC，不动前台），
+#: 但它**不能**进 ``SEMANTIC_ACTIONS``：AX 侧没有等价物（macOS 滚屏只能注入
+#: 滚轮事件），放进去会让 macOS 的滚动走一条立刻就失败的语义路径，
+#: 而失败后又找不到坐标等价原语，最终把一次本来能工作的滚动变成报错。
+UIA_SEMANTIC_ACTIONS = ("scroll",)
 
 #: 必须落到坐标注入或键盘模拟的高风险动作
 INJECTION_ACTIONS = (
@@ -295,6 +305,10 @@ class ErrorCode(StrEnum):
     #: 调用方会去查权限、改坐标，而真正缺的是实现。
     PLATFORM_UNSUPPORTED = "PLATFORM_UNSUPPORTED"
     TIMEOUT = "TIMEOUT"
+    #: 滚动已经到内容边界（顶部/底部）。它不是执行失败，而是「内容就这么多」：
+    #: 重试无用，降级成滚轮注入也无用。单列一个码是为了让调用方能把这件事
+    #: 当成终态结论，而不是当成一次可重试的失败去反复尝试。
+    AT_EDGE = "AT_EDGE"
     INTERNAL = "INTERNAL"
 
 
