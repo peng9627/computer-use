@@ -55,8 +55,11 @@ $TS = [System.Windows.Automation.TreeScope]
 
 # 目标桌面名由 Python 侧决定：默认 Default（用户交互桌面）。
 # 不写死在脚本里，是因为多用户 / 远程会话的交互桌面名未必叫 Default。
+# 显式指定与默认值必须区别对待：显式指定而拿不到句柄时，继续在「别的桌面」
+# 上执行会把「桌面选错」静默变成「随手在当前桌面干活」，结果看着像成功。
 $desktopName = $env:CU_UIA_DESKTOP
-if ([string]::IsNullOrEmpty($desktopName)) { $desktopName = 'Default' }
+$desktopExplicit = -not [string]::IsNullOrEmpty($desktopName)
+if (-not $desktopExplicit) { $desktopName = 'Default' }
 
 # 快照预算：节点数与单字段文本长度。默认值写在这里而不是 Python 侧，
 # 是因为遍历发生在本进程内，中途改不了上限；Python 只能把预算提前传进来。
@@ -71,7 +74,10 @@ if (-not [string]::IsNullOrEmpty($env:CU_UIA_TEXT_LIMIT)) { $textLimit = [int]$e
 # 消息完全指向错误的方向（看起来像句柄失效）。
 $sig = @'
 using System;
+using System.Text;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+
 public class CuDesktop {
   [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
   public static extern IntPtr OpenDesktop(string name, uint flags, bool inherit, uint access);
@@ -79,6 +85,76 @@ public class CuDesktop {
   public static extern bool SetThreadDesktop(IntPtr h);
   [DllImport("user32.dll", SetLastError=true)]
   public static extern bool CloseDesktop(IntPtr h);
+  [DllImport("kernel32.dll")]
+  public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll", SetLastError=true)]
+  public static extern IntPtr GetThreadDesktop(uint id);
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern bool GetUserObjectInformation(IntPtr h, int i, StringBuilder b, uint n, out uint need);
+  [DllImport("user32.dll", SetLastError=true)]
+  public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", SetLastError=true)]
+  public static extern bool IsWindow(IntPtr h);
+
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  static extern IntPtr OpenWindowStation(string name, bool inherit, uint access);
+  [DllImport("user32.dll", SetLastError=true)]
+  static extern bool CloseWindowStation(IntPtr h);
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  static extern bool EnumDesktops(IntPtr hwinsta, EnumDesktopProc cb, IntPtr p);
+  [DllImport("user32.dll", SetLastError=true)]
+  static extern bool EnumDesktopWindows(IntPtr hdesk, EnumWindowsProc cb, IntPtr p);
+  delegate bool EnumDesktopProc(IntPtr name, IntPtr p);
+  delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr p);
+
+  /// 当前线程所在桌面名。拿不到返回空串。
+  public static string ThreadDesktopName() {
+    IntPtr h = GetThreadDesktop(GetCurrentThreadId());
+    if (h == IntPtr.Zero) return "";
+    var sb = new StringBuilder(260);
+    uint need;
+    if (!GetUserObjectInformation(h, 2, sb, 520, out need)) return "";
+    return sb.ToString();
+  }
+
+  /// 本窗口站（WinSta0）下的全部桌面名。
+  public static string[] DesktopNames() {
+    var list = new List<string>();
+    IntPtr ws = OpenWindowStation("WinSta0", false, 0x0001 | 0x0100 | 0x0002);
+    if (ws == IntPtr.Zero) return list.ToArray();
+    try {
+      EnumDesktopProc cb = delegate(IntPtr name, IntPtr p) {
+        string s = Marshal.PtrToStringUni(name);
+        if (!string.IsNullOrEmpty(s)) list.Add(s);
+        return true;
+      };
+      EnumDesktops(ws, cb, IntPtr.Zero);
+      GC.KeepAlive(cb);
+    } finally { CloseWindowStation(ws); }
+    return list.ToArray();
+  }
+
+  /// 这个窗口落在哪张桌面。找不到返回空串。
+  /// 为什么需要它：FromHandle 在别的桌面上只会抛 "Unrecognized error"，
+  /// 与「窗口已关闭」的表现完全一致；不反查桌面名就只能瞎猜。
+  public static string FindWindowDesktop(long target) {
+    IntPtr t = new IntPtr(target);
+    foreach (string n in DesktopNames()) {
+      IntPtr h = OpenDesktop(n, 0, false, 0x0001 | 0x0040);
+      if (h == IntPtr.Zero) continue;
+      try {
+        bool hit = false;
+        EnumWindowsProc cb = delegate(IntPtr w, IntPtr p) {
+          if (w == t) { hit = true; return false; }
+          return true;
+        };
+        EnumDesktopWindows(h, cb, IntPtr.Zero);
+        GC.KeepAlive(cb);
+        if (hit) return n;
+      } finally { CloseDesktop(h); }
+    }
+    return "";
+  }
 }
 '@
 try { Add-Type -TypeDefinition $sig } catch { }
@@ -86,6 +162,8 @@ try { Add-Type -TypeDefinition $sig } catch { }
 $desktop = [IntPtr]::Zero
 $desktopError = 0
 $threadSwitched = $false
+$threadDesktop = ''
+try { $threadDesktop = [CuDesktop]::ThreadDesktopName() } catch { }
 try {
   # 0x017F = READOBJECTS|CREATEWINDOW|CREATEMENU|HOOKCONTROL|JOURNAL*|ENUMERATE|WRITEOBJECTS|SWITCHDESKTOP
   $desktop = [CuDesktop]::OpenDesktop($desktopName, 0, $false, 0x017F)
@@ -98,22 +176,92 @@ try {
   }
 } catch { }
 
+$window = [IntPtr][long]$env:CU_UIA_WINDOW
+$root = $null
 try {
-  $root = $AE::FromHandle([IntPtr][long]$env:CU_UIA_WINDOW)
+  $root = $AE::FromHandle($window)
 } catch {
   $root = $null
 }
 
 if ($null -eq $root) {
-  # 区分「桌面拿不到」与「窗口真的不存在」：两者对调用方的处置完全不同。
-  # 前者是环境/权限问题，后者是窗口关了。混成一个错误码会让排查方向全错。
+  # 三种失败原因对调用方的处置完全不同，必须分开报：
+  #   DESKTOP_UNAVAILABLE —— 指定（或默认）的桌面根本打不开：环境/权限问题。
+  #   DESKTOP_MISMATCH    —— 桌面打得开，但窗口不在这张桌面上：桌面名选错了。
+  #   WINDOW_NOT_FOUND    —— 窗口确实不存在（已关闭 / 句柄早就失效）。
+  # 混成一个码会让排查方向全错：用户会去查 list_windows，而真正要改的
+  # 是 CU_UIA_DESKTOP，或者干脆重开目标程序。
+  #
+  # 先反查窗口真实落在哪张桌面：这是唯一能把「桌面选错」与「窗口没了」
+  # 分开的证据。反查为空表明确实不存在，此时才报 WINDOW_NOT_FOUND。
+  #
+  # 变量名不能叫 $home：PowerShell 里 $HOME 是只读自动变量（大小写不敏感），
+  # 赋值会抛 VariableNotWritable，配合 $ErrorActionPreference='Stop' 直接把整个
+  # 脚本打断，stdout 空掉、退出码 1，上层只能报成 INTERNAL——本来要修的静默
+  # 误报，换个名字就变成了另一种误报。
+  $windowDesktop = ''
+  try { $windowDesktop = [CuDesktop]::FindWindowDesktop($window.ToInt64()) } catch { }
   if ($desktop -eq [IntPtr]::Zero) {
-    [ordered]@{ ok = $false; error = 'DESKTOP_UNAVAILABLE'; desktop = $desktopName; code = $desktopError } | ConvertTo-Json -Compress
+    [ordered]@{
+      ok = $false
+      error = 'DESKTOP_UNAVAILABLE'
+      desktop = $desktopName
+      code = $desktopError
+      home_desktop = $windowDesktop
+    } | ConvertTo-Json -Compress
+  } elseif (-not [string]::IsNullOrEmpty($windowDesktop) -and $windowDesktop -ne $desktopName) {
+    [ordered]@{
+      ok = $false
+      error = 'DESKTOP_MISMATCH'
+      desktop = $desktopName
+      actual_desktop = $windowDesktop
+      window_desktop = $windowDesktop
+      thread_desktop = $threadDesktop
+    } | ConvertTo-Json -Compress
   } else {
-    [ordered]@{ ok = $false; error = 'WINDOW_NOT_FOUND' } | ConvertTo-Json -Compress
+    [ordered]@{ ok = $false; error = 'WINDOW_NOT_FOUND'; home_desktop = $windowDesktop } | ConvertTo-Json -Compress
   }
   if ($desktop -ne [IntPtr]::Zero -and -not $threadSwitched) { [void][CuDesktop]::CloseDesktop($desktop) }
   exit 0
+}
+
+if ($desktopExplicit -and $desktop -eq [IntPtr]::Zero) {
+  # FromHandle 成功不代表桌面选对了：它只要求窗口对**当前线程**可见。窗口恰好
+  # 就在代理自己的桌面上时，FromHandle 照样拿得到树，于是「桌面名写错」被静默
+  # 变成「在当前桌面正常干活」，调用方以为自己的配置生效了。
+  # 显式指定桌面却打不开时到此为止，否则这一步的语义就是假的。
+  $windowDesktop = ''
+  try { $windowDesktop = [CuDesktop]::FindWindowDesktop($window.ToInt64()) } catch { }
+  [ordered]@{
+    ok = $false
+    error = 'DESKTOP_UNAVAILABLE'
+    desktop = $desktopName
+    code = $desktopError
+    home_desktop = $windowDesktop
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+# 拿到树不代表桌面选对了。FromHandle 只要求窗口对**当前线程**可见：
+# SetThreadDesktop 在已有窗口/钩子的进程里会返回 ERROR_BUSY（170），线程仍留在
+# 原桌面；此时若窗口恰好也在原桌面，FromHandle 照样成功，于是「CU_UIA_DESKTOP
+# 写了一个根本拿不到的桌面」被静默变成「在当前桌面正常干活」—调用方以为配置
+# 生效了。仅在「显式指定 + 切不过去 + 指定的不是本线程桌面」时才多花一次反查。
+if ($desktopExplicit -and -not $threadSwitched -and $desktopName -ne $threadDesktop) {
+  $actual = ''
+  try { $actual = [CuDesktop]::FindWindowDesktop($window.ToInt64()) } catch { }
+  if (-not [string]::IsNullOrEmpty($actual) -and $actual -ne $desktopName) {
+    [ordered]@{
+      ok = $false
+      error = 'DESKTOP_MISMATCH'
+      desktop = $desktopName
+      actual_desktop = $actual
+      window_desktop = $actual
+      thread_desktop = $threadDesktop
+      reason = 'thread_desktop_not_switched'
+    } | ConvertTo-Json -Compress
+    exit 0
+  }
 }
 
 function Find-Target([string]$id) {
@@ -176,6 +324,27 @@ try {
             } catch {
               # 没有 ValuePattern 的编辑控件（自绘输入框）是常态，不是错误
             }
+          }
+          # 滑块 / 数值调节器 / 进度条把「当前值」放在 RangeValuePattern 里，
+          # 没有 ValuePattern。只读 Edit/Document/ComboBox 会让这类控件的 value
+          # 恒为 None：调用方分不清「是 0」还是「读不到」，也就无法验证
+          # increment / decrement 到底动没动。读数与写值走同一个 Pattern 的属性，
+          # 代价同一次 IPC，顺手取。
+          if (-not $c.IsPassword -and $ctype -in @('ControlType.Slider','ControlType.Spinner',
+                                                   'ControlType.ProgressBar')) {
+            try {
+              $rv = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+              $item['value'] = $rv.Current.Value
+              $item['value_readable'] = $true
+              # 步长与上下界带出去：上层据此判断「再按一次会不会越界」，
+              # 不必为了算边界再起一次桥接。
+              $item['range'] = [ordered]@{
+                minimum = $rv.Current.Minimum
+                maximum = $rv.Current.Maximum
+                small_change = $rv.Current.SmallChange
+                large_change = $rv.Current.LargeChange
+              }
+            } catch { }
           }
           # 支持的语义动作必须**探**出来而不是按控件类型猜：猜错的代价是模型
           # 按树里的承诺发 press，结果是 ACTION_UNSUPPORTED 加一次失败的降级。
@@ -290,6 +459,26 @@ try {
         return
       }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+      if ($pat.Current.IsReadOnly) {
+        # 只读控件调 SetValue 会抛 InvalidOperationException("Value is read-only.")，
+        # 而 PowerShell 会把它包成 MethodInvocationException，桥接的 catch 只能看到
+        # 包装层、归成 EXCEPTION，上层再报成 INTERNAL——「控件只读」是可预期事实，
+        # 不该表现为内部错误。这里前置判掉，并带上当前值供调用方确认。
+        $cur = $null
+        try { $cur = [string]$pat.Current.Value } catch { }
+        [ordered]@{
+          ok = $false
+          error = 'VALUE_NOT_APPLIED'
+          applied = $false
+          value = $cur
+          expected = $env:CU_UIA_VALUE
+          reason = 'read_only'
+          pattern = 'ValuePatternIdentifiers.Pattern'
+          automation_id = $el.Current.AutomationId
+          name = $el.Current.Name
+        } | ConvertTo-Json -Compress
+        return
+      }
       $pat.SetValue($env:CU_UIA_VALUE)
       # 写完必须回读：控件忽略写入（只读、校验器拒绝、自定义控件不吃 SetValue）
       # 时 SetValue 不会抛异常，不回读就等于把「没写进去」报成成功。
@@ -330,16 +519,66 @@ try {
         return
       }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+      if ($pat.Current.IsReadOnly) {
+        # 同 set_value：只读的 RangeValue 调 SetValue 会抛 InvalidOperationException，
+        # 被包成 MethodInvocationException 后归成内部错误。只读是可预期事实。
+        $cur = $null
+        try { $cur = $pat.Current.Value } catch { }
+        [ordered]@{
+          ok = $false
+          error = 'RANGE_NOT_APPLIED'
+          applied = $false
+          value = $cur
+          reason = 'read_only'
+          automation_id = $el.Current.AutomationId
+          name = $el.Current.Name
+        } | ConvertTo-Json -Compress
+        return
+      }
       $step = $pat.Current.SmallChange
       # SmallChange 在不支持微调的控件上返回 double.NaN，而 PowerShell 里
       # ``NaN -le 0`` 是 False——只写 ``-le 0`` 会把 NaN 原样带进下面的加法，
       # 结果 $v 也是 NaN，SetValue(NaN) 要么被应用忽略、要么把值写成乱数据，
       # 而这里照样报 ok=true。必须显式拦 NaN。
       if ([double]::IsNaN($step) -or $step -le 0) { $step = 1 }
-      $v = $pat.Current.Value + $step
-      if ($v -gt $pat.Current.Maximum) { $v = $pat.Current.Maximum }
+      $before = $pat.Current.Value
+      $max = $pat.Current.Maximum
+      $v = $before + $step
+      if ($v -gt $max) { $v = $max }
+      if ($v -eq $before) {
+        # 已经在最大值：SetValue 不会抛异常，也不会有任何变化。不回判就会
+        # 把「一动不动」报成步进成功，调用方据此以为值变了。
+        [ordered]@{
+          ok = $false
+          error = 'RANGE_AT_EDGE'
+          edge = 'max'
+          value = $before
+          maximum = $max
+          step = $step
+          automation_id = $el.Current.AutomationId
+          name = $el.Current.Name
+        } | ConvertTo-Json -Compress
+        return
+      }
       $pat.SetValue($v)
-      [ordered]@{ ok = $true; value = $v; automation_id = $el.Current.AutomationId; name = $el.Current.Name } | ConvertTo-Json -Compress
+      # 与 set_value 同理：控件可能忽略写入（只读 RangeValue、自定义控件）。
+      # 只重读、不重写——重写会把一次确定失败变成两次未定义行为。
+      $after = $null
+      try { $after = $pat.Current.Value } catch { }
+      $applied = ($null -ne $after -and [math]::Abs([double]$after - $v) -lt 1e-9)
+      [ordered]@{
+        ok = $applied
+        error = $(if ($applied) { $null } else { 'RANGE_NOT_APPLIED' })
+        applied = $applied
+        before = $before
+        value = $after
+        expected = $v
+        step = $step
+        minimum = $pat.Current.Minimum
+        maximum = $max
+        automation_id = $el.Current.AutomationId
+        name = $el.Current.Name
+      } | ConvertTo-Json -Compress
     }
     'decrement' {
       $el = Find-Target $env:CU_UIA_TARGET
@@ -348,13 +587,58 @@ try {
         return
       }
       $pat = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+      if ($pat.Current.IsReadOnly) {
+        # 同 increment：只读 RangeValue 的 SetValue 会抛，包成包装异常后变内部错误。
+        $cur = $null
+        try { $cur = $pat.Current.Value } catch { }
+        [ordered]@{
+          ok = $false
+          error = 'RANGE_NOT_APPLIED'
+          applied = $false
+          value = $cur
+          reason = 'read_only'
+          automation_id = $el.Current.AutomationId
+          name = $el.Current.Name
+        } | ConvertTo-Json -Compress
+        return
+      }
       $step = $pat.Current.SmallChange
       # 同 increment：NaN 必须显式拦，``NaN -le 0`` 为 False。
       if ([double]::IsNaN($step) -or $step -le 0) { $step = 1 }
-      $v = $pat.Current.Value - $step
-      if ($v -lt $pat.Current.Minimum) { $v = $pat.Current.Minimum }
+      $before = $pat.Current.Value
+      $min = $pat.Current.Minimum
+      $v = $before - $step
+      if ($v -lt $min) { $v = $min }
+      if ($v -eq $before) {
+        [ordered]@{
+          ok = $false
+          error = 'RANGE_AT_EDGE'
+          edge = 'min'
+          value = $before
+          minimum = $min
+          step = $step
+          automation_id = $el.Current.AutomationId
+          name = $el.Current.Name
+        } | ConvertTo-Json -Compress
+        return
+      }
       $pat.SetValue($v)
-      [ordered]@{ ok = $true; value = $v; automation_id = $el.Current.AutomationId; name = $el.Current.Name } | ConvertTo-Json -Compress
+      $after = $null
+      try { $after = $pat.Current.Value } catch { }
+      $applied = ($null -ne $after -and [math]::Abs([double]$after - $v) -lt 1e-9)
+      [ordered]@{
+        ok = $applied
+        error = $(if ($applied) { $null } else { 'RANGE_NOT_APPLIED' })
+        applied = $applied
+        before = $before
+        value = $after
+        expected = $v
+        step = $step
+        minimum = $min
+        maximum = $pat.Current.Maximum
+        automation_id = $el.Current.AutomationId
+        name = $el.Current.Name
+      } | ConvertTo-Json -Compress
     }
     'scroll' {
       # ScrollPattern 是跨进程 IPC：不动光标、不改前台、不往输入队列投事件。
@@ -512,24 +796,42 @@ try {
         exit 0
       }
       $value = $null
+      $range = $null
       try {
         $pattern = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $value = $pattern.Current.Value
-      } catch { }
+      } catch {
+        # 只有 RangeValuePattern 的控件（滑块 / 数值调节器 / 进度条）
+        # 用 ValuePattern 读必然失败，之前就退回 null，于是「值是 0」与
+        # 「读不到」在输出上一模一样。increment / decrement 的验证正是靠
+        # 这个值，读不到就等于无法验证。
+        try {
+          $rv = $el.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+          $value = $rv.Current.Value
+          $range = [ordered]@{
+            minimum = $rv.Current.Minimum
+            maximum = $rv.Current.Maximum
+            small_change = $rv.Current.SmallChange
+            large_change = $rv.Current.LargeChange
+          }
+        } catch { }
+      }
       $isPassword = $el.Current.IsPassword
       if ($isPassword) {
         # 同样不吐明文。「读不到」与「不该读」在输出上必须可区分，
         # 否则调用方会把空值当成「输入框是空的」。
         $value = $null
       }
-      [ordered]@{
+      $out = [ordered]@{
         ok = $true
         automation_id = $el.Current.AutomationId
         name = $el.Current.Name
         value = $value
         is_password = $isPassword
         control_type = $el.Current.ControlType.ProgrammaticName
-      } | ConvertTo-Json -Compress
+      }
+      if ($null -ne $range) { $out['range'] = $range }
+      $out | ConvertTo-Json -Compress -Depth 4
     }
     'focus_state' {
       # 键盘焦点校验。type_text 注入的是全局事件流，落点是「当前焦点控件」而不是
@@ -545,6 +847,10 @@ try {
       $aid = ''
       $name = ''
       $ctype = ''
+      #: 焦点结论来自哪一层：``system`` 是系统级 FocusedElement，``element`` 是
+      #: 窗口内控件自报的 HasKeyboardFocus。两者在正常桌面上一致，在隔离桌面
+      #: （沙箱每次执行新建一张 exebox-*）或壳层无前台窗口时只有后者可用。
+      $source = 'system'
       if ($hasFocus) {
         # 沿父链上溯判断焦点是否属于目标窗口。不能用进程 ID：
         # 同一进程可能有多个窗口，按 pid 判会把「焦点在另一个窗口里」当成安全。
@@ -568,6 +874,41 @@ try {
             $vp = $focused.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
             $isReadOnly = $vp.Current.IsReadOnly
           } catch { }
+        }
+      }
+      # 系统级焦点不可用时的回落：直接问窗口内的控件「你有没有键盘焦点」。
+      # 为什么必须回落到这一步：隔离桌面上 GetForegroundWindow() 恒为 0，
+      # FocusedElement 只回一个没有键盘焦点的 Pane，`in_window` 于是恒为 False。
+      # 而 WPF 侧控件自己清楚焦点在哪（HasKeyboardFocus=True）。不回落的直接
+      # 后果是 type_text 在沙箱 / 无前台壳层里**永远**被自己的校验拦下——
+      # 拒绝一切，比放行错的目标危害小，但等于这条路在那些环境里不可用。
+      # 回落后仍拿不到焦点才如实报「不知道」。
+      $fgWindow = 0
+      try { $fgWindow = [int][CuDesktop]::GetForegroundWindow() } catch { }
+      if (-not $inWindow) {
+        $kbCond = New-Object System.Windows.Automation.PropertyCondition(
+          $AE::HasKeyboardFocusProperty, $true)
+        $kbEl = $null
+        try { $kbEl = $root.FindFirst($TS::Descendants, $kbCond) } catch { }
+        if ($null -ne $kbEl) {
+          $hasFocus = $true
+          $inWindow = $true
+          $source = 'element'
+          try {
+            $kc = $kbEl.Current
+            $aid = $kc.AutomationId
+            $name = $kc.Name
+            $ctype = $kc.ControlType.ProgrammaticName
+            $isPassword = $kc.IsPassword
+            $isEdit = ($ctype -eq 'ControlType.Edit' -or $ctype -eq 'ControlType.Document')
+            $isReadOnly = $false
+          } catch { }
+          if ($isEdit) {
+            try {
+              $vp2 = $kbEl.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              $isReadOnly = $vp2.Current.IsReadOnly
+            } catch { }
+          }
         }
       }
       # 窗口内「能接收文本」的控件数：焦点信息完全拿不到时，它是唯一还能用来判断
@@ -598,6 +939,8 @@ try {
         automation_id = $aid
         name = $name
         control_type = $ctype
+        focus_source = $source
+        foreground_window = $fgWindow
       } | ConvertTo-Json -Compress
     }
     default {
@@ -605,9 +948,19 @@ try {
     }
   }
 } catch {
+  # PowerShell 会把 .NET 方法内部抛的异常包成 MethodInvocationException，
+  # 顶层类型永远是它，于是「控件不支持某个 Pattern」「值只读」这类**可预期**
+  # 的结果全被归成 EXCEPTION、上层再报 INTERNAL。必须解包到最内层再分类。
+  $inner = $_.Exception
+  while ($inner -is [System.Management.Automation.MethodInvocationException] -and
+         $null -ne $inner.InnerException) {
+    $inner = $inner.InnerException
+  }
   $kind = 'EXCEPTION'
-  if ($_.Exception -is [System.InvalidOperationException]) { $kind = 'NOT_SUPPORTED' }
-  [ordered]@{ ok = $false; error = $kind; message = $_.Exception.Message } | ConvertTo-Json -Compress
+  $msg = $inner.Message
+  if ($inner -is [System.InvalidOperationException]) { $kind = 'NOT_SUPPORTED' }
+  elseif ($inner -is [System.UnauthorizedAccessException]) { $kind = 'NOT_SUPPORTED' }
+  [ordered]@{ ok = $false; error = $kind; message = $msg } | ConvertTo-Json -Compress
 } finally {
   # 句柄不关会随每次调用泄漏一个桌面句柄（进程生命周期内累积）。
   # 线程已切到该桌面时不能关（那会让线程的桌面句柄失效），交给进程退出回收。
@@ -777,6 +1130,20 @@ def _run(
             f"无法获取桌面 {desktop!r} 的访问权（Win32 错误码 {code}）",
             "确认代理进程与目标应用在同一会话；必要时用 CU_UIA_DESKTOP 指定桌面名",
         )
+    if error == "DESKTOP_MISMATCH":
+        # 桌面打得开、窗口也在，但**不在那张桌面上**。报成 WINDOW_NOT_FOUND 会让
+        # 调用方去反复 list_windows 找一个明明存在的窗口；真实处置只有两条：
+        # 把 CU_UIA_DESKTOP 改成窗口所在的桌面，或把窗口挪到当前桌面。
+        wanted = str(data.get("desktop") or "?")
+        actual = str(data.get("actual_desktop") or data.get("window_desktop") or "?")
+        raise ComputerUseError(
+            ErrorCode.PLATFORM_UNSUPPORTED,
+            f"窗口 {window_id} 不在桌面 {wanted!r} 上：它实际在 {actual!r}",
+            f"把 CU_UIA_DESKTOP 设为 {actual!r} 后重试；"
+            "或把目标窗口移到代理所在的桌面。注意读取与语义动作本身跨桌面可用，"
+            "被这条拦住的是「显式指定的桌面与实际不符」；注入类动作（SendInput）"
+            "才真的跨不过去",
+        )
     if error == "WINDOW_NOT_FOUND":
         raise ComputerUseError(
             ErrorCode.WINDOW_NOT_FOUND,
@@ -809,10 +1176,42 @@ def _run(
         # 此时重试同样的操作不会成功，重写还可能把已经写进去的一半覆盖成另一半。
         actual = data.get("value")
         expected = data.get("expected")
+        if data.get("reason") == "read_only":
+            raise ComputerUseError(
+                ErrorCode.RISKY_BLOCKED,
+                f"元素 {target!r} 是只读的，拒绝写入（当前值 {actual!r}）",
+                "只读控件不会因为重试变成可写；改用 type_text 走真实键盘输入，或换一个可编辑控件",
+            )
         raise ComputerUseError(
             ErrorCode.INTERNAL,
             f"元素 {target!r} 忽略了写入：期望 {expected!r}，回读得到 {actual!r}",
             "控件可能只读或有输入校验；先重新观察控件当前内容，不要直接重试",
+        )
+    if error == "RANGE_NOT_APPLIED":
+        # 与 VALUE_NOT_APPLIED 同源，但发生在 RangeValuePattern 上：
+        # 控件接受了 SetValue 却没改值（只读滑块、被外部状态锁住的调节器）。
+        actual = data.get("value")
+        expected = data.get("expected")
+        if data.get("reason") == "read_only":
+            raise ComputerUseError(
+                ErrorCode.RISKY_BLOCKED,
+                f"元素 {target!r} 的调节范围是只读的，拒绝步进（当前值 {actual!r}）",
+                "只读调节器不会因为重试变成可写；确认它是否需要先解锁或被外部状态托管",
+            )
+        raise ComputerUseError(
+            ErrorCode.INTERNAL,
+            f"元素 {target!r} 忽略了步进：期望 {expected!r}，回读得到 {actual!r}",
+            "控件可能只读或被外部状态锁定；先重新观察当前值，不要直接重试",
+        )
+    if error == "RANGE_AT_EDGE":
+        # 已经到上下界，SetValue 不抛异常也不改值。这不是执行失败：
+        # 重试与降级都无用，值就是不能再变了。单列一个码让调用方能当终态结论。
+        edge = str(data.get("edge") or "?")
+        raise ComputerUseError(
+            ErrorCode.AT_EDGE,
+            f"元素 {target!r} 已经到{'最大' if edge == 'max' else '最小'}值 {data.get('value')!r}，"
+            f"步长 {data.get('step')} 无法再{'增' if edge == 'max' else '减'}",
+            "这是取值范围边界，不是执行失败：不需要重试，也不需要降级成按键",
         )
     raise ComputerUseError(
         ErrorCode.INTERNAL,

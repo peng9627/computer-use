@@ -357,6 +357,40 @@ def test_value_not_applied_is_not_reported_as_success(monkeypatch):
     assert "不要直接重试" in (ei.value.hint or "")
 
 
+def test_read_only_value_write_is_risky_blocked_not_internal(monkeypatch):
+    """只读控件拒写是可预期事实，不能报成 INTERNAL。
+
+    真机上 ``ValuePattern.SetValue`` 对只读控件抛
+    ``InvalidOperationException("Value is read-only.")``，而 PowerShell 会把它包成
+    ``MethodInvocationException``——桥接只看顶层类型时归成 ``EXCEPTION``，上层再报
+    ``INTERNAL``。调用方据此会以为桥接坏了，而真相是「这个控件本来就不能写」。
+    """
+    _bridge(
+        monkeypatch,
+        {"ok": False, "error": "VALUE_NOT_APPLIED", "applied": False,
+         "value": "locked", "expected": "nope", "reason": "read_only"},
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.set_value(42, "txtReadOnly", "nope")
+    assert ei.value.code is ErrorCode.RISKY_BLOCKED
+    assert "只读" in ei.value.message
+    # 只读不会因为重试变成可写，提示必须指向别的通道
+    assert "type_text" in (ei.value.hint or "")
+
+
+def test_read_only_range_step_is_risky_blocked_not_internal(monkeypatch):
+    """只读的 RangeValue 同理：不能把「控件只读」说成内部错误。"""
+    _bridge(
+        monkeypatch,
+        {"ok": False, "error": "RANGE_NOT_APPLIED", "applied": False,
+         "value": 30, "reason": "read_only"},
+    )
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.increment(42, "sldLocked")
+    assert ei.value.code is ErrorCode.RISKY_BLOCKED
+    assert "只读" in ei.value.message
+
+
 def test_read_reports_is_password(monkeypatch):
     """``is_password`` 与 ``value=None`` 必须同时出现，否则「读不到」看起来像「是空的」。"""
     _bridge(monkeypatch, {"ok": True, "automation_id": "pwdBox", "name": "密码",
@@ -365,6 +399,79 @@ def test_read_reports_is_password(monkeypatch):
     data = uia_win.read(42, "pwdBox")
     assert data["is_password"] is True
     assert data["value"] is None
+
+
+def test_range_at_edge_is_terminal_not_internal(monkeypatch):
+    """已经到上下界时 SetValue 不抛异常也不改值。
+
+    报成 INTERNAL 会让调用方去重试，报成成功会让调用方以为值变了一而后者更糟。
+    单列 AT_EDGE 是为了让调用方能当终态结论：这是取值范围边界，不是执行失败。
+    """
+    _bridge(monkeypatch, {"ok": False, "error": "RANGE_AT_EDGE", "edge": "max",
+                          "value": 10.0, "maximum": 10.0, "step": 1.0})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.increment(42, "sldMax")
+    assert ei.value.code is ErrorCode.AT_EDGE
+    assert "最大" in ei.value.message
+    assert "不需要重试" in (ei.value.hint or "")
+
+
+def test_range_not_applied_is_not_reported_as_success(monkeypatch):
+    """RangeValue 上的「收下了但没改值」与 VALUE_NOT_APPLIED 同源，不能静默成功。"""
+    _bridge(monkeypatch, {"ok": False, "error": "RANGE_NOT_APPLIED", "applied": False,
+                          "before": 5.0, "value": 5.0, "expected": 6.0, "step": 1.0})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.increment(42, "sldLocked")
+    assert ei.value.code is ErrorCode.INTERNAL
+    assert "6.0" in ei.value.message and "5.0" in ei.value.message
+    assert "不要直接重试" in (ei.value.hint or "")
+
+
+def test_desktop_mismatch_names_both_desktops(monkeypatch):
+    """桌面打得开、窗口也在，但**不在那张桌面上**：不能报 WINDOW_NOT_FOUND。
+
+    报成「窗口不存在」会让调用方去反复 list_windows 找一个明明活着的窗口；
+    唯一能修的是把 CU_UIA_DESKTOP 改成窗口真正所在的桌面名，所以提示必须带上它。
+    """
+    _bridge(monkeypatch, {"ok": False, "error": "DESKTOP_MISMATCH",
+                          "desktop": "Default", "actual_desktop": "exebox-ABC",
+                          "window_desktop": "exebox-ABC", "thread_desktop": "exebox-ABC"})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.snapshot(42)
+    assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
+    assert "Default" in ei.value.message and "exebox-ABC" in ei.value.message
+    assert "CU_UIA_DESKTOP" in (ei.value.hint or "")
+
+
+def test_desktop_unavailable_is_not_window_not_found(monkeypatch):
+    """拿不到桌面访问权是环境/权限问题，让调用方去查窗口是徒劳的。"""
+    _bridge(monkeypatch, {"ok": False, "error": "DESKTOP_UNAVAILABLE",
+                          "desktop": "NoSuchDesktop", "code": 2, "home_desktop": ""})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.snapshot(42)
+    assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
+    assert "NoSuchDesktop" in ei.value.message
+    assert "2" in ei.value.message
+
+
+def test_window_not_found_is_not_desktop_error(monkeypatch):
+    """反查桌面为空才说明窗口真的不存在。三者必须可区分。"""
+    _bridge(monkeypatch, {"ok": False, "error": "WINDOW_NOT_FOUND", "home_desktop": ""})
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.snapshot(42)
+    assert ei.value.code is ErrorCode.WINDOW_NOT_FOUND
+
+
+def test_bridge_never_assigns_readonly_home_variable():
+    """不能给 ``$home`` 赋值：PowerShell 里 ``$HOME`` 是只读自动变量。
+
+    赋值会抛 ``VariableNotWritable``，配合 ``$ErrorActionPreference='Stop'`` 把整个
+    脚本打断，stdout 空掉、退出码 1，上层只能报成 INTERNAL。本来要区分的
+    「窗口不存在」就退化成了一条无法解释的内部错误——实测过这个误报。
+    """
+    script = uia_win._PS_SCRIPT
+    assert "$home =" not in script
+    assert "$home_desktop" not in script
 
 
 # ---------------------------------------------------------------------------
@@ -863,7 +970,7 @@ Add-Type -AssemblyName WindowsBase
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="CU UIA Fixture" Height="220" Width="360"
+        Title="CU UIA Fixture" Height="620" Width="420"
         WindowStartupLocation="Manual" Left="80" Top="80">
   <StackPanel Margin="16">
     <TextBlock x:Name="lblState"
@@ -875,6 +982,25 @@ $xaml = @"
     <CheckBox x:Name="chkToggle"
               AutomationProperties.AutomationId="chkToggle"
               Margin="0,16,0,0" Content="Toggle"/>
+    <TextBox x:Name="txtInput"
+             AutomationProperties.AutomationId="txtInput"
+             Margin="0,16,0,0" Height="28" Text="seed"/>
+    <TextBox x:Name="txtReadOnly"
+             AutomationProperties.AutomationId="txtReadOnly"
+             Margin="0,16,0,0" Height="28" Text="locked" IsReadOnly="True"/>
+    <!-- SmallChange 有效的滑块：increment 的正常路径 -->
+    <Slider x:Name="sldVolume"
+            AutomationProperties.AutomationId="sldVolume"
+            Margin="0,16,0,0" Minimum="0" Maximum="100" Value="50"/>
+    <!-- SmallChange=0 的滑块：旧代码会把 NaN 带进加法，SetValue(NaN) 后仍报 ok -->
+    <Slider x:Name="sldNaN"
+            AutomationProperties.AutomationId="sldNaN"
+            Margin="0,16,0,0" Minimum="0" Maximum="10" Value="5"
+            SmallChange="0" LargeChange="0"/>
+    <!-- 已经在最大值的滑块：再 increment 必须报 AT_EDGE 而不是假成功 -->
+    <Slider x:Name="sldMax"
+            AutomationProperties.AutomationId="sldMax"
+            Margin="0,16,0,0" Minimum="0" Maximum="10" Value="10"/>
     <!-- 可滚容器：ScrollPattern 的真实宿主。
          必须放足够多的子项，否则内容不满一屏时 VerticallyScrollable 为 False，
          用例会退化成「控件自报不可滚」而不是验证滚动本身。 -->
@@ -899,7 +1025,11 @@ $chk = $win.FindName('chkToggle')
 $list = $win.FindName('scrollList')
 
 $btn.Add_Click({ $lbl.Text = 'INVOKED' })
-$chk.Add_Click({ $lbl.Text = 'TOGGLED' })
+# TogglePattern.Toggle() 走 ToggleButton.OnToggle，raise 的是 Checked/Unchecked，
+# 不是 Click。用 Click 做断言会把正确行为判成失败。
+# （实测：ToggleState Off->On 翻转成功，但 Click 处理器从未执行。）
+$chk.Add_Checked({ $lbl.Text = 'CHECKED' })
+$chk.Add_Unchecked({ $lbl.Text = 'UNCHECKED' })
 
 # 60 项 × 20px 远高于 80px 的可视高度，保证内容真的溢出、ScrollPattern 自报可滚。
 for ($i = 0; $i -lt 60; $i++) {
@@ -978,10 +1108,22 @@ def wpf_fixture(tmp_path, monkeypatch):
                 # 必须用 utf-8-sig：Windows PowerShell 5.1 的 ``Set-Content -Encoding UTF8``
                 # 会写出 BOM，用纯 utf-8 读会让 ``json.loads`` 在第一个字符就抛
                 # ``Unexpected UTF-8 BOM``——看起来像「脚本写坏了」，实际只是 BOM。
-                text = out_file.read_text(encoding="utf-8-sig").strip()
+                #
+                # 还要容忍 PermissionError：夹具用的 ``Set-Content`` 默认独占打开，
+                # 文件刚创建、内容还没写完的那一刻被读到，Windows 会直接拒绝访问
+                # （POSIX 上没有这个窗口）。把「正在写」当成「还没就绪」重试即可——
+                # 否则用例会以随机概率报一个与它真正要验的东西无关的错误。
+                try:
+                    text = out_file.read_text(encoding="utf-8-sig").strip()
+                except (PermissionError, OSError):
+                    text = ""
                 if text:
-                    info = json.loads(text)
-                    break
+                    try:
+                        info = json.loads(text)
+                    except json.JSONDecodeError:
+                        info = None  # 半截内容，下一轮再读
+                    if info is not None:
+                        break
             if proc.poll() is not None:
                 pytest.fail(f"WPF 夹具进程提前退出（code={proc.returncode}）")
             time.sleep(0.2)
@@ -1081,6 +1223,49 @@ def test_missing_element_raises_unresolvable(wpf_fixture):
     with pytest.raises(ComputerUseError) as ei:
         uia_win.read(hwnd, "noSuchControl")
     assert ei.value.code is ErrorCode.UNRESOLVABLE
+
+
+@requires_wpf
+def test_read_slider_returns_value_and_range(wpf_fixture):
+    """滑块只暴露 ``RangeValuePattern``，没有 ``ValuePattern``。
+
+    只走 ValuePattern 时 ``value`` 永远是 None：「值是 0」与「读不出来」在输出上
+    一模一样，而 increment / decrement 的回读验证全靠这个值。
+    """
+    hwnd = int(wpf_fixture["hwnd"])
+    data = uia_win.read(hwnd, "sldVolume")
+    assert isinstance(data["value"], (int, float))
+    assert data["range"]["maximum"] == 100
+    assert data["range"]["small_change"] > 0
+
+
+@requires_wpf
+def test_increment_at_max_is_at_edge(wpf_fixture):
+    """已在最大值的滑块再 increment：SetValue 不抛也不改值。
+
+    不回判就会把「一动不动」报成步进成功，调用方据此以为值变了。
+    """
+    hwnd = int(wpf_fixture["hwnd"])
+    assert uia_win.read(hwnd, "sldMax")["value"] == 10
+    with pytest.raises(ComputerUseError) as ei:
+        uia_win.increment(hwnd, "sldMax")
+    assert ei.value.code is ErrorCode.AT_EDGE
+
+
+@requires_wpf
+def test_focus_state_reports_its_source(wpf_fixture):
+    """隔离桌面上 ``FocusedElement`` 可能报错或报错控件。
+
+    此时必须靠窗口内控件自报的 ``HasKeyboardFocus`` 兑现结论，并把来源告诉
+    调用方：不知道结论从哪来的，两种来源不一致时无法判断该信哪一个。
+    """
+    hwnd = int(wpf_fixture["hwnd"])
+    uia_win.focus(hwnd, "txtInput")
+    state = uia_win.focus_state(hwnd)
+    assert state["focus_source"] in ("system", "element")
+    assert state["in_window"] is True
+    assert state["automation_id"] == "txtInput"
+    assert "foreground_window" in state
 
 
 @requires_wpf
