@@ -1,0 +1,15 @@
+{
+  "name": "computer-use-local",
+  "description": "computer-use 插件（仓库根目录即插件目录）",
+  "owner": {
+    "name": "computer-use"
+  },
+  "plugins": [
+    {
+      "name": "computer-use",
+      "source": "./",
+      "description": "桌面自动化 MCP Server（macOS + Windows）+ 技能：快命令、批量动作、语音、任意 OpenAI 兼容模型",
+      "version": "0.1.0"
+    }
+  ]
+}

@@ -21,9 +21,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# 语音输入（实时麦克风采集）：macOS CoreAudio / Windows WASAPI 同一份代码。
+# 没装也能用：文件转写（--file）、文本 agent 与 MCP 工具不受影响。
+voice = ["sounddevice>=0.5"]
 
 [project.scripts]
 computer-use = "computer_use.mcp_server:main"
+computer-use-agent = "computer_use.agent.__main__:main"
+computer-use-voice = "computer_use.voice.__main__:main"
 
 [build-system]
 requires = ["setuptools>=68"]

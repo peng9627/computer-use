@@ -598,14 +598,18 @@ flowchart TD
 | `list_windows` | `include_offscreen?` | `window_id / pid / app / title / bounds` |
 | `get_ui_tree` | `pid?`、`window_id?`、`force_vision?`、`max_dimension?`、`query?`、`max_nodes?`、`max_depth?`、`text_limit?` | 压缩树 + `channel` + `truncated` + `truncated_reason` + `guidance`；视觉降级时为 `[Image, 元数据]` |
 | `act` | `element_id`、`action`、`value?`、`allow_risky?`、`verify?`、`quiet?` | 结果 + 通道 + `degraded` + `injected_point` + `change` |
+| `quick` | `text`、`pid?`、`window_id?`、`allow_risky?`、`quiet?`、`verify?` | `matched` + 命中时的意图、动作、窗口与执行结果；未命中不产生副作用 |
+| `act_sequence` | `steps`、`allow_risky?`、`verify?`、`quiet?`、`stop_on_error?`、`observe_window_id?`、`observe_query?` | `ok / executed / total / stopped_early / steps / elapsed_ms`，可选 `snapshot` |
+| `voice_listen` | `max_seconds?`、`language?`、`execute?`、`allow_risky?` | `transcript` + `matched` + 命中时的执行结果；未命中时 `needs_model=true` |
 | `screenshot` | `window_id`、`fmt?`、`max_dimension?` | 路径 + 逻辑 bounds + `scale_check` |
 | `wait_change` | `pid?`、`window_id?`、`timeout?`、`notifications?` | `registered / timed_out / count / changes` |
 | `register_points` | `window_id`、`points`、`pixel?`、`max_dimension?` | `v*` 编号 + `rejected` |
 
 每个工具都声明了 `ToolAnnotations`：`permissions` / `list_windows` / `get_ui_tree` 为
-`readOnlyHint + idempotentHint`；`act` 是唯一的 `destructiveHint`（它会真的把键鼠事件
-投进系统，且不幂等）；`screenshot` / `wait_change` 标 `openWorldHint`（结果取决于当时
-的界面状态）；`register_points` 可写但不具破坏性。
+`readOnlyHint + idempotentHint`；`act` / `quick` / `act_sequence` / `voice_listen` 标
+`destructiveHint`（它们会真的把键鼠事件或语音触发的动作投进系统，且不幂等）；
+`screenshot` / `wait_change` / `voice_listen` 标 `openWorldHint`（结果取决于当时的
+界面或语音输入状态）；`register_points` 可写但不具破坏性。
 
 `get_ui_tree` 的 `max_nodes` / `max_depth` / `text_limit` 是**输出侧**预算，默认值等于
 各通道历史常量（AX 3000/40/不截，UIA 4000/—/1000）。被裁时除 `truncated=true` 还有
@@ -754,7 +758,11 @@ computer-use/
 ├── DESIGN.md
 ├── README.md
 ├── pyproject.toml
+├── .mcp.json                  # 插件/客户端的 MCP 启动清单
+├── .claude-plugin/            # Claude Code 插件与本地市场清单
+├── skills/computer-use/       # Agent Skill（SKILL.md + references）
 ├── scripts/probe_ax.py        # 独立探测脚本，无第三方依赖
+├── scripts/install_skill.py   # 复制技能、可选注册 Claude/Codex MCP
 ├── src/computer_use/
 │   ├── types.py               # Rect / Target / TreeNode / 错误码 / 执行器协议
 │   ├── permissions.py         # TCC 探测
@@ -775,6 +783,9 @@ computer-use/
 │   │   ├── diff.py            # 动作前后降采样比对（TIFF IFD 取像素）
 │   │   ├── cdp.py             # 浏览器通道
 │   │   └── multimodal.py      # 多模态坐标登记
+│   ├── instant.py             # 整句快命令语法（纯函数，不执行动作）
+│   ├── voice/                 # 采集、端点检测、转写、提前转写会话、TTS、CLI
+│   ├── agent/                 # OpenAI 兼容客户端、工具循环、文本 CLI
 │   ├── resolver.py            # element_id → Target + 缓存
 │   ├── dispatcher.py          # 通道选择、四道安全校验、降级、变化校验
 │   └── mcp_server.py          # MCP 工具面
@@ -788,8 +799,8 @@ computer-use/
 | types / permissions / windows | 已实现，真机验证 |
 | ax.provider / ax.actions | 已实现，真机验证（press / set_value / focus / increment / decrement 均生效；采集 5~544 节点，噪声已裁剪）。`increment`/`decrement` 实测于系统设置「声音」页的输出音量滑块：0.3125 → 0.4125 → 0.5125 → 0.4125，min/max 0.0~1.0；滑块已在最大值时 `increment` 返回 ok 但值不变（宿主侧无变化）。采集阶段对「结论与子树无关」的角色（`AXWebArea` / 滚动条族）直接停爬：Chrome 单窗口 4236ms → 47ms，输出逐字段一致 |
 | vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 已在 macOS 真机验证（文本编辑文档内拖拽选区，305ms，回读 `AXSelectedText` 从空变非空）；`activate` 两条路都验过：同应用两窗口时 z-order `[782,754]→[754,782]` 且前台未变，而对 `AXHelpTag`（`AXRaise`→-25206、`AXFocused`→-25205）如实报 `NOT_QUIET_CAPABLE`——本次修掉了「不检查 AX 返回码、把被拒写入报成 ok」（Windows 侧 `drag` 仍仅单测：沙箱 `SendInput` 全拒 `ERROR_ACCESS_DENIED(5)`，属环境限制；但走查中发现并修掉了两处 Windows 拖拽缺陷：中间帧像素直塞 `MOUSEEVENTF_ABSOLUTE` 的 0..65535 空间（轨迹全塌在屏幕左上角），以及 `ABSOLUTE` 单独使用时只映射主屏、与 `SetCursorPos` 的虚拟桌面坐标混用会把副屏起点搬到主屏边缘）；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
-| resolver / dispatcher | 已实现，macOS 实测 687 passed / 8 skipped（8 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧上一轮 673 passed / 6 skipped（6 项跳过全因缺 pyobjc，是 macOS 专属用例）。覆盖降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`、降级链失败时保留原动作名、Windows `drag` 中间帧归一化 |
-| mcp_server | 已实现，7 个工具，工具层端到端验证 |
+| resolver / dispatcher | 已实现，macOS 最近一轮 789 passed / 11 skipped（11 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧此前 700 passed / 6 skipped（6 项跳过全因缺 pyobjc，是 macOS 专属用例）。覆盖降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`、降级链失败时保留原动作名、Windows `drag` 中间帧归一化、快命令、批量动作、语音端点与提前转写、OpenAI 兼容 HTTP 环回、技能/插件清单 |
+| mcp_server | 已实现，10 个工具，工具层端到端验证（新增 `quick` / `act_sequence` / `voice_listen`） |
 | 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期；节点带 `actions`（按角色 + `focusable`/`disabled`/`readonly` 推断，见 §7.5，真机核对 press 真触发监听器、`type_text` 真改 value、禁用控件不报） |
 | AXObserver 变更等待 | 已实现，真机验证（Chrome resize → `AXWindowResized`，注册 6 条，13ms 返回） |
@@ -1008,3 +1019,63 @@ computer-use/
 另一个刻意的克制：`scroll` **不进**共用的 `SEMANTIC_ACTIONS`，而是单独的
 `UIA_SEMANTIC_ACTIONS`。AX 侧没有滚屏语义等价物，把它并进去会让 macOS 的 `scroll`
 先走一条必然失败的语义路径，失败后又没有坐标等价原语可以降级——把本来能工作的滚动变成报错。
+
+## 16. 语音、快命令与模型编排（2026-12 重构）
+
+这一轮解决的是延迟与接入面：固定命令不再等模型，多步动作不再逐步等宿主往返，语音在停顿时就开始转写；模型层只认 OpenAI 兼容协议，并把同一套工具打包成 Agent Skill 与 Claude Code 插件。
+
+### 16.1 快命令
+
+`instant.py` 只是纯解析器，输入文本、平台和是否浏览器，输出 `Intent(kind, action, value, label, note)` 或 `None`。规则采用**整句锚定**，不做句内模糊搜索：「向下滚动三行」命中，「帮我打开设置然后向下滚动」不会被误拆成滚动并执行一半。
+
+支持滚动、按键和弦、文本输入、指针处点击、通用快捷键、仅浏览器可用的查找/刷新/标签页快捷键，以及 15 秒内的滚动续作。`click` 取 `coords.pointer_position()` 形成 2×2 逻辑矩形，最终仍投影成坐标目标；指针不在目标窗口内时由原有边界检查拒绝。
+
+`ComputerUse.quick` 只有命中才构造 `Target` 并交给 `Dispatcher.dispatch`，所以危险词、`quiet` 前台约束、坐标边界、Windows 键盘落点与审计一个不少。未命中直接返回 `matched=false`，不移动鼠标也不发键盘事件。重复滚动只在前一次滚动成功后写入 `_last_quick_scroll`，15 秒过期；`again` 原样重复步长，`a little more` 取一半且至少 1 格。
+
+这是有意的能力边界：语法只覆盖高频、低歧义的短动作。复杂目标仍交给模型与语义树，不把一句自然语言偷偷解释成一串动作。
+
+### 16.2 批量动作
+
+`act_sequence` 在**一次 MCP 调用**里循环执行，最多 50 步。每步 `{"text": ...}` 调 `quick`，或 `{"element_id", "action", "value"}` 调 `act`；参数与安全检查没有旁路。默认 `stop_on_error=true`，某步未命中或报错就停止并把 `executed / total / stopped_early` 交回；不做回滚，也不自动重试。
+
+调用方可传 `observe_window_id` 与 `observe_query`，动作后附带一次新的 `get_ui_tree`，省掉「执行—再看界面」的额外往返。批量只适合同一观察结果下已经确定的连续动作；中间点击会改界面时，后续 `e*` 句柄可能已过期，正确做法是拆段并依靠 `snapshot` 重新规划，而不是靠重试掩盖失效编号。
+
+### 16.3 语音链路
+
+录一分钟音频并不会让说话更快。这里的优化点在尾部：`EndpointDetector` 以 20ms 帧运行，在待机时只用轻量 EMA 学习底噪；阈值取 `max(-46 dBFS, noise_floor + 12 dB)`，保留 240ms 预卷，连续语音 300ms 后发一次带当前 PCM 的 `pause`，结尾静音 800ms 才发 `end`。不到 200ms 的短促声被丢弃；默认 15 秒是说话后的上限，`record_utterance` 同时按总帧数执行同一预算，因此一直没人说话也会以 `no_speech` 返回，而不会永久阻塞。持续 1200ms 且整窗极差不超过 2 dB 的声音被判为稳态噪声（风扇一类）并退出，避免一直等不到静音。
+
+`VoiceSession` 在收到 `pause` 时把当前 PCM 交给单线程后台任务提前转写。最终音频若与那次停顿长度完全一致，直接取结果；如果用户又说了话（长度变化），或提前转写失败，就对完整音频重转。长度比较是廉价的保守条件，不需要比较音频哈希，也不会错用不完整文本去执行。
+
+转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`COMPUTER_USE_STT_*` 可改到任意兼容服务。`SttConfig.public_dict()` 只暴露是否设置了 key。麦克风采集用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 在 macOS 调 `say`、Windows 调 `System.Speech`，文本经环境变量传给 PowerShell，避免命令行转义注入。
+
+`voice_listen` 只做录音、转写和 `quick`。命中就按快命令执行；未命中设置 `needs_model=true` 返回文本，让当前宿主 agent 用自己的模型规划。`execute=false` 仅转写，不触碰桌面。`MicError` 映射为 `PLATFORM_UNSUPPORTED`，`SttError` 映射为 `INTERNAL`，两者保留可执行的 `hint`。`computer-use-voice` 是同一链路的 CLI，并可用 `--agent` 接上下一节的模型循环。
+
+### 16.4 OpenAI 兼容模型循环
+
+`OpenAICompatibleClient` 只发送 `POST {base_url}/chat/completions`。请求体仅含 `model`、`messages`、可选 `tools` / `tool_choice=auto` 与 `temperature`，不附加某家专属字段；有 key 时加 Bearer 头，本地地址允许无 key。`LLMConfig.from_env` 读取 `COMPUTER_USE_LLM_*`，API key 可从 `OPENAI_API_KEY` 回退。这里用的是 API Key，不涉及 ChatGPT 账号登录或 OAuth 会话；401/403 的提示也直接指向 API Key。
+
+`Agent.run(text)` 先尝试一次 `quick`。命中或安全层拒绝都立即结束，不再请求模型；只有未命中（或没有前台窗口导致 `WINDOW_NOT_FOUND`）才进入模型循环。循环给模型六个工具：`list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`wait_change`。工具名、参数都过白名单；`allow_risky` 不在白名单且永远不会传给执行层，模型传了返回 `ARGUMENT_NOT_ALLOWED`。这是“模型可决定做什么、不能替用户放行危险动作”的边界。
+
+默认最多 12 轮，单条工具结果超过 12000 字符就截断并提示用 `query` / `max_nodes` 收窄。工具返回的 `ComputerUseError` 变成结构化结果供模型改路，`LLMError` 则终止并给出服务地址、API Key、模型名或 `/v1` 后缀的可执行提示。`computer-use-agent --text` 和 `voice listen --agent` 都只是这个循环的入口，不另写一套工具逻辑。
+
+### 16.5 技能与插件打包
+
+技能遵循 Agent Skills 的目录约定：`skills/computer-use/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
+
+技能既驱动 MCP，也给自己留了无 MCP 的执行路径：直接运行 `computer-use-agent --text`。所以“任意 agent 安装技能”不要求它必须支持 MCP；只要它能读技能并在 shell 调 CLI，就有完整模型循环。支持 MCP 的宿主则额外得到结构化工具与更低的单步延迟。
+
+Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 启动 `computer-use`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
+
+插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `computer-use*` 命令进入宿主可见的 `PATH`；模型与转写凭据留在环境变量里。
+
+### 16.6 验证边界
+
+本轮新增测试覆盖：整句语法与未命中无副作用、批量停止与快照、端点状态机与噪声逃逸、提前转写复用/重试、`voice_listen` 的错误映射、模型循环的短路/白名单/轮数/截断、配置与错误提示、技能安装与清单结构。`test_http_end_to_end.py` 起真实 `ThreadingHTTPServer` 环回服务，不 monkeypatch `urlopen`，验证了转写 multipart WAV、模型 JSON + Bearer 鉴权、工具调用响应和真实 HTTP 401 的映射。
+
+当前验证仍止于本机 macOS 与模拟依赖：已安装 `sounddevice 0.5.6` 并识别到内建麦克风，但没有用真实麦克风完成录音验收；Windows 的采集、TTS 与该轮回归未在 Windows 真机执行；没有向任何真实第三方模型或转写服务发请求；没有安装 `claude` CLI，未运行官方插件校验；也没有覆盖真实 GUI 的语音操作或可报告的延迟基准。单测证明协议与路由成立，不替代这些目标机验收。
+
+### 16.7 与 freefall、opensky 的关系
+
+[freefall](https://github.com/walidboulanouar/freefall) 提供了固定句式不进模型、说话中提前转写、模型与执行层解耦的思路；[opensky](https://github.com/saadkamal/opensky) 提供了 20ms 音频块、停顿时提前转写、未命中再交给模型、15 秒滚动续作与本地 whisper.cpp 端点等做法。两者都是 MIT 项目，此处按其公开设计在 Python 和现有安全层上重写，没有复制其桌面壳或应用代码。
+
+没有迁移的部分包括常驻屏幕流、实时全双工语音、Electron/Swift 界面、图形审批、workflow 录制和随包分发的语音模型。它们依赖长期运行的应用壳与另一套权限模型；当前项目的定位是可被任意 agent 安装的 MCP Server + CLI + 技能，重点是把每条动作路径的等待时间降下来，同时保留原有的安全检查。

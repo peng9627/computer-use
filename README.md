@@ -15,18 +15,21 @@
 | AX 树采集与裁剪 | ✅ **真机验证**：文本编辑 5 节点 / 备忘录 100 / 访达按窗口 1609；采集阶段对网页区域与滚动条族直接停爬（Chrome 4236ms → 94ms） |
 | AX 语义动作 | ✅ **真机验证**：press（访达返回 6.5ms）、set_value（备忘录搜索框，读回一致）、focus（文本区 3.1ms）、`increment`/`decrement`（系统设置「声音」页的输出音量滑块：0.3125→0.4125→0.5125→0.4125，每步 +0.1，边界 0.0~1.0；滑块已在最大值时 `increment` 返回 ok 但值不变） |
 | UIA 语义通道（Windows） | ✅ **真机验证**：计算器 `get_ui_tree` → `channel="uia"` 54 节点；`press` 命中 `InvokePattern` 驱动 `7+5=12`，全程未切前台。`snapshot` 用 `ControlViewWalker` 递归拿 `depth`，`press` 依次试 Invoke → Toggle → SelectionItem |
-| Resolver / Dispatcher / 安全检查 | ✅ macOS 实测 687 passed / 8 skipped（8 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧实测 700 passed / 6 skipped（6 项跳过全因缺 pyobjc，即 macOS 专属用例在 Windows 上跑不了）。覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、真机 WPF ScrollPattern（含边界与不可滚判定）、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions`、CDP JS 异常上抛与滚动边界 `AT_EDGE`、`activate` 的 AX 返回码判定（见下条）、Windows `drag` 中间帧归一化与副屏坐标系、macOS 粘贴还原时序与 `NSPasteboard` 快照重建、`RangeValue` 步长的 `NaN` 防护 |
+| Resolver / Dispatcher / 安全检查 | ✅ macOS 最近一轮 789 passed / 11 skipped（11 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧实测 700 passed / 6 skipped（6 项跳过全因缺 pyobjc，即 macOS 专属用例在 Windows 上跑不了）。覆盖降级、焦点等价、视觉坐标登记、CDP、AXObserver、修饰键/滚动/右键/双击/三击/中键/拖拽、TIFF 像素定位、安静模式、句柄 TTL、审计接线、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、真机 WPF InvokePattern、真机 WPF ScrollPattern（含边界与不可滚判定）、树查询裁剪、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、CDP 节点 `actions`、CDP JS 异常上抛与滚动边界 `AT_EDGE`、`activate` 的 AX 返回码判定（见下条）、Windows `drag` 中间帧归一化与副屏坐标系、macOS 粘贴还原时序与 `NSPasteboard` 快照重建、`RangeValue` 步长的 `NaN` 防护、快命令与批量动作、语音端点检测与转写、OpenAI 兼容模型环回、技能/插件安装 |
 | `activate` 的 AX 返回码判定 | ✅ **真机验证 + 单测**：`AXRaise` 与 `AXFocused` 都检查返回码（真机复现：文本编辑的 `AXHelpTag` 上 `AXRaise`→-25206、`AXFocused`→-25205，改造前直接 `return`，把一次完全没生效的置焦报告成 `ok=true / detail="AXRaise e3"`）。成功路径也验过：同应用两个窗口时对旧窗口 `activate`，z-order `[782, 754] → [754, 782]`，前台应用不变 |
 | 树节点 `actions` | ✅ **真机验证**：`get_ui_tree` 返回的节点带支持的动作（AX 由 `AXUIElementCopyActionNames` 映射、UIA 由 Pattern 实测、CDP 按角色 + `focusable`/`disabled`/`readonly` 属性推断），不靠模型猜；`set_value` 额外探 `AXUIElementIsAttributeSettable`（它不是动作名，探测不出来），密码框不探也不报。只在非空时输出，静态文本不占 token |
 | 采集预算（`get_ui_tree`） | ✅ 单测覆盖：`max_nodes` / `max_depth` / `text_limit` 可按调用收紧，不传时默认值等于各通道历史常量（AX 3000/40/不截、UIA 4000/1000），输出与旧版逐字节相同；被裁时带 `truncated_reason` |
-| 工具注解 | ✅ 端到端验证：七个工具全部声明 `ToolAnnotations`，`act` 是唯一的 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree`）标 `readOnlyHint` + `idempotentHint` |
+| 工具注解 | ✅ 端到端验证：十个工具全部声明 `ToolAnnotations`，`act` / `quick` / `act_sequence` / `voice_listen` 标 `destructiveHint`；只读类（`permissions` / `list_windows` / `get_ui_tree`）标 `readOnlyHint` + `idempotentHint` |
 | `type_text` 剪贴板还原（macOS） | ✅ **真机验证**：四个场景（ASCII / 中文含标点 / emoji / 305 字符长文本）全部落地且读回一致；剪贴板哨兵在调用后仍完整存在。修掉两个缺陷：①`NSPasteboardItem` 没有 `copyWithZone:`，旧代码 `item.copy()` 抛异常使快照恒为 `None`，还原被跳过——每次 `type_text` 都会把用户剪贴板永久换成粘贴文本（实测哨兵消失）；改为按 UTI `dataForType:` 深拷贝 + `setData_forType:` 重建。②`Cmd+V` 后立刻还原会让目标应用读到旧内容，表现为「返回 ok 但一个字没进去」（冷启动进程 4/4 复现）；改为等 `PASTE_RESTORE_DELAY_SEC=0.08` 再还原，复测 3/3 落地 |
 | `type_text` 键盘落点校验（Windows） | ✅ 拒绝侧 + 放行侧均有真机证据：注入前读 UIA `FocusedElement`，焦点 ≠ 目标 / 不在本窗口 / 不是可编辑控件 / 只读一律拒绝，且拒绝发生在注入之前；读不了焦点时只放行「窗口内唯一可编辑控件」。拒绝侧：隔离桌面上的 WPF 夹具拿不到真实键盘焦点（`in_window=false`），两个输入框都报 `RISKY_BLOCKED`。放行侧：用 `CreateProcessW` + `lpDesktop="winsta0\Default"` 把同一夹具放到交互桌面后，`focus` → `focus_state` 报 `has_focus=True / in_window=True / is_edit=True / aid=txtInput`，`assert_typing_target` 正常放行并返回「焦点在输入控件 txtInput」。再往下 `SendInput` 被本机策略拒绝（`0/20`，错误 5），那是注入层限制，不是校验逻辑 |
 | 截图几何 fail-closed | ✅ 单测覆盖：`screens.fit_rect` 先判窗口是否完整落在一块显示器内，不完整或比例不自洽时 `screenshot` / 视觉降级**不交出图**，返回 `OUT_OF_BOUNDS` + 恢复指引；`register_points(pixel=true)` 同样拒换算 |
 | AX 动作结果三态 | ✅ 单测覆盖：`SUCCESS` / `REJECTED` / `UNCERTAIN`。超时类错误（`kAXErrorCannotComplete`）归入不确定，**不降级为点击**、不重试，返回「结果不确定，请重新观察」，审计记 `uncertain` |
 | UIA 密码字段与写后回读 | ✅ 单测覆盖 + 只读控件真机验证：快照读 `IsPassword`，密码控件不读值（输出 `password: true`）、不报 `set_value`、写入口直接拒；`set_value` 写完回读精确比对，不一致报 `VALUE_NOT_APPLIED` 且只重读不重写。只读控件另走 `RISKY_BLOCKED`：`ValuePattern.SetValue` 对只读控件抛 `InvalidOperationException`、被 PowerShell 包成 `MethodInvocationException`，旧桥接只看顶层类型会归成 `EXCEPTION` → `INTERNAL`（真机踩到），现在前置判 `IsReadOnly` 并递归解包异常层；真机实测 `txtReadOnly` 报「是只读的，拒绝写入（当前值 'locked'）」 |
 | `RangeValue` 步进 `NaN` 防护 | ✅ **真机验证**（WPF 夹具）+ 单测：不支持微调的控件返回 `SmallChange = double.NaN`，而 PowerShell 里 `NaN -le 0` 为 `False`，旧判据会把 `NaN` 带进加法、`SetValue(NaN)`，却仍回 `ok=true`。现改为 `[double]::IsNaN($step) -or $step -le 0`，`NaN` 时退化为步长 `1`。真机实测：`sldNaN` 读 5 → 6 → 读回 6；`sldMax`（已在最大 10）报 `AT_EDGE` 而不是假成功。WPF `Slider` 默认 `SmallChange=0.1`（不是 `1`），所以断言写「方向正确 + 回读一致 + step 非空」，写死步长会把正确实现判成失败 |
-| MCP 工具面 | ✅ 7 个工具注册成功，工具层端到端验证通过 |
+| MCP 工具面 | ✅ 10 个工具注册成功，工具层端到端验证通过（新增 `quick` / `act_sequence` / `voice_listen`） |
+| 快命令与批量动作 | ✅ 单测与 MCP 工具层验证：中英固定句式本地解析、重复滚动 15s 窗口、最多 50 步的批量执行与失败即停；都复用原有 Dispatcher 安全链 |
+| 语音输入 | ✅ 端点检测、提前转写复用、MCP 工具与 `computer-use-voice` CLI 已测；本机已安装 `sounddevice 0.5.6` 并识别到内建麦克风，真实录音和 Windows 端到端仍待验收 |
+| 第三方模型与技能/插件 | ✅ 任意 OpenAI 兼容 Chat Completions 客户端已用本地回环 HTTP 验证；Agent Skill、Claude Code 插件清单与安装脚本已测；未对真实第三方服务或 Claude CLI 做端到端验证 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
 | CDP 浏览器通道 | ✅ **真机验证**：example.com 37 节点，`c0` DOM 点击成功跳转 iana.org；`focus` 与 `click` 已分离；节点带 `actions`（按角色 + 属性推断，已验 press 真触发监听器、`type_text` 真改 value）；`c*` 句柄绑定 `target_id` 并 30s 过期 |
@@ -78,6 +81,104 @@ cd /Users/yi/IdeaProjects/computer-use
 # 启动 MCP Server
 .venv/bin/python -m computer_use.mcp_server
 ```
+
+## 语音、快命令、第三方模型与技能/插件
+
+这一层把三类耗时路径缩短：固定句式直接在本地解析，语音在说话停顿时提前转写，已经确定的多步动作在一次工具调用里连续执行。模型接入只依赖 OpenAI 兼容协议（Chat Completions 与 Audio Transcriptions），不要求 ChatGPT 账号登录。能力同时通过 MCP 工具、独立 CLI、Agent Skill 与 Claude Code 插件暴露。
+
+### 快命令与批量动作
+
+`quick(text=...)` 只接受整句匹配的固定句式。命中后直接走原有 `Dispatcher`，危险词拦截、安静模式、焦点校验与审计都保留；没命中返回 `matched: false`，不会猜测执行。
+
+- 滚动：`向下滚动三行`、`scroll down 3`、`滚到底`、`下一页`、`上一页`
+- 按键与输入：`press cmd+f`、`press 回车`、`type 你好`、`输入 你好`
+- 指针处点击：`click`、`double click`、`right click`、`双击`
+- 浏览器限定：`find`、`reload`、`new tab`、`close tab`、`go back`、`go forward`
+- 通用快捷键：`undo`、`copy`、`paste`、`cut`、`select all`、`zoom in`、`zoom out`
+- 继续滚动：上次成功滚动后 15 秒内说 `再来一次` 或 `again`；`a little more` 会把步长减半
+
+`act_sequence(steps=[...], observe_window_id=...)` 一次顺序执行最多 50 步。每步是 `{"text": "scroll down"}` 或 `{"element_id": "e3", "action": "press"}`，默认某步失败即停，并在需要时附带一份新的界面树。它省的是模型与工具之间的往返，安全性仍由每步自己的 `act` / `quick` 保证。
+
+### 语音输入
+
+MCP 工具 `voice_listen(max_seconds=15, language=None, execute=True)` 完成「录音 → 端点检测 → 转写 → 快命令」。转写在检测到说话中的短停顿时先开始，若后续确认句子结束且音频长度未变，就复用这份结果；如果用户继续说话则重新转写。默认 15 秒上限，范围限制为 1～60 秒。
+
+命中快命令时直接执行并返回 `matched: true`；复杂句子返回 `needs_model: true` 和 `transcript`，由当前宿主 agent 继续规划，所以 MCP 自身不强制再配置一个模型。只做转写可传 `execute: false`。
+
+麦克风采集需要可选的 `sounddevice`：
+
+```bash
+python -m pip install '.[voice]'
+computer-use-voice check
+computer-use-voice devices
+computer-use-voice listen --execute --language zh
+computer-use-voice listen --agent --speak
+computer-use-voice listen --file speech.wav
+```
+
+`--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 使用 macOS `say` 或 Windows `System.Speech` 朗读答案。
+
+转写端点默认指向本机 whisper.cpp：`http://127.0.0.1:8178/v1`。也可以换成任意兼容 `/audio/transcriptions` 的云端或自建服务，配置只读环境变量：
+
+| 环境变量 | 作用 |
+|---|---|
+| `COMPUTER_USE_STT_BASE_URL` | 转写服务根地址，通常带 `/v1` |
+| `COMPUTER_USE_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
+| `COMPUTER_USE_STT_MODEL` | 转写模型名，默认 `whisper-1` |
+| `COMPUTER_USE_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
+
+### 任意 OpenAI 兼容模型
+
+`computer-use-agent` 是一个不绑定厂商账号的桌面操作循环，只要求模型服务实现 `POST {base_url}/chat/completions` 并支持 function calling。OpenAI、DeepSeek、通义千问 DashScope 兼容模式、Moonshot/Kimi、OpenRouter、SiliconFlow、本地 Ollama、LM Studio 或 vLLM 都使用同一套配置。
+
+```bash
+export COMPUTER_USE_LLM_BASE_URL="https://api.deepseek.com/v1"
+export COMPUTER_USE_LLM_API_KEY="sk-..."
+export COMPUTER_USE_LLM_MODEL="deepseek-chat"
+
+computer-use-agent --check
+computer-use-agent --text "在浏览器里打开搜索并查找今天北京的天气"
+```
+
+也可以直接使用本地模型，例如把 `COMPUTER_USE_LLM_BASE_URL` 设为 `http://127.0.0.1:11434/v1`，此时不填 key 也能发请求。其余常用地址包括 DashScope 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1`、Moonshot `https://api.moonshot.cn/v1`、OpenRouter `https://openrouter.ai/api/v1`；具体模型名和可用性以服务商当前文档为准。密钥只从环境变量读取，`--check` 只报告 `api_key_set`，不会打印值。
+
+| 环境变量 | 默认值 / 说明 |
+|---|---|
+| `COMPUTER_USE_LLM_BASE_URL` | `https://api.openai.com/v1`；指向其他服务时改成其 OpenAI 兼容地址 |
+| `COMPUTER_USE_LLM_API_KEY` | 第三方 API Key；不设置时回退读取 `OPENAI_API_KEY` |
+| `COMPUTER_USE_LLM_MODEL` | `gpt-4o-mini`；第三方服务通常要改成其模型名 |
+| `COMPUTER_USE_LLM_TIMEOUT_S` | `120` 秒 |
+
+Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最多 12 轮的模型循环。模型可调用 `list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence` 与 `wait_change`。`allow_risky` 不在工具参数白名单里，即使模型传了也会被拒绝，执行层固定为不自动放行危险动作；单次工具结果超过 12000 字符会截断并提示收窄查询。
+
+### 技能与插件：任意 agent 装上就能用
+
+`skills/computer-use/SKILL.md` 是标准 Agent Skills 包，告诉宿主「先快后慢」的调用顺序、何时用视觉兜底、语音如何进行、错误如何恢复。它既驱动 MCP 工具，也提供无 MCP 时的命令兜底：agent 可以直接运行 `computer-use-agent --text "..."`。
+
+仓库还提供 Claude Code 插件布局：`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.mcp.json` 与根目录 `skills/`。先把 Python 包装好并确保 `computer-use`、`computer-use-agent`、`computer-use-voice` 在 `PATH` 中：
+
+```bash
+python -m pip install .
+python scripts/install_skill.py --dry-run
+python scripts/install_skill.py --all
+python scripts/install_skill.py --print-mcp
+python scripts/install_skill.py --register-mcp
+```
+
+`install_skill.py` 默认探测已有的 `~/.claude`、`~/.codex`、`~/.agents`，把技能复制到对应 `skills/computer-use`；`--register-mcp` 会在本机存在 `claude` / `codex` 命令时注册用户级 MCP。也可以手动添加 MCP：
+
+```bash
+claude mcp add --scope user computer-use -- computer-use
+codex mcp add computer-use -- computer-use
+```
+
+通用 MCP 客户端配置为 `{"mcpServers":{"computer-use":{"command":"computer-use","args":[]}}}`。Claude Code 可以把本仓库当本地插件市场：`/plugin marketplace add /绝对路径/computer-use`，再执行 `/plugin install computer-use@computer-use-local`。本仓库提供标准插件清单；不同客户端版本的实际安装命令以其 `/plugin help` 为准。
+
+### 借鉴与验证边界
+
+[freefall](https://github.com/walidboulanouar/freefall) 的启发是固定句式不进模型、说话中提前转写、模型选择与桌面执行解耦；[opensky](https://github.com/saadkamal/opensky) 的启发是语音停顿处先转写、未命中就继续让模型规划、本地 whisper.cpp 端点与 15 秒内的滚动续作。两者均为 MIT 项目；这里按当前 Python 架构重新实现思路，没有复制其应用代码。
+
+本轮没有搬 Electron/Swift 桌面壳、常驻屏幕流、实时全双工语音、图形审批界面、workflow 录制或随包分发语音模型。它们适合独立桌面应用，而本项目的主入口是 MCP 与 agent 技能。快命令省掉模型往返、批量调用省掉逐工具往返、提前转写缩短尾部等待；仓库尚无统一硬件环境下的延迟基准，因此不给出加速百分比。验证范围与未验证项见文末「已知限制」和 [DESIGN.md §16](./DESIGN.md)。
 
 ## 需要的系统授权
 
@@ -632,6 +733,11 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 - `text_limit` 默认不截断（AX 侧）；UIA 侧默认 1000 字符且有上限，两条通道的默认值不同是因为各自的历史行为不同，改了任何一个都会让老调用方的输出突变
 - UIA 采集默认上限 4000 节点（`truncated=true` 并附 `truncated_reason`）；超大列表应先用 `set_value` 设过滤条件再取树，或显式传 `max_nodes`
 - UIA 的 `press` 是进程序调用，与真实鼠标点击有差异：不移动光标、不产生 hover/focus 副作用，部分自定义控件只监听鼠标事件时会无视 `InvokePattern`
+- 快命令只做整句匹配，不做长句里的局部动作识别；浏览器限定句式只在识别到浏览器进程时生效，复杂请求应交给模型或 `act`
+- 语音链路尚未完成真实麦克风验收：本机已安装 `sounddevice 0.5.6` 并识别到内建麦克风，但真实录音和 Windows 上的采集与系统 TTS 仍是待验项；当前证据来自端点状态机、路由、CLI 与 WAV 文件的单测
+- 第三方模型与转写只验证了协议和本地 HTTP 环回，没有向任何真实第三方服务发过请求；不同模型对 `tools` / function calling 的支持程度仍需按服务商确认
+- 没有统一硬件环境下的延迟基准，因此只能确认快命令减少了模型往返、批量动作减少了工具往返、提前转写减少了尾部等待，不能给出未经测量的加速百分比
+- Claude Code 插件采用标准目录与清单布局，但本机没有 `claude` CLI，尚未运行官方插件校验或在客户端内做安装验收
 
 ## 刻意不做的取舍
 
@@ -650,3 +756,7 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 上表的取舍都是证据核对后的结论。原先列在这里的第六项——UIA `ScrollPattern`——**已经补上了**：
 当时不做是因为开发机没有 Windows 环境，写出来只能给单测。现在有 Windows + WPF 环境，
 就按真机验证的标准实现了，细节见上文「Windows 语义通道」与 DESIGN.md §12。
+
+## 致谢
+
+快命令、提前转写与模型解耦的设计参考了 [freefall](https://github.com/walidboulanouar/freefall)；语音停顿策略、本地滚动续作与 whisper.cpp 端点参考了 [opensky](https://github.com/saadkamal/opensky)。两个项目均以 MIT 许可发布，本项目按其公开思路在 Python 架构中重新实现；具体借鉴点与未迁移范围见 [DESIGN.md §16.7](./DESIGN.md)。

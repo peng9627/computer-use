@@ -15,12 +15,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import audit, paths, permissions, platform as plat, screens, windows as win_mod
+from . import audit, instant, paths, permissions, platform as plat, screens, windows as win_mod
 from . import query as tree_query
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
 from .resolver import Resolver, refresh_ax, refresh_uia
-from .types import Action, ComputerUseError, ErrorCode, Rect
+from .types import Action, ComputerUseError, ErrorCode, Rect, Role, Target
 from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
@@ -37,6 +37,10 @@ def _default_out_dir() -> Path:
 #: ``register_points`` 对外承诺的「30 秒过期」对 CDP 就是空话，
 #: 而 `_cdp_refs` 会随每次取树无限增长。
 ID_TTL_SEC = 30.0
+
+#: 一次 act_sequence 最多接受的步数。批量是为了省往返，不是为了把整个任务清单
+#: 一把梭：超过这个量说明调用方该先观察再决定下一步，而不是提前写死长剧本。
+MAX_SEQUENCE_STEPS = 50
 
 #: CDP 通道支持的动作。必须在**解析页面/建连之前**校验：
 #: 早期版本把未知动作的报错放在链末尾，``act('c0','drag')`` 会先去
@@ -124,6 +128,9 @@ class ComputerUse:
         #: 最近一次 CDP 认领失败的原因。同理，只用于诊断。
         #: 浏览器没开调试端口是常态，所以它不影响返回值，只解释「为什么没走 CDP」。
         self._cdp_reason: str | None = None
+        #: 语音/文本快命令上一次成功的滚动（monotonic 时间, "down:3" 形式），
+        #: 供「再来一次 / 多一点」在 15 秒内复用。
+        self._last_quick_scroll: tuple[float, str] | None = None
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
@@ -934,6 +941,245 @@ class ComputerUse:
 
     # -- 写入 ---------------------------------------------------------------
 
+    def _quick_window(self, pid: int | None, window_id: int | None):
+        if window_id is not None:
+            return win_mod.get_window(window_id)
+        if pid is not None:
+            win = win_mod.frontmost_window_of_pid(pid)
+            if win is None:
+                raise ComputerUseError(
+                    ErrorCode.WINDOW_NOT_FOUND, f"进程 {pid} 没有可用的可见窗口"
+                )
+            return win
+        win = win_mod.frontmost_window()
+        if win is None:
+            raise ComputerUseError(
+                ErrorCode.WINDOW_NOT_FOUND, "当前没有可操作的前台窗口"
+            )
+        return win
+
+    def quick(
+        self,
+        text: str,
+        pid: int | None = None,
+        window_id: int | None = None,
+        allow_risky: bool = False,
+        quiet: bool = True,
+        verify: bool = False,
+    ) -> dict[str, Any]:
+        """本地快命令：命中固定句式就直接执行，不命中返回 ``matched=false``。
+
+        执行仍走 Dispatcher：危险词拦截、前台校验、UIA 落点校验、审计一个不少，
+        语义动作照常可用。命中失败（比如「打开设置并关闭深色模式」）不做任何
+        猜测，原样返回文本给调用方交给模型。
+        """
+        started = time.perf_counter()
+        platform = "mac" if plat.MACOS else "win"
+        intent = instant.parse_command(text, platform=platform, browser=False)
+        win = None
+        if intent is None:
+            browser_intent = instant.parse_command(text, platform=platform, browser=True)
+            if browser_intent is None:
+                return {
+                    "matched": False, "text": text,
+                    "hint": "不是本地快命令：把这句交给模型规划，或改用 act / act_sequence",
+                }
+            win = self._quick_window(pid, window_id)
+            if not self._pid_is_browser(win.pid):
+                return {
+                    "matched": False, "text": text,
+                    "hint": "这是浏览器限定快捷命令，但目标窗口不是已识别的浏览器",
+                }
+            intent = browser_intent
+        if intent.kind == "repeat":
+            prev = self._last_quick_scroll
+            if prev is None or time.monotonic() - prev[0] > 15.0:
+                return {
+                    "matched": False, "text": text,
+                    "hint": "15 秒内没有成功滚动过，无法「再来一次」",
+                }
+            direction, _, size = prev[1].partition(":")
+            count = max(1, int(int(size) * intent.amount))
+            intent = instant.Intent(
+                "scroll", "scroll", f"{direction}:{count}", intent.label,
+                note=f"repeat scroll {direction} x{count}",
+            )
+
+        if win is None:
+            win = self._quick_window(pid, window_id)
+
+        bounds = win.bounds
+        if intent.kind == "click":
+            point = coords.pointer_position()
+            if point is None:
+                raise ComputerUseError(
+                    ErrorCode.PLATFORM_UNSUPPORTED,
+                    "读取不到当前指针位置，无法在指针处执行快命令点击",
+                    "改用 get_ui_tree + act(element_id=...)，或改用 quick 的滚动/键入/按键",
+                )
+            bounds = Rect(point.x - 1.0, point.y - 1.0, 2.0, 2.0)
+
+        target = Target(
+            kind="coord", element_id="q0", role=Role.UNKNOWN,
+            label=intent.label, bounds=bounds, channel="vision",
+        )
+        res = self.dispatcher.dispatch(
+            target, win.pid, win.window_id, intent.action, intent.value,
+            allow_risky=allow_risky, verify=verify, quiet=quiet,
+        )
+        if intent.kind == "scroll" and intent.value and res.ok:
+            self._last_quick_scroll = (time.monotonic(), intent.value)
+        return {
+            "matched": True,
+            "ok": bool(res.ok),
+            "text": text,
+            "intent": intent.note,
+            "action": intent.action,
+            "value": intent.value,
+            "window_id": win.window_id,
+            "result": res.to_dict(),
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+
+    def act_sequence(
+        self,
+        steps: list[dict[str, Any]],
+        allow_risky: bool = False,
+        verify: bool = False,
+        quiet: bool = True,
+        stop_on_error: bool = True,
+        observe_window_id: int | None = None,
+        observe_query: str | None = None,
+    ) -> dict[str, Any]:
+        """在**一次工具调用**里顺序执行多步动作，每步仍走完整的 act / quick 校验。
+
+        这是流式逐句执行的 MCP 等价物：省的是模型与工具之间的往返时间，
+        不是安全检查。
+
+        每一步是对象，二选一：
+          {"element_id": "e3", "action": "press", "value": null}
+          {"text": "向下滚动三行"}                      # 本地快命令，可不依赖模型
+        可选 pid / window_id。第一步失败即停（stop_on_error 默认 true），
+        后面的步骤不会执行。observe_window_id 给定时，动作结束后附带一次
+        get_ui_tree（可配 observe_query 收窄）作为新的观察结果。
+        """
+        started = time.perf_counter()
+        if not steps:
+            raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "steps 不能为空")
+        if len(steps) > MAX_SEQUENCE_STEPS:
+            raise ComputerUseError(
+                ErrorCode.ACTION_UNSUPPORTED,
+                f"steps 最多 {MAX_SEQUENCE_STEPS} 步，收到 {len(steps)} 步",
+                "拆成多次调用，每次执行后先重新观察界面再决定下一步",
+            )
+
+        results: list[dict[str, Any]] = []
+        stopped_early = False
+        for index, step in enumerate(steps):
+            step_started = time.perf_counter()
+            try:
+                if not isinstance(step, dict):
+                    raise ComputerUseError(
+                        ErrorCode.ACTION_UNSUPPORTED, f"第 {index} 步必须是对象"
+                    )
+                if step.get("text") is not None:
+                    out = self.quick(
+                        str(step["text"]), pid=step.get("pid"), window_id=step.get("window_id"),
+                        allow_risky=allow_risky, quiet=quiet, verify=verify,
+                    )
+                    ok = bool(out.get("matched")) and bool(out.get("ok"))
+                    entry: dict[str, Any] = {
+                        "index": index, "kind": "quick", "text": step["text"],
+                        "ok": ok, "result": out,
+                    }
+                    if not ok and not out.get("matched"):
+                        entry["note"] = "未命中本地快命令，交给模型或改用 act"
+                else:
+                    element_id = step.get("element_id")
+                    action = step.get("action")
+                    if not element_id or not action:
+                        raise ComputerUseError(
+                            ErrorCode.ACTION_UNSUPPORTED,
+                            f"第 {index} 步需要 text，或 element_id 与 action",
+                        )
+                    out = self.act(
+                        str(element_id), action, pid=step.get("pid"),
+                        window_id=step.get("window_id"), value=step.get("value"),
+                        allow_risky=allow_risky, verify=verify, quiet=quiet,
+                    )
+                    entry = {
+                        "index": index, "kind": "act", "element_id": element_id,
+                        "action": action, "ok": bool(out.get("ok")), "result": out,
+                    }
+            except ComputerUseError as e:
+                entry = {
+                    "index": index, "ok": False,
+                    "error": str(e.code), "message": e.message, "hint": e.hint,
+                }
+            entry["elapsed_ms"] = round((time.perf_counter() - step_started) * 1000, 1)
+            results.append(entry)
+            if not entry["ok"] and stop_on_error:
+                stopped_early = index < len(steps) - 1
+                break
+
+        out: dict[str, Any] = {
+            "ok": bool(results) and all(r["ok"] for r in results) and not stopped_early,
+            "executed": len(results),
+            "total": len(steps),
+            "stopped_early": stopped_early,
+            "steps": results,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+        }
+        if observe_window_id is not None:
+            snap = self.get_ui_tree(window_id=observe_window_id, query=observe_query)
+            if isinstance(snap, dict):
+                snap.pop("image_path", None)
+            out["snapshot"] = snap
+        return out
+
+    def voice_listen(
+        self,
+        max_seconds: float = 15.0,
+        language: str | None = None,
+        execute: bool = True,
+        allow_risky: bool = False,
+    ) -> dict[str, Any]:
+        """录一句话 → 转写 → 本地快命令；不是快命令就标记 ``needs_model``。
+
+        语音/转写依赖（sounddevice、whisper.cpp 或 OpenAI 兼容转写接口）在这一层
+        转成 ``ComputerUseError``，让 MCP 返回统一的 ``{error, message, hint}``。
+        识别未命中的句子不在这里调模型：宿主 agent 自己就是模型。
+        """
+        from .voice.capture import MicError
+        from .voice.pipeline import VoiceSession, listen_once
+        from .voice.stt import SttConfig, SttError, TranscriptionClient
+
+        try:
+            seconds = float(max_seconds)
+        except (TypeError, ValueError):
+            seconds = 15.0
+        seconds = max(1.0, min(seconds, 60.0))
+        session = VoiceSession(
+            TranscriptionClient(SttConfig.from_env(language=language)), language=language
+        )
+        try:
+            return listen_once(
+                self, session=session, max_seconds=seconds,
+                execute=execute, allow_risky=allow_risky,
+            )
+        except MicError as e:
+            raise ComputerUseError(
+                ErrorCode.PLATFORM_UNSUPPORTED, str(e),
+                e.hint or "pip install 'computer-use[voice]'",
+            ) from e
+        except SttError as e:
+            raise ComputerUseError(
+                ErrorCode.INTERNAL, str(e),
+                e.hint or "检查 COMPUTER_USE_STT_BASE_URL 与 COMPUTER_USE_STT_API_KEY",
+            ) from e
+        finally:
+            session.close()
+
     def act(
         self,
         element_id: str,
@@ -1106,8 +1352,8 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         meta = {k: v for k, v in out.items() if k != "image_path"}
         return [Image(path=Path(img)), meta]
 
-    # destructive_hint 是本工具集里唯一的 true：act 会真的把键鼠事件投进系统。
-    # 标成 idempotent 是不对的：同一串点击重复两次跟一次不一样。
+    # act / quick / act_sequence / voice_listen 都会真的投键鼠事件或触发动作，
+    # 因而是 destructive；同一串点击重复两次跟一次不一样，所以不标 idempotent。
     @app.tool(annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=True, idempotent_hint=False
     ))
@@ -1158,6 +1404,76 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         """
         return wrap(cu.act)(element_id, action, pid, window_id, value,
                             allow_risky, verify, quiet)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False
+    ))
+    def quick(text: str, pid: int | None = None, window_id: int | None = None,
+              allow_risky: bool = False, quiet: bool = True,
+              verify: bool = False) -> dict:
+        """本地快命令：一句固定句式直接执行，**不调用任何模型**。
+
+        适合「向下滚动三行」「按 cmd+f」「双击」「输入：你好」这类明确动作，
+        省掉一次模型往返。命中时返回 matched=true 与执行结果；没命中返回
+        matched=false，原样把 text 交给模型规划（不要换别的句式反复试）。
+
+        支持（中英文）：scroll up/down [N]，上下/左右+滚动 [N 行]，下一页/上一页，
+        滚到底/顶，click / double click / right click（在**当前指针处**），
+        press <键和弦>（cmd+shift+t / ctrl+c / 回车 / 空格），type/write/输入 <文本>
+        （多步任务句式不会命中），浏览器限定快捷键 find / go back / go forward /
+        reload / new tab / close tab（只在已知浏览器里生效），通用 undo / copy /
+        paste / cut / select all / zoom in / zoom out，以及 15 秒内「再来一次 /
+        a little more」重复上一次滚动。
+
+        不传 pid / window_id 时作用于当前前台窗口；点击类动作要求指针在该窗口内。
+        执行走与 act 完全相同的安全检查：危险词拦截（RISKY_BLOCKED）、前台校验、
+        坐标边界、Windows 键入落点校验与审计；allow_risky 默认 false。
+        """
+        return wrap(cu.quick)(text, pid, window_id, allow_risky, quiet, verify)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False
+    ))
+    def act_sequence(steps: list[dict], allow_risky: bool = False,
+                     verify: bool = False, quiet: bool = True,
+                     stop_on_error: bool = True,
+                     observe_window_id: int | None = None,
+                     observe_query: str | None = None) -> dict:
+        """一次调用顺序执行多步动作，每步仍走 act / quick 的完整校验。
+
+        省的是模型↔工具的往返（不是安全检查）。每步二选一：
+          {"element_id": "e3", "action": "press"}
+          {"text": "向下滚动三行"}
+        可选 pid / window_id。某步失败默认立即停止，后续步骤不执行，返回里
+        executed / total / stopped_early 说明实际做到哪一步。
+        传 observe_window_id 时，动作结束后附带一次 get_ui_tree（可用
+        observe_query 收窄）作为新的界面快照，替代单独的「做一步、看一眼」往返。
+        """
+        return wrap(cu.act_sequence)(steps, allow_risky, verify, quiet,
+                                     stop_on_error, observe_window_id, observe_query)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+        open_world_hint=True,
+    ))
+    def voice_listen(max_seconds: float = 15.0, language: str | None = None,
+                     execute: bool = True, allow_risky: bool = False) -> dict:
+        """录一句话 → 语音转写 → 本地快命令（**不调用任何模型**）。
+
+        流程：麦克风采集（可选依赖 sounddevice）→ 能量端点检测（静音自动收尾，
+        最长 max_seconds 秒，上限 60）→ OpenAI 兼容转写接口（默认本地 whisper.cpp：
+        http://127.0.0.1:8178/v1；用 COMPUTER_USE_STT_BASE_URL / API_KEY / MODEL /
+        LANGUAGE 改）→ quick(text)。
+
+        返回：transcript、matched、ok、needs_model。matched=true 表示动作已走与 act
+        完全相同的安全检查并执行；matched=false 且 needs_model=true 说明这句话不是
+        本地快命令——由你（宿主模型）照常规划，不要再重复调用 voice_listen。
+
+        execute=false 时只转写、不执行任何动作。没有麦克风时可用 CLI 对 WAV 转写：
+        python -m computer_use.voice listen --file speech.wav
+        语音未命中常用短语时可传 language="zh" / "en" 提高识别率。
+        """
+        return wrap(cu.voice_listen)(max_seconds, language, execute, allow_risky)
 
     # 截图只读且幂等，但 open_world_hint 保持开启：截图只能反映调用那一刻的
     # 屏幕内容，两次调用的结果不一定相同（界面可能在变）。

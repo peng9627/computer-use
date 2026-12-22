@@ -1,0 +1,72 @@
+# computer-use MCP 工具参考
+
+所有工具都返回 JSON；出错时是 `{"error": "<ErrorCode>", "message": "...", "hint": "..."}`。
+
+| 工具 | 作用 | 关键参数 |
+|---|---|---|
+| `permissions` | 检查辅助功能 / 屏幕录制权限 | 无 |
+| `list_windows` | 列出窗口（window_id、pid、app、title、bounds） | `include_offscreen` |
+| `get_ui_tree` | 取界面树（AX / UIA / CDP / 视觉兜底） | `pid`、`window_id`、`query`、`max_nodes`、`max_depth`、`text_limit`、`max_dimension`、`force_vision` |
+| `act` | 对 `e*` / `v*` / `c*` 节点执行一个动作 | `element_id`、`action`、`value`、`verify`、`quiet`、`allow_risky` |
+| `quick` | 本地快命令：命中固定句式就不经过模型直接执行 | `text`、`pid`、`window_id`、`verify`、`quiet`、`allow_risky` |
+| `act_sequence` | 一次调用顺序执行多步（每步仍是 quick 或 act） | `steps`、`stop_on_error`、`observe_window_id`、`observe_query`、`verify`、`quiet`、`allow_risky` |
+| `screenshot` | 截取窗口并直接返回图像内容 | `window_id`、`fmt`、`max_dimension` |
+| `wait_change` | 等界面变更通知 | `pid`、`window_id`、`timeout`、`notifications` |
+| `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`max_dimension` |
+| `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
+
+## get_ui_tree
+
+- `query` 只保留命中节点及祖先链，编号不变；`role=button` / `label=保存` 可组合。
+- `max_nodes` / `max_depth` / `text_limit` 是采集硬上限，被裁时返回 `truncated` 与 `truncated_reason`。
+- 节点字段：`element_id`、`role`、`label`、`value`、`bounds`、`actions`、`channel`（ax / uia / cdp / vision）。
+- CDP 节点 `c*` 的 bounds 是页面 CSS 像素，`act` 走 DOM 层。
+- 视觉通道返回截图与坐标换算（`scale`、`pixel_size`、`bounds`），用 `register_points` 登记后 act。
+
+## act 的动作
+
+| 通道 | 动作 | 说明 |
+|---|---|---|
+| 语义（AX / UIA） | `press`、`set_value`、`focus`、`increment`、`decrement` | 纯 IPC，不抢前台；`value` 对 `set_value` 是文本，对 `increment` 缺省用控件步长 |
+| 注入（坐标 / 键盘） | `click`、`double_click`、`right_click`、`triple_click`、`middle_click`、`scroll`、`drag`、`type_text`、`key_press` | 需要目标窗口在前台（`quiet` 默认 `true` 会拦后台窗口）；`scroll` 的 value 形如 `down:3`；`drag` 的 value 是 `x,y` 终点 |
+| 其他 | `activate` | 把窗口在本应用内提到最前 |
+
+`verify: true` 会对注入动作做前后截图 diff，`change.changed=false` 时先重取树，不要瞎重试。
+
+## quick 的句式
+
+- 滚动：`scroll up|down [N]`、`向上/下滚动 N 行`、`下一页`、`上一页`、`scroll to top/bottom`、`滚到底`、`滚到顶`。
+- 快捷键：`press <chord>` / `按 <chord>`（如 `cmd+shift+t`、`ctrl+c`、`alt+tab`、`enter`、`esc`、`space`）。
+- 浏览器限定（必须当前窗口是已知浏览器）：`find`、`reload`、`new tab`、`close tab`、`go back`、`go forward`。
+- 通用快捷键：`undo`、`redo`、`copy`、`paste`、`cut`、`select all`、`zoom in`、`zoom out`。
+- 文本：`type <文本>`、`write <text>`、`输入 <文本>`（含「然后」的复合句不会命中）。
+- 指针处点击：`click`、`double click`、`right click`、`单击`、`双击`、`右键点击`（作用于当前指针位置）。
+- 重复：`again`、`a little more`、`再来一次`、`多一点`（15 秒内上一次成功滚动有效，more 减半）。
+
+命中返回 `{matched: true, ok, action, value, intent, window_id, result, elapsed_ms}`；
+未命中返回 `{matched: false, hint}`。
+
+## act_sequence
+
+```json
+{
+  "steps": [
+    {"element_id": "e3", "action": "press"},
+    {"text": "scroll down"},
+    {"element_id": "e7", "action": "set_value", "value": "你好"}
+  ],
+  "observe_window_id": 101,
+  "observe_query": "保存"
+}
+```
+
+最多 50 步；`steps` 二选一：`{"text": ...}` 或 `{"element_id", "action", "value"}`。第一步失败即停并返回
+`{ok: false, executed, total, stopped_early, steps}`；给了 `observe_window_id` 会附带新的 `snapshot`。
+
+## voice_listen
+
+- `execute: true`（默认）：转写后交给 `quick`，命中即执行；未命中返回 `{matched: false, needs_model: true}`，
+  由宿主模型接着规划。
+- `execute: false`：只转写。
+- `language`：`zh` / `en` 等，默认由转写服务判断。
+- 返回 `transcript`、`matched`、`ok`、`needs_model`；没有识别到语音时 `{ok: false, error: "NO_SPEECH"}`。

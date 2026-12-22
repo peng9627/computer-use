@@ -198,6 +198,29 @@ def move(point: Point) -> None:
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
+def pointer_position() -> Point | None:
+    """当前指针的全局逻辑坐标；读不到（无权限 / 平台不支持）返回 None。
+
+    只给本地快命令定位用：`click` 在「当前指针处」点击。读取失败必须返回
+    None 让上层拒绝执行，绝不回退到 (0, 0)——那等于往屏幕左上角乱点。
+    """
+    try:
+        if _is_win():
+            user32 = _user32()
+            pt = wintypes.POINT()
+            if not user32.GetCursorPos(ctypes.byref(pt)):
+                return None
+            return Point(float(pt.x), float(pt.y))
+        Q = _Quartz()
+        event = Q.CGEventCreate(None)
+        if event is None:
+            return None
+        loc = Q.CGEventGetLocation(event)
+        return Point(float(loc.x), float(loc.y))
+    except Exception:  # noqa: BLE001 - 读不到指针不是异常路径，交给上层报可读错误
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Windows：SendInput
 # ---------------------------------------------------------------------------

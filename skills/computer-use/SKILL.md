@@ -1,0 +1,80 @@
+---
+name: computer-use
+description: >-
+  操作本机 macOS 或 Windows 的桌面界面：找窗口、读无障碍界面树（AX / UIA / CDP）、点击、输入、
+  滚动、拖拽。固定句式（滚动、快捷键、输入、指针处点击）走不经过模型的本地快命令，多步动作可合并成
+  一次批量调用；支持语音输入（录音 → 转写 → 本地快命令或交回模型规划）。当用户要求打开或切换应用、
+  点击按钮、填写表单、滚动页面、按快捷键、用语音控制电脑时使用。
+license: MIT
+compatibility: 需要 macOS 或 Windows 与 computer-use MCP Server（pip install .），可选语音依赖 sounddevice
+metadata:
+  version: "0.1.0"
+---
+
+# computer-use：桌面操作技能
+
+驱动 `computer-use` MCP Server（macOS 与 Windows 同一套工具）。宿主里工具名可能带前缀（例如
+`mcp__computer-use__quick`），按你实际看到的名称调用即可。
+
+## 快 → 慢的选择顺序
+
+1. `permissions` —— 本轮第一次操作前确认辅助功能 / 屏幕录制权限（`ok: true`）。
+2. `list_windows` —— 拿 `window_id`、`pid`、应用名与窗口 bounds。
+3. `get_ui_tree(window_id=..., query="...")` —— 取带 `e*` 编号的节点树。**知道要找什么就传
+   `query`**（大小写无关子串，或 `role=button` / `label=保存` 这类字段限定）。节点上的
+   `actions` 是它支持的动作，照着用。
+4. `quick("...")` —— 固定句式不经过模型直接执行：
+
+   - 滚动：`向下滚动三行` / `scroll down 3` / `下一页` / `上一页` / `滚到底` / `滚到顶`
+   - 按键：`press cmd+f`、`press ctrl+shift+t`、`press enter`、`press 回车`
+   - 输入：`type 你好`、`输入 你好`
+   - 指针处点击：`click` / `double click` / `right click` / `双击`
+   - 浏览器限定（只在已知浏览器里生效）：`find`、`reload`、`new tab`、`close tab`、`go back`、`go forward`
+   - 通用：`undo` / `copy` / `paste` / `cut` / `select all` / `zoom in` / `zoom out`
+   - 15 秒内 `再来一次` / `again` / `a little more`（减半）重复上一次滚动
+
+   返回 `matched: false` 表示不是快命令：**别再换句式重试**，改用 `act`。
+5. `act_sequence(steps=[...], observe_window_id=...)` —— 连续几步中间不需要看结果时，一次调用做完，
+   并顺手取回新树。每步 `{"element_id": "e3", "action": "press"}` 或 `{"text": "scroll down"}`；
+   某步失败默认立即停止（`stop_on_error: true`）。
+6. `act(element_id, action, value=...)` —— 单步动作：`press` / `set_value` / `focus` /
+   `increment` / `decrement`（语义通道），`click` / `double_click` / `right_click` / `scroll` /
+   `drag` / `type_text` / `key_press`（注入通道）。文本输入优先 `set_value`，需要键盘时再 `type_text`。
+7. `wait_change(window_id=..., timeout=1)` —— 等界面变化；超时不代表失败，直接重取树即可。
+
+`e*` / `v*` / `c*` 编号 30 秒过期，还会随界面变化失效：遇到 `STALE_ELEMENT`、或者刚做完会改界面的
+动作（点击、提交、跳转）后，都要重新 `get_ui_tree`，不要拿旧编号继续点。
+
+## 需要时
+
+- **看屏幕（视觉兜底）**：`get_ui_tree(window_id=..., force_vision=True)` 返回截图路径与坐标说明；
+  有看图能力就看 `screenshot(window_id=...)`，然后 `register_points(window_id=..., points=[...], pixel=true)`
+  得到 `v*` 编号，再 `act("v1", "click")`。像素到逻辑坐标按返回的 `scale` 换算，不要手算。
+- **语音输入**：`voice_listen(execute=true)` —— 录音 → 转写 → `quick`。返回 `matched: true` 表示已执行；
+  返回 `needs_model: true` 表示这句话不是快命令，**由你**照常规划（不要再调 `voice_listen`）。
+  只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。
+- **没有 MCP 工具时**：宿主未配置 MCP 的话，用 shell 调 `computer-use-agent --text "..."`
+  （需要已安装）。同一个技能因此在没有 MCP 客户端的 agent 里也能工作。
+
+## 安全红线
+
+- `RISKY_BLOCKED` 表示操作命中危险动作清单、被安全层拒绝：**停下**，把 `message` / `hint` 告诉用户并等
+  用户明确决定。不要重试、不要换工具绕过，**不要传 `allow_risky=true`**。
+- 删除、付款、发送消息、提交表单、改系统设置等不可逆动作：即使用户提过，执行前也要确认。
+- `quiet` 默认 `true`，保护用户正在使用的窗口：遇到 `NOT_QUIET_CAPABLE` 不要擅自改成 `quiet=false`
+  抢前台，先问用户。
+- Windows 上 `type_text` 会先查键盘焦点落点；被拒时先用 `act(element_id, "focus")` 或改用 `set_value`。
+
+## 出错先看
+
+| 错误 | 含义 | 下一步 |
+|---|---|---|
+| `PERMISSION_DENIED` | 缺辅助功能 / 屏幕录制权限 | 让用户到系统设置授权后重试 |
+| `STALE_ELEMENT` | 编号超 30 秒或界面已变 | 重新 `get_ui_tree` |
+| `NOT_QUIET_CAPABLE` | 后台动作需要抢前台，被安静模式拒绝 | 问用户是否允许 `quiet: false` |
+| `RISKY_BLOCKED` | 危险动作被拦 | 停下，问用户 |
+| `WINDOW_NOT_FOUND` | 窗口已关或最小化 | 重新 `list_windows` |
+| `PLATFORM_UNSUPPORTED` | 本机 / 本通道没有这项能力 | 换通道（语义 → 坐标 → 视觉 / CDP） |
+
+参数与返回值细节见 [references/tools.md](references/tools.md)；安装、第三方模型与语音配置见
+[references/setup.md](references/setup.md)。

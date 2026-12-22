@@ -1,0 +1,131 @@
+"""voice CLI：check / devices / listen --file 的 JSON 输出与退出码。"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from computer_use import mcp_server
+from computer_use.voice import __main__ as voice_cli
+from computer_use.voice import stt as voice_stt
+
+
+def _run(capsys, argv):
+    code = voice_cli.main(argv)
+    return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def fake_wav(tmp_path):
+    path = tmp_path / "speech.wav"
+    path.write_bytes(b"not-real-wav")
+    return path
+
+
+def test_check_reports_components_without_leaking_keys(monkeypatch, capsys):
+    monkeypatch.setenv("COMPUTER_USE_LLM_API_KEY", "sk-super-secret-123")
+    monkeypatch.setenv("COMPUTER_USE_STT_API_KEY", "stt-secret-456")
+    code, out = _run(capsys, ["check"])
+    assert code == 0
+    assert {"stt", "llm", "microphone"} <= set(out)
+    blob = json.dumps(out)
+    assert "sk-super-secret-123" not in blob and "stt-secret-456" not in blob
+    assert out["llm"]["api_key_set"] is True and out["stt"]["api_key_set"] is True
+
+
+def test_devices_without_sounddevice(monkeypatch, capsys):
+    monkeypatch.setattr(voice_cli, "sounddevice_available", lambda: False)
+    code, out = _run(capsys, ["devices"])
+    assert code == 0 and out["sounddevice"] is False and out["devices"] == []
+
+
+def test_listen_file_without_execute_only_transcribes(monkeypatch, capsys, fake_wav):
+    monkeypatch.setattr(voice_cli, "read_wav", lambda path: (b"\x00\x00" * 100, 16000))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "向下滚动三行",
+    )
+    code, out = _run(capsys, ["listen", "--file", str(fake_wav)])
+    assert code == 0
+    assert out["transcript"] == "向下滚动三行"
+    assert out["needs_model"] is True and out["matched"] is False
+    assert out["ok"] is True
+
+
+def test_bare_flags_default_to_listen_subcommand(monkeypatch, capsys, fake_wav):
+    monkeypatch.setattr(voice_cli, "read_wav", lambda path: (b"\x00\x00" * 100, 16000))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "scroll down",
+    )
+    code, out = _run(capsys, ["--file", str(fake_wav)])
+    assert code == 0 and out["transcript"] == "scroll down"
+
+
+def test_listen_file_execute_dispatches_quick(monkeypatch, capsys, fake_wav):
+    monkeypatch.setattr(voice_cli, "read_wav", lambda path: (b"\x00\x00" * 100, 16000))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "向下滚动三行",
+    )
+    seen = []
+
+    class FakeCu:
+        def quick(self, text, **kw):
+            seen.append((text, kw))
+            return {"matched": True, "ok": True, "action": "scroll", "value": "down:3"}
+
+    monkeypatch.setattr(mcp_server, "ComputerUse", FakeCu)
+    code, out = _run(capsys, ["listen", "--file", str(fake_wav), "--execute"])
+    assert code == 0 and out["matched"] is True and out["ok"] is True
+    assert seen[0][0] == "向下滚动三行" and seen[0][1]["allow_risky"] is False
+
+
+def test_listen_file_agent_handoff_when_quick_misses(monkeypatch, capsys, fake_wav):
+    monkeypatch.setattr(voice_cli, "read_wav", lambda path: (b"\x00\x00" * 100, 16000))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "帮我总结这个页面",
+    )
+    monkeypatch.setattr(mcp_server, "ComputerUse", lambda: type("Cu", (), {
+        "quick": lambda self, text, **kw: {"matched": False, "text": text},
+    })())
+    from computer_use.agent import llm as llm_mod
+    from computer_use.agent import loop as loop_mod
+
+    monkeypatch.setattr(llm_mod.LLMConfig, "configured", lambda self: True)
+
+    class FakeAgent:
+        def __init__(self, cu, max_rounds=12):
+            self.cu = cu
+
+        def run(self, text):
+            return {"ok": True, "answer": f"已处理：{text}"}
+
+    monkeypatch.setattr(loop_mod, "Agent", FakeAgent)
+    code, out = _run(capsys, ["listen", "--file", str(fake_wav), "--agent"])
+    assert code == 0
+    assert out["agent"]["answer"] == "已处理：帮我总结这个页面"
+
+
+def test_listen_file_agent_without_llm_config_reports_error(monkeypatch, capsys, fake_wav):
+    monkeypatch.setattr(voice_cli, "read_wav", lambda path: (b"\x00\x00" * 100, 16000))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "帮我总结这个页面",
+    )
+    monkeypatch.setattr(mcp_server, "ComputerUse", lambda: type("Cu", (), {
+        "quick": lambda self, text, **kw: {"matched": False, "text": text},
+    })())
+    from computer_use.agent import llm as llm_mod
+
+    monkeypatch.setattr(llm_mod.LLMConfig, "configured", lambda self: False)
+    code, out = _run(capsys, ["listen", "--file", str(fake_wav), "--agent"])
+    assert code == 1
+    assert out["agent"]["error"] == "LLM_NOT_CONFIGURED"
+
+
+def test_missing_wav_is_reported_as_json(capsys, tmp_path):
+    code, out = _run(capsys, ["listen", "--file", str(tmp_path / "missing.wav")])
+    assert code == 1 and out["ok"] is False and out["error"] == "MicError"

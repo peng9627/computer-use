@@ -66,11 +66,15 @@ def test_observing_the_screen_is_open_world():
         assert tools[name].annotations.open_world_hint is True, name
 
 
-def test_only_act_may_be_destructive():
-    """破坏性标记必须稀缺：全都标上，客户端就会把确认弹窗当噪音点掉。"""
+def test_only_action_tools_may_be_destructive():
+    """破坏性标记必须如实且只给会投键鼠事件的工具。
+
+    quick 与 act_sequence 底层就是 act 的同一条执行链（能点击、能键入），
+    标成非破坏性等于给宿主绕开确认闸门；只读工具一个都不许混进来。
+    """
     tools = _tools()
-    destructive = [
+    destructive = {
         name for name, t in tools.items()
         if t.annotations and t.annotations.destructive_hint
-    ]
-    assert destructive == ["act"]
+    }
+    assert destructive == {"act", "act_sequence", "quick", "voice_listen"}

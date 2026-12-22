@@ -1,0 +1,194 @@
+"""命令行入口：``python -m computer_use.voice``（也有 ``computer-use-voice``）。
+
+子命令：
+
+* ``listen``（默认）—— 从麦克风或 ``--file x.wav`` 录一句 → 转写 →
+  本地快命令；``--agent`` 时未命中交给 OpenAI 兼容模型继续做。
+* ``check``    —— 打印麦克风 / 转写 / 模型配置是否就绪（绝不显示密钥）。
+* ``devices``  —— 列出输入设备。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from .capture import (
+    MicError,
+    list_input_devices,
+    read_wav,
+    resample_pcm16,
+    sounddevice_available,
+)
+from .pipeline import VoiceSession, dispatch_transcript, listen_once
+from .stt import SttConfig, SttError, TranscriptionClient
+from .tts import speak
+
+_INSTALL_HINT = "pip install 'computer-use[voice]'（或 pip install sounddevice）"
+
+
+def _print_json(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _parse_device(raw: str | None) -> int | str | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+def command_check() -> dict[str, Any]:
+    from ..agent.llm import LLMConfig
+
+    stt = SttConfig.from_env()
+    llm = LLMConfig.from_env()
+    mic = sounddevice_available()
+    return {
+        "platform": sys.platform,
+        "microphone": {
+            "sounddevice": mic,
+            "hint": None if mic else _INSTALL_HINT,
+        },
+        "stt": stt.public_dict(),
+        "llm": llm.public_dict(),
+        "usage": {
+            "transcribe_file": "python -m computer_use.voice listen --file speech.wav",
+            "voice_drive": "python -m computer_use.voice listen --execute",
+            "voice_agent": "python -m computer_use.voice listen --agent",
+            "text_agent": "python -m computer_use.agent --text \"...\"",
+        },
+    }
+
+
+def command_devices() -> dict[str, Any]:
+    if not sounddevice_available():
+        return {"sounddevice": False, "devices": [], "hint": _INSTALL_HINT}
+    try:
+        devices = list_input_devices()
+    except MicError as e:
+        return {"sounddevice": True, "devices": [], "error": str(e), "hint": e.hint}
+    return {"sounddevice": True, "devices": devices}
+
+
+def command_listen(args: argparse.Namespace) -> dict[str, Any]:
+    from ..mcp_server import ComputerUse
+
+    cfg = SttConfig.from_env(base_url=args.stt_url, model=args.stt_model, language=args.language)
+    session = VoiceSession(TranscriptionClient(cfg), language=args.language)
+    try:
+        execute = bool(args.execute or args.agent)
+        cu = ComputerUse()
+        if args.file:
+            pcm, rate = read_wav(args.file)
+            pcm = resample_pcm16(pcm, rate, session.sample_rate)
+            text = session.transcribe(pcm)
+            if not text:
+                result: dict[str, Any] = {
+                    "ok": False, "error": "NO_SPEECH", "source": args.file,
+                    "hint": "转写结果为空；确认 WAV 里有清晰人声",
+                }
+            elif not execute:
+                result = {
+                    "ok": True, "transcript": text, "matched": False,
+                    "needs_model": True, "source": args.file,
+                }
+            else:
+                result = dispatch_transcript(cu, text, allow_risky=False)
+                result["source"] = args.file
+        else:
+            result = listen_once(
+                cu, session=session, max_seconds=args.seconds,
+                device=_parse_device(args.device), execute=execute, allow_risky=False,
+            )
+
+        if args.agent and result.get("needs_model") and result.get("transcript"):
+            from ..agent.llm import LLMConfig
+            from ..agent.loop import Agent
+
+            llm_cfg = LLMConfig.from_env()
+            if not llm_cfg.configured():
+                result["agent"] = {
+                    "ok": False, "error": "LLM_NOT_CONFIGURED",
+                    "message": "没有可用的模型配置",
+                    "hint": "设置 COMPUTER_USE_LLM_API_KEY / COMPUTER_USE_LLM_BASE_URL / "
+                            "COMPUTER_USE_LLM_MODEL；本地模型可省 key",
+                    "llm": llm_cfg.public_dict(),
+                }
+            else:
+                result["agent"] = Agent(cu, max_rounds=args.max_rounds).run(
+                    str(result["transcript"])
+                )
+            if isinstance(result["agent"], dict) and result["agent"].get("ok") is False:
+                result["ok"] = False
+                result.setdefault("error", result["agent"].get("error"))
+
+        if args.speak:
+            agent_out = result.get("agent")
+            spoken = ""
+            if isinstance(agent_out, dict) and agent_out.get("answer"):
+                spoken = str(agent_out["answer"])
+            elif result.get("transcript"):
+                spoken = str(result["transcript"])
+            if spoken:
+                result["spoken"] = speak(spoken)
+        return result
+    finally:
+        session.close()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="computer-use-voice",
+        description="语音输入驱动桌面操作：本地快命令直通，复杂句子交给模型。",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    listen = sub.add_parser("listen", help="录一句（或 --file 读 WAV）并处理")
+    listen.add_argument("--file", help="读取单声道 16-bit WAV 而不是麦克风")
+    listen.add_argument("--seconds", type=float, default=15.0, help="最长录音秒数（默认 15）")
+    listen.add_argument("--language", help="转写语言，如 zh / en；默认由服务端自动识别")
+    listen.add_argument("--stt-url", help="覆盖 COMPUTER_USE_STT_BASE_URL")
+    listen.add_argument("--stt-model", help="覆盖 COMPUTER_USE_STT_MODEL")
+    listen.add_argument("--execute", action="store_true", help="命中本地快命令时真的执行")
+    listen.add_argument("--agent", action="store_true", help="未命中快命令时交给模型 agent 继续")
+    listen.add_argument("--speak", action="store_true", help="用系统 TTS 念出结果 / 转写")
+    listen.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
+    listen.add_argument("--max-rounds", type=int, default=12, help="--agent 的模型轮数上限")
+
+    sub.add_parser("check", help="打印麦克风 / 转写 / 模型配置是否就绪")
+    sub.add_parser("devices", help="列出输入设备")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
+        raw = ["listen"]
+    elif raw[0].startswith("-") and raw[0] not in ("-h", "--help"):
+        raw = ["listen", *raw]
+    args = _build_parser().parse_args(raw)
+    try:
+        if args.command == "check":
+            out = command_check()
+        elif args.command == "devices":
+            out = command_devices()
+        else:
+            out = command_listen(args)
+    except (MicError, SttError) as e:
+        out = {
+            "ok": False, "error": type(e).__name__, "message": str(e),
+            "hint": getattr(e, "hint", None),
+        }
+        _print_json(out)
+        return 1
+    _print_json(out)
+    return 0 if out.get("ok", True) is not False else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
