@@ -57,6 +57,10 @@ def command_check() -> dict[str, Any]:
         native = native_status(stt.language)
     except Exception:  # noqa: BLE001 - 原生状态探测失败不阻断 check
         native = {"available": False, "authorization": "unavailable"}
+    try:
+        active_provider = TranscriptionClient(stt).effective_provider()
+    except SttError:
+        active_provider = "api"
     return {
         "platform": sys.platform,
         "microphone": {
@@ -65,6 +69,7 @@ def command_check() -> dict[str, Any]:
         },
         "config": describe_config(),
         "stt": stt.public_dict(),
+        "stt_active_provider": active_provider,
         "stt_native": native,
         "tts": tts.public_dict(),
         "usage": {

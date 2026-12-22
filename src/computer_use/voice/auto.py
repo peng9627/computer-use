@@ -332,6 +332,7 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "language": state.get("language"),
         "delivered": int(state.get("delivered") or 0),
         "last_transcript": state.get("last_transcript"),
+        "stt_provider": state.get("stt_provider"),
         "updated_at": state.get("updated_at"),
     }
     for key in ("error", "message", "hint", "stop_reason", "last_result", "last_error"):
@@ -690,6 +691,7 @@ def run_auto(
         "updated_at": time.time(),
         "delivered": 0,
         "last_transcript": None,
+        "stt_provider": None,
     }
     write_state(state, key)
     session: VoiceSession | None = None
@@ -737,11 +739,13 @@ def run_auto(
                         "error": "STT_ERROR", "message": str(exc),
                         "hint": getattr(exc, "hint", None),
                     },
+                    stt_provider=getattr(session.stt, "last_provider", None),
                     updated_at=time.time(),
                 )
                 write_state(state, key)
                 time.sleep(0.3)
                 continue
+            state["stt_provider"] = getattr(session.stt, "last_provider", None)
             if not text:
                 continue
             # 转写期间用户点了停止（或关窗）：这句话不再投递，避免停下之后又冒出一条语音回复。

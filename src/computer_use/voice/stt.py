@@ -132,6 +132,7 @@ class TranscriptionClient:
     def __init__(self, config: SttConfig | None = None) -> None:
         self.config = config or SttConfig.from_env()
         self._native = None
+        self.last_provider: str | None = None
 
     def _effective_provider(self) -> str:
         provider = (self.config.provider or "api").strip().lower()
@@ -155,6 +156,10 @@ class TranscriptionClient:
         except SttError:
             pass
 
+    def effective_provider(self) -> str:
+        """当前配置下实际会优先使用的 provider（不发起转写）。"""
+        return self._effective_provider()
+
     def _native_client(self):
         if self._native is None:
             from .macos_speech import MacOSSpeechClient
@@ -168,14 +173,21 @@ class TranscriptionClient:
             return ""
         provider = self._effective_provider()
         if provider == "api":
-            return self._transcribe_api(pcm, sample_rate, language)
+            text = self._transcribe_api(pcm, sample_rate, language)
+            self.last_provider = "api"
+            return text
+        native_language = language or self.config.language or None
         native_error: SttError | None = None
         try:
-            return self._native_client().transcribe(pcm, sample_rate, language)
+            text = self._native_client().transcribe(pcm, sample_rate, native_language)
+            self.last_provider = "macos_native"
+            return text
         except SttError as exc:
             native_error = exc
         try:
-            return self._transcribe_api(pcm, sample_rate, language)
+            text = self._transcribe_api(pcm, sample_rate, language)
+            self.last_provider = "api_fallback"
+            return text
         except SttError as api_error:
             raise SttError(
                 f"macOS Speech 转写失败：{native_error}；API 回退也失败：{api_error}",

@@ -71,6 +71,17 @@ static NSString *resolveLocale(NSString *raw, NSArray<NSString *> *supported) {
     for (NSString *item in supported) {
         if ([item.lowercaseString hasPrefix:prefix]) { return item; }
     }
+    // 系统区域可能是 Speech 未收录的变体（如 zh-SG），按主语言回退到受支持的区域。
+    NSString *language = [[wanted componentsSeparatedByString:@"-"] firstObject];
+    if (language.length > 0 && ![language isEqualToString:wanted]) {
+        NSString *languagePrefix = [[language lowercaseString] stringByAppendingString:@"-"];
+        if ([language isEqualToString:@"zh"] && [supported containsObject:@"zh-CN"]) {
+            return @"zh-CN";
+        }
+        for (NSString *item in supported) {
+            if ([item.lowercaseString hasPrefix:languagePrefix]) { return item; }
+        }
+    }
     return wanted;
 }
 
