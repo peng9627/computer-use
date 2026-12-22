@@ -23,7 +23,9 @@ dependencies = [
 dev = ["pytest>=8.0"]
 # 语音输入（实时麦克风采集）：macOS CoreAudio / Windows WASAPI 同一份代码。
 # 没装也能用：文件转写（--file）、文本 agent 与 MCP 工具不受影响。
-voice = ["sounddevice>=0.5"]
+voice = [
+    "sounddevice>=0.5",
+]
 
 [project.scripts]
 computer-use = "computer_use.mcp_server:main"
@@ -36,6 +38,12 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"computer_use.voice" = [
+    "macos_speech_helper.m",
+    "macos_speech_info.plist",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

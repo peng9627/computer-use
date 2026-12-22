@@ -1,13 +1,16 @@
-"""语音转写客户端：默认本地 whisper.cpp，也支持任意 OpenAI 兼容转写接口。
+"""语音转写客户端：支持 macOS 系统 Speech 框架与 OpenAI 兼容转写接口。
 
-只用标准库（urllib），不新增依赖。配置来自用户目录中的
-``computer-use-mcp.conf``，同名环境变量可以覆盖文件，也可以是构造参数：
+配置来自用户目录中的 ``computer-use-mcp.conf``，同名环境变量可以覆盖文件，
+也可以是构造参数：
 
 * ``COMPUTER_USE_STT_BASE_URL`` —— 默认 ``http://127.0.0.1:8178/v1``（opensky 用的
   whisper.cpp server 端口；freefall 也讲同一套 ``/v1/audio/transcriptions`` 协议）
 * ``COMPUTER_USE_STT_API_KEY`` —— 可选；本地服务不填，云端第三方接口按需填
 * ``COMPUTER_USE_STT_MODEL`` —— 默认 ``whisper-1``
 * ``COMPUTER_USE_STT_LANGUAGE`` —— 可选，如 ``zh``；不填由服务端自动识别
+* ``COMPUTER_USE_STT_PROVIDER`` —— ``api``（默认）、``macos_native`` 或 ``auto``；
+  ``macos_native`` 在 macOS 上使用 Speech.framework，失败时回退到 API；``auto``
+  在 macOS 且 Speech 可用时优先原生，其他平台使用 API
 """
 
 from __future__ import annotations
@@ -20,9 +23,20 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 
-from ..plugin_config import load_config
+from ..plugin_config import ConfigError, load_config
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8178/v1"
+STT_PROVIDERS = ("api", "macos_native", "auto")
+
+
+def normalize_provider(value: str) -> str:
+    provider = (value or "api").strip().lower()
+    if provider not in STT_PROVIDERS:
+        raise ConfigError(
+            f"不支持的 STT provider：{provider}",
+            "COMPUTER_USE_STT_PROVIDER 只能是 api、macos_native 或 auto",
+        )
+    return provider
 
 
 class SttError(RuntimeError):
@@ -46,6 +60,7 @@ def pcm16_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
 
 @dataclass
 class SttConfig:
+    provider: str = "api"
     base_url: str = DEFAULT_BASE_URL
     api_key: str = ""
     model: str = "whisper-1"
@@ -56,6 +71,7 @@ class SttConfig:
     def from_env(
         cls,
         *,
+        provider: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
@@ -70,6 +86,7 @@ class SttConfig:
             return settings.get(env, default)
 
         return cls(
+            provider=normalize_provider(pick(provider, "COMPUTER_USE_STT_PROVIDER", "api")),
             base_url=pick(base_url, "COMPUTER_USE_STT_BASE_URL", DEFAULT_BASE_URL).strip()
             or DEFAULT_BASE_URL,
             api_key=pick(api_key, "COMPUTER_USE_STT_API_KEY", ""),
@@ -81,6 +98,7 @@ class SttConfig:
     def public_dict(self) -> dict[str, object]:
         """可安全打印的配置：只说明有没有 key，不输出 key 本身。"""
         return {
+            "provider": self.provider,
             "base_url": self.base_url,
             "model": self.model,
             "language": self.language or "auto",
@@ -109,15 +127,64 @@ def _multipart(boundary: str, fields: dict[str, str], filename: str,
 
 
 class TranscriptionClient:
-    """OpenAI 兼容的语音转写客户端（/audio/transcriptions）。"""
+    """转写客户端：按 provider 选择 macOS Speech 或 OpenAI 兼容接口。"""
 
     def __init__(self, config: SttConfig | None = None) -> None:
         self.config = config or SttConfig.from_env()
+        self._native = None
+
+    def _effective_provider(self) -> str:
+        provider = (self.config.provider or "api").strip().lower()
+        if provider not in STT_PROVIDERS:
+            raise SttError(
+                f"不支持的 STT provider：{provider}",
+                "COMPUTER_USE_STT_PROVIDER 只能是 api、macos_native 或 auto",
+            )
+        if provider == "auto":
+            from . import macos_speech
+
+            return "macos_native" if macos_speech.available() else "api"
+        return provider
+
+    def warm_up(self) -> None:
+        """原生识别可提前触发系统授权；失败不阻止后续转写走 API 回退。"""
+        if self._effective_provider() != "macos_native":
+            return
+        try:
+            self._native_client().warm_up()
+        except SttError:
+            pass
+
+    def _native_client(self):
+        if self._native is None:
+            from .macos_speech import MacOSSpeechClient
+
+            self._native = MacOSSpeechClient(timeout_s=self.config.timeout_s)
+        return self._native
 
     def transcribe(self, pcm: bytes, sample_rate: int = 16000,
                    language: str | None = None) -> str:
         if not pcm:
             return ""
+        provider = self._effective_provider()
+        if provider == "api":
+            return self._transcribe_api(pcm, sample_rate, language)
+        native_error: SttError | None = None
+        try:
+            return self._native_client().transcribe(pcm, sample_rate, language)
+        except SttError as exc:
+            native_error = exc
+        try:
+            return self._transcribe_api(pcm, sample_rate, language)
+        except SttError as api_error:
+            raise SttError(
+                f"macOS Speech 转写失败：{native_error}；API 回退也失败：{api_error}",
+                getattr(native_error, "hint", None)
+                or getattr(api_error, "hint", None),
+            ) from api_error
+
+    def _transcribe_api(self, pcm: bytes, sample_rate: int = 16000,
+                        language: str | None = None) -> str:
         cfg = self.config
         url = cfg.base_url.rstrip("/") + "/audio/transcriptions"
         boundary = "----computeruse" + uuid.uuid4().hex
@@ -168,4 +235,12 @@ class TranscriptionClient:
         return text.strip()
 
 
-__all__ = ["DEFAULT_BASE_URL", "SttConfig", "SttError", "TranscriptionClient", "pcm16_to_wav"]
+__all__ = [
+    "DEFAULT_BASE_URL",
+    "STT_PROVIDERS",
+    "SttConfig",
+    "SttError",
+    "TranscriptionClient",
+    "normalize_provider",
+    "pcm16_to_wav",
+]

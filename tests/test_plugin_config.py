@@ -16,6 +16,7 @@ from computer_use.voice.tts import TtsConfig
 
 
 _SETTING_KEYS = (
+    "COMPUTER_USE_STT_PROVIDER",
     "COMPUTER_USE_STT_BASE_URL",
     "COMPUTER_USE_STT_API_KEY",
     "COMPUTER_USE_STT_MODEL",
@@ -49,6 +50,7 @@ def test_config_path_uses_user_directory_on_macos_and_windows(monkeypatch, tmp_p
 def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch, tmp_path):
     path = tmp_path / "computer-use-mcp.conf"
     path.write_text(
+        'COMPUTER_USE_STT_PROVIDER = "macos_native"\n'
         'COMPUTER_USE_STT_BASE_URL = "https://stt.example.test/v1"\n'
         'COMPUTER_USE_STT_API_KEY = "file-test-key"\n'
         'COMPUTER_USE_STT_MODEL = "whisper-from-file"\n'
@@ -59,6 +61,7 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
     monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
 
     cfg = SttConfig.from_env()
+    assert cfg.provider == "macos_native"
     assert cfg.base_url == "https://stt.example.test/v1"
     assert cfg.api_key == "file-test-key"
     assert cfg.model == "whisper-from-file"
@@ -70,6 +73,10 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
     assert SttConfig.from_env(model="whisper-from-arg").model == "whisper-from-arg"
     assert SttConfig.from_env(api_key="").api_key == ""
 
+    monkeypatch.setenv("COMPUTER_USE_STT_PROVIDER", "auto")
+    assert SttConfig.from_env().provider == "auto"
+    assert SttConfig.from_env(provider="api").provider == "api"
+
     public = load_config().public_dict()
     blob = json.dumps(public, ensure_ascii=False)
     assert str(path) in blob and "file-test-key" not in blob
@@ -77,8 +84,20 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
 
 def test_missing_file_keeps_defaults(monkeypatch, tmp_path):
     monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "missing.conf"))
-    assert SttConfig.from_env().base_url == DEFAULT_BASE_URL
+    cfg = SttConfig.from_env()
+    assert cfg.provider == "api"
+    assert cfg.base_url == DEFAULT_BASE_URL
     assert TtsConfig.from_env().voice == ""
+
+
+def test_invalid_stt_provider_is_rejected_without_leaking_value(monkeypatch, tmp_path):
+    path = tmp_path / "computer-use-mcp.conf"
+    path.write_text('COMPUTER_USE_STT_PROVIDER = "secret-provider"\n', encoding="utf-8")
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+
+    with pytest.raises(ConfigError) as exc_info:
+        SttConfig.from_env()
+    assert "api、macos_native 或 auto" in (exc_info.value.hint or "")
 
 
 def test_invalid_toml_reports_path_without_leaking_file_contents(monkeypatch, tmp_path):

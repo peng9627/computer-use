@@ -30,6 +30,9 @@ class VoiceSession:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computer-use-stt")
         self._early: Future[str] | None = None
         self._early_len = -1
+        warm_up = getattr(self.stt, "warm_up", None)
+        if callable(warm_up):
+            warm_up()
 
     def new_detector(self, *, max_ms: int = 15000) -> EndpointDetector:
         return EndpointDetector(self.sample_rate, max_ms=max_ms)

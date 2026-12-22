@@ -136,6 +136,7 @@ MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 
 文件扩展名是 `.conf`，内容使用标准 TOML 的顶层键值语法；字符串要加引号，空字符串表示使用默认值：
 
 ```toml
+COMPUTER_USE_STT_PROVIDER = "auto"
 COMPUTER_USE_STT_BASE_URL = "http://127.0.0.1:8178/v1"
 COMPUTER_USE_STT_MODEL = "whisper-1"
 COMPUTER_USE_STT_LANGUAGE = "zh"
@@ -148,11 +149,14 @@ COMPUTER_USE_TTS_VOICE = ""
 
 | 配置项（也可作为同名环境变量） | 作用 |
 |---|---|
+| `COMPUTER_USE_STT_PROVIDER` | `api`（默认）、`macos_native` 或 `auto`。macOS 推荐 `auto`：优先使用系统 Speech 框架，失败时回退到下面的 OpenAI 兼容 API；Windows 使用 `api` |
 | `COMPUTER_USE_STT_BASE_URL` | 转写服务根地址，通常带 `/v1` |
 | `COMPUTER_USE_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
 | `COMPUTER_USE_STT_MODEL` | 转写模型名，默认 `whisper-1` |
 | `COMPUTER_USE_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
 | `COMPUTER_USE_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。macOS 调 `say`，Windows 调 `System.Speech` |
+
+macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `COMPUTER_USE_STT_BASE_URL` 配置的 OpenAI 兼容接口。`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 
 这份配置只负责 STT 与 TTS。模型推理使用宿主 agent 自己的模型：`voice_listen` 没命中快命令时返回 `transcript` 和 `needs_model: true`，由宿主继续规划，不需要给插件再配置一套 LLM。
 

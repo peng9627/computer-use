@@ -50,6 +50,12 @@ def command_check() -> dict[str, Any]:
     stt = SttConfig.from_env()
     tts = TtsConfig.from_env()
     mic = sounddevice_available()
+    try:
+        from .macos_speech import native_status
+
+        native = native_status(stt.language)
+    except Exception:  # noqa: BLE001 - 原生状态探测失败不阻断 check
+        native = {"available": False, "authorization": "unavailable"}
     return {
         "platform": sys.platform,
         "microphone": {
@@ -58,6 +64,7 @@ def command_check() -> dict[str, Any]:
         },
         "config": describe_config(),
         "stt": stt.public_dict(),
+        "stt_native": native,
         "tts": tts.public_dict(),
         "usage": {
             "transcribe_file": "python -m computer_use.voice listen --file speech.wav",

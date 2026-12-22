@@ -105,6 +105,7 @@ agent 可以共用同一份设置。默认位置：
 文件扩展名是 `.conf`，内容使用 TOML 顶层键值语法；字符串要加引号：
 
 ```toml
+COMPUTER_USE_STT_PROVIDER = "auto"
 COMPUTER_USE_STT_BASE_URL = "http://127.0.0.1:8178/v1"
 COMPUTER_USE_STT_MODEL = "whisper-1"
 COMPUTER_USE_STT_LANGUAGE = "zh"
@@ -120,11 +121,14 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 
 | 配置项（也可作为环境变量） | 默认 | 说明 |
 |---|---|---|
+| `COMPUTER_USE_STT_PROVIDER` | `api` | `api`、`macos_native` 或 `auto`；macOS 推荐 `auto`（优先系统 Speech，失败回退 API），Windows 使用 `api` |
 | `COMPUTER_USE_STT_BASE_URL` | `http://127.0.0.1:8178/v1` | opensky 同款本地 whisper.cpp server 端口 |
 | `COMPUTER_USE_STT_API_KEY` | 空 | 本地不需要；云端或第三方转写接口按需填 |
 | `COMPUTER_USE_STT_MODEL` | `whisper-1` | 服务端模型名 |
 | `COMPUTER_USE_STT_LANGUAGE` | 空（自动） | `zh` / `en` 等 |
 | `COMPUTER_USE_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名 |
+
+macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。首次使用会编译并缓存独立 helper 到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`computer-use-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
 
 本地 whisper.cpp 示例（需自备编译好的二进制与模型）：
 
@@ -173,7 +177,7 @@ agent 循环调用 `voice_next(wait_seconds=60)` 读取悬浮窗队列里的下�
 
 ## 6. 系统权限
 
-- macOS：系统设置 → 隐私与安全 → 辅助功能（AX 树）、屏幕录制（截图）、麦克风（语音）。
+- macOS：系统设置 → 隐私与安全 → 辅助功能（AX 树）、屏幕录制（截图）、麦克风（语音）；使用系统 Speech 转写时还需在“语音识别”中允许 `computer-use-speech-helper`。
 - Windows：UI Automation 无需额外授权；语音需要系统麦克风权限。
 - 权限自检：MCP `permissions` 工具，或 `python -m computer_use.mcp_server` 前先跑仓库自带脚本。
 - 危险动作清单（`RISKY_BLOCKED`）在 `~/.config/computer-use/risky.json`（macOS）或
