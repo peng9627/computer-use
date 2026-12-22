@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/voice_mention.py\"; [ -f \"$SCRIPT\" ] || SCRIPT=\"${CLAUDE_PROJECT_DIR}/hooks/voice_mention.py\"; [ -f \"$SCRIPT\" ] && python3 \"$SCRIPT\" || true"
+          }
+        ]
+      }
+    ]
+  }
+}

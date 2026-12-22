@@ -1,0 +1,138 @@
+"""TTS 回声抑制：朗读窗口标记、陈旧标记与录音暂停。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import types
+
+import pytest
+
+from computer_use.voice import capture, echo, tts
+from computer_use.voice.endpoint import EndpointDetector
+from computer_use.voice.pipeline import listen_once
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
+    return tmp_path
+
+
+def test_speak_marks_echo_window_during_playback_and_tail(monkeypatch):
+    seen = {}
+
+    class Done:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["during"] = echo.is_speaking()
+        return Done()
+
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.subprocess, "run", fake_run)
+
+    assert tts.speak("你好") is True
+    assert seen["during"] is True
+    assert echo.is_speaking() is True
+    assert echo.is_speaking(now=time.time() + 5) is False
+
+
+def test_stale_echo_window_from_dead_process_is_ignored(monkeypatch):
+    now = time.time()
+    echo.speaking_path().write_text(
+        json.dumps({"pid": 424242, "started_at": now, "until": now + 60}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(echo, "_pid_alive", lambda pid: False)
+
+    assert echo.is_speaking() is False
+
+
+def _install_fake_sounddevice(monkeypatch, on_read=None):
+    created = []
+
+    class FakeStream:
+        def __init__(self, **_kwargs):
+            self.closed = False
+            self.reads = 0
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.closed = True
+            return False
+
+        def read(self, frames):
+            self.reads += 1
+            if on_read is not None:
+                on_read(self.reads)
+            return b"\x00\x00" * frames, False
+
+    fake = types.SimpleNamespace(RawInputStream=FakeStream)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    return created
+
+
+def test_record_utterance_waits_out_echo_window_before_opening_mic(monkeypatch):
+    created = _install_fake_sounddevice(monkeypatch)
+    state = {"muted": True}
+
+    def should_pause():
+        if state["muted"]:
+            state["muted"] = False
+            return True
+        return False
+
+    pcm, reason = capture.record_utterance(
+        EndpointDetector(max_ms=60), should_pause=should_pause
+    )
+
+    assert pcm == b"" and reason == "no_speech"
+    assert len(created) == 1 and created[0].closed is True
+
+
+def test_record_utterance_discards_audio_when_speaking_starts(monkeypatch):
+    state = {"muted": False}
+    created = _install_fake_sounddevice(
+        monkeypatch, on_read=lambda _reads: state.update(muted=True)
+    )
+
+    pcm, reason = capture.record_utterance(
+        EndpointDetector(max_ms=60), should_pause=lambda: state["muted"]
+    )
+
+    assert pcm == b"" and reason == "muted"
+    assert created[0].closed is True and created[0].reads == 1
+
+
+def test_record_utterance_echo_wait_respects_stop_event(monkeypatch):
+    created = _install_fake_sounddevice(monkeypatch)
+    stop = threading.Event()
+    stop.set()
+
+    pcm, reason = capture.record_utterance(
+        EndpointDetector(max_ms=60), stop_event=stop, should_pause=lambda: True
+    )
+
+    assert pcm == b"" and reason == "cancelled" and created == []
+
+
+def test_listen_once_reports_muted_without_transcribing(monkeypatch):
+    session = type("Session", (), {
+        "sample_rate": 16000,
+        "new_detector": lambda self, **kwargs: object(),
+        "on_pause": staticmethod(lambda _pcm: None),
+        "transcribe": lambda self, *a, **k: pytest.fail("静音窗口内不应转写"),
+    })()
+    monkeypatch.setattr(capture, "record_utterance", lambda *a, **k: (b"", "muted"))
+
+    out = listen_once(object(), session=session)
+
+    assert out["error"] == "MUTED" and out["muted"] is True

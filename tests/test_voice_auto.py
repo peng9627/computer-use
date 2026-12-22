@@ -170,7 +170,8 @@ def test_run_auto_delivers_speech_and_stops_on_voice_command(monkeypatch):
     monkeypatch.setattr(auto, "deliver", lambda text, tid: {"ok": True, "queued": True})
     transcripts = iter(["请打开浏览器", "停止监听"])
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None, stop_event=None):
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
+                    stop_event=None, should_pause=None):
         return b"\x01\x00" * 100, "silence"
 
     monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
@@ -288,7 +289,8 @@ def test_run_auto_keeps_state_in_the_scoped_file_after_delivery(monkeypatch):
     monkeypatch.setattr(auto, "deliver", lambda text, tid: {"ok": True, "queued": True})
     transcripts = iter(["请打开浏览器", "停止监听"])
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None, stop_event=None):
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
+                    stop_event=None, should_pause=None):
         return b"\x01\x00" * 100, "silence"
 
     monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
@@ -319,3 +321,93 @@ def test_auto_tools_are_registered_and_not_destructive():
         assert annotations is not None and annotations.destructive_hint is not True
     assert tools["voice_auto_status"].annotations.read_only_hint is True
     assert tools["voice_auto_start"].annotations.read_only_hint is False
+
+
+def test_status_with_session_key_sees_legacy_daemon(monkeypatch):
+    auto.write_state({"pid": 441, "thread_id": "thread-legacy", "status": "listening"})
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) == 441)
+
+    out = auto.status("alpha")
+
+    assert out["running"] is True and out["pid"] == 441
+
+
+def test_stop_with_session_key_also_stops_legacy_daemon(monkeypatch):
+    auto.write_state({"pid": 442, "thread_id": "thread-legacy", "status": "listening"})
+    alive = {442}
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
+    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+
+    out = auto.stop("alpha")
+
+    assert out["stopped"] is True and alive == set()
+    assert auto.read_state()["status"] == "stopped"
+
+
+def test_start_reuses_legacy_daemon_for_the_same_thread(monkeypatch):
+    auto.write_state({"pid": 443, "thread_id": "thread-1", "status": "listening"})
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) == 443)
+
+    out = auto.start(thread_id="thread-1", session_key="alpha")
+
+    assert out["ok"] is True and out["already_running"] is True and out["pid"] == 443
+    assert auto.read_state("alpha") == {}
+
+
+def test_run_auto_does_not_deliver_when_stopped_during_transcription(monkeypatch):
+    auto.write_state({})
+    delivered = []
+    monkeypatch.setattr(
+        auto, "deliver",
+        lambda text, tid: delivered.append(text) or {"ok": True, "queued": True},
+    )
+
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
+                    stop_event=None, should_pause=None):
+        return b"\x01\x00" * 100, "silence"
+
+    def fake_transcribe(self, pcm, sample_rate=16000, language=None):
+        auto.request_stop_all()
+        return "请打开浏览器"
+
+    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", fake_transcribe)
+
+    state = auto.run_auto("thread-1", handle_signals=False)
+
+    assert delivered == []
+    assert state["status"] == "stopped" and state["stop_reason"] == "widget_closed"
+    assert state["delivered"] == 0
+
+
+def test_run_auto_skips_muted_audio_and_passes_echo_guard(monkeypatch):
+    from computer_use.voice import echo
+
+    auto.write_state({})
+    delivered = []
+    guards = []
+
+    def fake_deliver(text, tid):
+        delivered.append(text)
+        auto.request_stop_all()
+        return {"ok": True, "queued": True}
+
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
+                    stop_event=None, should_pause=None):
+        guards.append(should_pause)
+        if len(guards) == 1:
+            return b"", "muted"
+        return b"\x01\x00" * 100, "silence"
+
+    monkeypatch.setattr(auto, "deliver", fake_deliver)
+    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "请打开浏览器",
+    )
+
+    state = auto.run_auto("thread-1", handle_signals=False)
+
+    assert guards[0] is echo.is_speaking
+    assert delivered == ["请打开浏览器"]
+    assert state["delivered"] == 1

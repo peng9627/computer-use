@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import array
+import time
 import wave
 from threading import Event
 from typing import Callable
@@ -55,14 +56,23 @@ def record_utterance(
     device: int | str | None = None,
     on_pause: Callable[[bytes], None] | None = None,
     stop_event: Event | None = None,
+    should_pause: Callable[[], bool] | None = None,
 ) -> tuple[bytes, str]:
     """录一句话直到端点检测结束，返回 ``(pcm, reason)``。
 
     Ctrl+C 视为「手动结束」：已说的部分照常返回（reason="flush"）。
     ``stop_event`` 被置位时立即关闭输入流并返回 ``cancelled``，不提交这次录音。
+    ``should_pause`` 返回 True 表示本机正在朗读（TTS 回声窗口）：开口前等待它结束，
+    录音过程中命中则丢弃这段并返回 ``muted``。
     """
     if stop_event is not None and stop_event.is_set():
         return b"", "cancelled"
+    while should_pause is not None and should_pause():
+        if stop_event is not None:
+            if stop_event.wait(0.05):
+                return b"", "cancelled"
+        else:
+            time.sleep(0.05)
     try:
         import sounddevice as sd
     except Exception as e:  # noqa: BLE001
@@ -87,9 +97,13 @@ def record_utterance(
             for _ in range(max_frames):
                 if stop_event is not None and stop_event.is_set():
                     return b"", "cancelled"
+                if should_pause is not None and should_pause():
+                    return b"", "muted"
                 data, _overflowed = stream.read(block)
                 if stop_event is not None and stop_event.is_set():
                     return b"", "cancelled"
+                if should_pause is not None and should_pause():
+                    return b"", "muted"
                 for event in det.feed(bytes(data)):
                     if event.kind == "pause" and on_pause is not None:
                         on_pause(event.pcm or det.utterance_pcm())

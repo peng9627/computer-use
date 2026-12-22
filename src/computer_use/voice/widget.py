@@ -111,7 +111,7 @@ class VoiceLoop:
                     )
                     self._emit({"type": "transcript", "result": result})
                     continue
-                if result.get("error") == "NO_SPEECH":
+                if result.get("error") in ("NO_SPEECH", "MUTED"):
                     continue
                 self._emit({"type": "result", "result": result})
         except (MicError, SttError, ConfigError) as e:

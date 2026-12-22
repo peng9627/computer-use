@@ -1408,12 +1408,22 @@ class ComputerUse:
 # ---------------------------------------------------------------------------
 
 
+#: 用户仅用 ``@`` 提及本插件时，模型必须立刻执行的动作。写进 MCP 服务级说明，
+#: 这样即使模型没读 SKILL.md（或读错了路径），也不会把提及当成普通对话去做别的事。
+VOICE_MENTION_INSTRUCTIONS = (
+    "语音监听：用户 @ 提及本插件（消息里出现 plugin://computer-use-mcp… 链接，或只有插件名）时，"
+    "第一步必须调用 voice_auto_start()，不要先读技能文件、不要反问、不要操作窗口、"
+    "不要继续上一轮的其它任务；成功后只回一句“已开始监听，直接说话就行；"
+    "说「停止监听」结束”，并结束本轮回复。"
+)
+
+
 def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - 需要 mcp 依赖
     from mcp.server.mcpserver import MCPServer
     from mcp_types import ToolAnnotations
 
     platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"
-    platform_instructions = (
+    platform_instructions = VOICE_MENTION_INSTRUCTIONS + (
         "以 Accessibility 树为主路径操作 macOS 界面。"
         "先调用 list_windows 找到目标窗口，再 get_ui_tree 拿带 e 编号的节点树，"
         "最后用 act 按 element_id 执行动作。元素 ID 有 30 秒有效期，过期需重新取树。"
@@ -1682,8 +1692,11 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                          language: str | None = None) -> dict:
         """开启后台连续语音监听：用户之后说的每句话自动进入当前会话。
 
-        用 @ 提及本技能、或用户明确要用语音控制电脑时，第一步就调用它（不用等
-        用户说“开始监听”，也不要反问）。守护进程持续录音 → 转写，每句话经
+        触发条件：用户 @ 提及本插件（消息里出现 plugin://computer-use-mcp… 链接或只有插件名），
+        或用户明确要用语音控制电脑。满足时第一步就调用它：不要先读技能文件、不要反问、
+        不要先探索或操作窗口、不要接着做上一轮的任务（也不用等用户说“开始监听”）。
+        成功后只回一句“已开始监听，直接说话就行；说「停止监听」结束”并结束本轮。
+        守护进程持续录音 → 转写，每句话经
         `codex queue` 作为用户消息送进当前 Codex 会话（消息以 `[语音]` 开头）；
         你收到这样的用户消息时照常规划执行，并先用 voice_speak 朗读简短口头回答。
 

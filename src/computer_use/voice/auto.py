@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import ConfigError, config_path
+from . import echo
 
 _STATE_FILENAME = "voice-auto.json"
 _LOG_FILENAME = "voice-auto.log"
@@ -339,20 +340,60 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
     return out
 
 
+def _iter_states() -> list[tuple[str | None, dict[str, Any]]]:
+    """扫描所有会话的状态文件（无后缀的是旧版/默认会话 state）。"""
+    folder = config_path().parent
+    try:
+        paths = sorted(folder.glob("voice-auto*.json"))
+    except OSError:
+        return []
+    out: list[tuple[str | None, dict[str, Any]]] = []
+    for path in paths:
+        name = path.name
+        if name == _STATE_FILENAME:
+            key: str | None = None
+        elif name.startswith("voice-auto-") and name.endswith(".json"):
+            key = name[len("voice-auto-"):-len(".json")]
+        else:
+            continue
+        state = read_state(key)
+        if state:
+            out.append((key, state))
+    return out
+
+
+def _legacy_running_state(session_key: str | None) -> dict[str, Any] | None:
+    """按 session_key 查不到时，兜底看没有 session_key 的旧版默认守护进程是否在跑。"""
+    if session_key is None:
+        return None
+    legacy = read_state(None)
+    if not legacy or legacy.get("session_key") not in (None, ""):
+        return None
+    pid = legacy.get("pid")
+    if pid and pid_alive(int(pid)):
+        return legacy
+    return None
+
+
 def status(session_key: str | None = None) -> dict[str, Any]:
-    state = read_state(session_key)
+    key = _sanitize_key(session_key)
+    state = read_state(key)
+    pid = state.get("pid")
+    alive = bool(pid) and pid_alive(int(pid))
+    if key is not None and not alive:
+        legacy = _legacy_running_state(key)
+        if legacy is not None:
+            return _public_state(legacy, True)
     if not state:
         return {
             "ok": True, "running": False, "status": "stopped", "pid": None,
             "thread_id": None, "delivered": 0,
         }
-    pid = state.get("pid")
-    alive = bool(pid) and pid_alive(int(pid))
     if state.get("status") in _ACTIVE_STATUSES and not alive:
         state = dict(state)
         state["status"] = "stopped"
         state["updated_at"] = time.time()
-        write_state(state, session_key)
+        write_state(state, key)
     return _public_state(state, alive)
 
 
@@ -382,9 +423,19 @@ def _terminate(pid: int) -> None:
 
 
 def stop(session_key: str | None = None) -> dict[str, Any]:
-    state = read_state(session_key)
+    key = _sanitize_key(session_key)
+    state = read_state(key)
     pid = state.get("pid")
     alive = bool(pid) and pid_alive(int(pid))
+    if key is not None and not alive:
+        # 旧版 MCP 服务起的守护进程没有 session_key（voice-auto.json），
+        # 新会话按自己的 key 停不掉它，会导致“点了停止还在继续听”。
+        legacy = _legacy_running_state(key)
+        if legacy is not None:
+            key = None
+            state = legacy
+            pid = legacy.get("pid")
+            alive = True
     if alive:
         _terminate(int(pid))
     deadline = time.monotonic() + 1.5
@@ -397,7 +448,7 @@ def stop(session_key: str | None = None) -> dict[str, Any]:
         state["stop_reason"] = state.get("stop_reason") or "manual"
         state["updated_at"] = time.time()
         state["running"] = False
-        write_state(state, session_key)
+        write_state(state, key)
     return {
         "ok": not still,
         "stopped": bool(alive) and not still,
@@ -410,19 +461,7 @@ def stop(session_key: str | None = None) -> dict[str, Any]:
 def stop_all() -> dict[str, Any]:
     """停止所有会话的后台监听，并通知所有悬浮窗暂停本地监听。"""
     sessions: list[dict[str, Any]] = []
-    folder = config_path().parent
-    try:
-        paths = sorted(folder.glob("voice-auto*.json"))
-    except OSError:
-        paths = []
-    for path in paths:
-        name = path.name
-        key: str | None = None
-        if name.startswith("voice-auto-") and name.endswith(".json"):
-            key = name[len("voice-auto-"):-len(".json")]
-        state = read_state(key)
-        if not state:
-            continue
+    for key, state in _iter_states():
         pid = state.get("pid")
         alive = bool(pid) and pid_alive(int(pid))
         if alive:
@@ -484,6 +523,24 @@ def start(
             out["already_running"] = True
             return out
         stop(key)
+
+    # 同一个 thread 已经有一个别 key（或旧版无后缀）的守护进程在跑时直接复用，
+    # 不要再开第二个麦克风采集进程，否则两路转写一起投递。
+    if key is not None:
+        for other_key, other in _iter_states():
+            if other_key == key:
+                continue
+            other_pid = other.get("pid")
+            if (
+                other.get("thread_id") == tid
+                and other.get("status") in _ACTIVE_STATUSES
+                and other_pid
+                and pid_alive(int(other_pid))
+            ):
+                out = _public_state(other, True)
+                out["session_key"] = out.get("session_key") or other_key
+                out["already_running"] = True
+                return out
 
     log_file = log_path(key)
     try:
@@ -657,6 +714,7 @@ def run_auto(
                 pcm, reason = record_utterance(
                     detector, sample_rate=session.sample_rate, device=device,
                     on_pause=session.on_pause, stop_event=stop_event,
+                    should_pause=echo.is_speaking,
                 )
             except MicError as exc:
                 state.update(
@@ -667,6 +725,8 @@ def run_auto(
                 break
             if stop_event.is_set() or reason == "cancelled":
                 break
+            if reason == "muted":
+                continue
             if not pcm:
                 continue
             try:
@@ -684,6 +744,14 @@ def run_auto(
                 continue
             if not text:
                 continue
+            # 转写期间用户点了停止（或关窗）：这句话不再投递，避免停下之后又冒出一条语音回复。
+            if stop_event.is_set() or stop_requested_since(started_at):
+                state.update(
+                    status="stopped",
+                    stop_reason="manual" if stop_event.is_set() else "widget_closed",
+                    updated_at=time.time(),
+                )
+                break
             if is_stop_phrase(text):
                 state.update(
                     status="stopped", stop_reason="voice_command",

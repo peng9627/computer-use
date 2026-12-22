@@ -89,6 +89,7 @@ def listen_once(
 ) -> dict:
     """录一句话并处理：转写 → 本地快命令（未命中则标记 needs_model）。"""
     from .capture import record_utterance
+    from . import echo
 
     own = session is None
     session = session or VoiceSession(TranscriptionClient())
@@ -97,9 +98,12 @@ def listen_once(
         pcm, reason = record_utterance(
             detector, sample_rate=session.sample_rate, device=device,
             on_pause=session.on_pause, stop_event=stop_event,
+            should_pause=echo.is_speaking,
         )
         if reason == "cancelled":
             return {"ok": False, "error": "CANCELLED", "cancelled": True, "reason": reason}
+        if reason == "muted":
+            return {"ok": False, "error": "MUTED", "muted": True, "reason": reason}
         if not pcm:
             return {"ok": False, "error": "NO_SPEECH", "reason": reason,
                     "hint": "没有听到有效语音；确认麦克风权限与输入设备"}
