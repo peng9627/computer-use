@@ -7,6 +7,8 @@
 * ``check``    —— 打印麦克风 / 转写 / 模型配置是否就绪（绝不显示密钥）。
 * ``devices``  —— 列出输入设备。
 * ``widget``   —— 打开置顶悬浮按钮，手动开始 / 暂停连续语音输入。
+* ``auto``     —— 后台连续监听：每句话转写后经 ``codex queue`` 送进当前会话。
+* ``auto-status`` / ``auto-stop`` —— 查看或结束后台监听守护进程。
 """
 
 from __future__ import annotations
@@ -163,6 +165,30 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": True, "widget": "closed"}
 
 
+def command_auto(args: argparse.Namespace) -> dict[str, Any]:
+    from .auto import run_auto
+
+    return run_auto(
+        args.thread,
+        language=args.language,
+        max_seconds=float(args.seconds),
+        device=_parse_device(args.device),
+        parent_pid=args.parent_pid,
+    )
+
+
+def command_auto_status() -> dict[str, Any]:
+    from .auto import status
+
+    return status()
+
+
+def command_auto_stop() -> dict[str, Any]:
+    from .auto import stop
+
+    return stop()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="computer-use-voice",
@@ -193,6 +219,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="命中本地快命令时执行（默认只转写并复制到剪贴板）",
     )
     widget.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+
+    auto = sub.add_parser("auto", help="后台连续监听：每句话送进当前 Codex 会话")
+    auto.add_argument("--thread", required=True, help="目标会话 id（Codex thread uuid）")
+    auto.add_argument("--language", help="转写语言，如 zh / en")
+    auto.add_argument("--seconds", type=float, default=15.0, help="单句最长秒数（默认 15）")
+    auto.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
+    auto.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)
+
+    sub.add_parser("auto-status", help="查看后台语音监听状态")
+    sub.add_parser("auto-stop", help="结束后台语音监听")
     return parser
 
 
@@ -210,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
             out = command_devices()
         elif args.command == "widget":
             out = command_widget(args)
+        elif args.command == "auto":
+            out = command_auto(args)
+        elif args.command == "auto-status":
+            out = command_auto_status()
+        elif args.command == "auto-stop":
+            out = command_auto_stop()
         else:
             out = command_listen(args)
     except (MicError, SttError, ConfigError) as e:

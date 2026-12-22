@@ -61,3 +61,24 @@ def test_listen_once_does_not_transcribe_when_cancelled(monkeypatch):
     out = listen_once(object(), session=session, stop_event=threading.Event())
 
     assert out == {"ok": False, "error": "CANCELLED", "cancelled": True, "reason": "cancelled"}
+
+
+def test_widget_close_also_stops_auto_listening(monkeypatch):
+    from computer_use.voice import auto as voice_auto
+    from computer_use.voice.widget import FloatingVoiceWidget
+
+    called = []
+    monkeypatch.setattr(
+        voice_auto, "stop",
+        lambda: called.append("auto") or {"ok": True, "stopped": True},
+    )
+
+    widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
+    widget._closed = False
+    widget.loop = type("Loop", (), {"stop": lambda self: called.append("loop")})()
+    widget.root = type("Root", (), {"destroy": lambda self: called.append("root")})()
+    widget.tk = type("Tk", (), {"TclError": Exception})()
+    widget.close()
+
+    assert "loop" in called
+    assert "auto" in called

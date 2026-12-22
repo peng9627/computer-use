@@ -1,0 +1,28 @@
+{
+  "name": "computer-use-mcp",
+  "version": "0.1.0",
+  "description": "操作 macOS / Windows 桌面的 MCP Server + 技能：本地快命令、批量动作、语音输入，模型层支持任意 OpenAI 兼容 API。",
+  "author": {
+    "name": "computer-use",
+    "url": "https://github.com/peng9627"
+  },
+  "homepage": "https://github.com/peng9627/computer-use",
+  "repository": "https://github.com/peng9627/computer-use",
+  "license": "MIT",
+  "keywords": ["desktop", "automation", "mcp", "voice", "macos", "windows"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Computer Use MCP",
+    "shortDescription": "操作 macOS / Windows 桌面的 MCP Server 与语音技能",
+    "longDescription": "computer-use-mcp 通过 MCP 工具驱动 macOS / Windows 桌面：无障碍语义树（AX / UIA / CDP）为主路径，视觉截图与坐标注入为兜底；内置本地快命令、批量动作、连续语音输入与系统 TTS。模型推理使用宿主 agent 自己的模型，语音识别与朗读走插件级用户配置，可用任意 OpenAI 兼容端点。",
+    "developerName": "computer-use",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/peng9627/computer-use",
+    "defaultPrompt": [
+      "看一下当前窗口里有什么",
+      "用语音帮我操作桌面"
+    ]
+  }
+}

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -40,6 +41,7 @@ class VoiceWidgetHost:
         self._started_at = 0.0
         self._retry_at = 0.0
         self._last_error: str | None = None
+        self._dismissed = False
         self._lock = threading.Lock()
 
     def _environment(self) -> dict[str, str]:
@@ -56,14 +58,26 @@ class VoiceWidgetHost:
     def _running(proc: Any) -> dict[str, Any]:
         return {"ok": True, "running": True, "pid": getattr(proc, "pid", None)}
 
+    @staticmethod
+    def _dismissed_result() -> dict[str, Any]:
+        return {"ok": True, "running": False, "pid": None, "dismissed": True}
+
     def ensure_started(self) -> dict[str, Any]:
         with self._lock:
+            if self._dismissed:
+                return self._dismissed_result()
             proc = self._process
             if proc is not None:
                 code = proc.poll()
                 if code is None:
                     return self._running(proc)
                 self._process = None
+                if code == 0:
+                    # 用户主动关闭悬浮窗：本 MCP 会话内不再自动弹出，
+                    # 只有显式重新开启语音监听（reopen）才会恢复。
+                    self._dismissed = True
+                    self._last_error = None
+                    return self._dismissed_result()
                 if time.monotonic() - self._started_at < _START_FAILURE_WINDOW:
                     self._last_error = (
                         f"悬浮语音窗启动后立即退出（退出码 {code}）；"
@@ -97,8 +111,21 @@ class VoiceWidgetHost:
             self._last_error = None
             return self._running(proc)
 
+    def reopen(self) -> dict[str, Any]:
+        """清除用户主动关闭状态并重新显示悬浮窗。"""
+        with self._lock:
+            proc = self._process
+            if proc is not None and proc.poll() is not None:
+                self._process = None
+            self._dismissed = False
+            self._retry_at = 0.0
+            self._last_error = None
+        return self.ensure_started()
+
     def status(self) -> dict[str, Any]:
         with self._lock:
+            if self._dismissed:
+                return self._dismissed_result()
             proc = self._process
             if proc is None:
                 return {
@@ -143,9 +170,20 @@ class VoiceWidgetHost:
 def widget_activity_middleware(host: VoiceWidgetHost):
     """在 MCP 首次工具调用时显示悬浮窗；非工具请求不触发。"""
 
+    def _tool_name(ctx: Any) -> str:
+        params = getattr(ctx, "params", None)
+        if isinstance(params, Mapping):
+            name = params.get("name")
+            if isinstance(name, str):
+                return name
+        return ""
+
     async def middleware(ctx: Any, call_next: Callable[..., Any]) -> Any:
         if getattr(ctx, "method", "") == "tools/call":
-            host.ensure_started()
+            if _tool_name(ctx) == "voice_auto_start":
+                host.reopen()
+            else:
+                host.ensure_started()
         return await call_next(ctx)
 
     return middleware

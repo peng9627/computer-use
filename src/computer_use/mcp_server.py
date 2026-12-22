@@ -1304,6 +1304,28 @@ class ComputerUse:
                 }
             time.sleep(0.15)
 
+    def voice_auto_start(
+        self,
+        thread_id: str | None = None,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """开启后台连续语音监听：每句话自动转写后作为用户消息进入当前会话。"""
+        from .voice import auto
+
+        return auto.start(thread_id=thread_id, language=language)
+
+    def voice_auto_stop(self) -> dict[str, Any]:
+        """结束后台连续语音监听守护进程。"""
+        from .voice import auto
+
+        return auto.stop()
+
+    def voice_auto_status(self) -> dict[str, Any]:
+        """查看后台连续语音监听的状态。"""
+        from .voice import auto
+
+        return auto.status()
+
     def act(
         self,
         element_id: str,
@@ -1637,6 +1659,41 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         默认音色。该工具只输出本机声音，不调用 LLM，也不操作其它应用。
         """
         return wrap(cu.voice_speak)(text)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False,
+        idempotent_hint=False, open_world_hint=True,
+    ))
+    def voice_auto_start(thread_id: str | None = None,
+                         language: str | None = None) -> dict:
+        """开启后台连续语音监听：用户之后说的每句话自动进入当前会话。
+
+        用 @ 提及本技能、或用户明确要用语音控制电脑时，第一步就调用它（不用等
+        用户说“开始监听”，也不要反问）。守护进程持续录音 → 转写，每句话经
+        `codex queue` 作为用户消息送进当前 Codex 会话（消息以 `[语音]` 开头）；
+        你收到这样的用户消息时照常规划执行，并先用 voice_speak 朗读简短口头回答。
+
+        不需要调用 voice_next 轮询。用户说“停止监听 / 退出语音”时守护进程自己
+        退出；也可以用 voice_auto_stop 手动停止，voice_auto_status 查看状态。
+        thread_id 留空时自动定位当前会话（按工作目录 + 最近更新时间）。
+        返回 running / pid / thread_id；ok=false 时把 message / hint 告诉用户。
+        """
+        return wrap(cu.voice_auto_start)(thread_id, language)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False,
+        idempotent_hint=True, open_world_hint=True,
+    ))
+    def voice_auto_stop() -> dict:
+        """结束后台连续语音监听（等价于说“停止监听”）。"""
+        return wrap(cu.voice_auto_stop)()
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=True, idempotent_hint=True, open_world_hint=True,
+    ))
+    def voice_auto_status() -> dict:
+        """查看后台连续语音监听是否在跑、送出了几句、最近一句是什么。"""
+        return wrap(cu.voice_auto_status)()
 
     # 截图只读且幂等，但 open_world_hint 保持开启：截图只能反映调用那一刻的
     # 屏幕内容，两次调用的结果不一定相同（界面可能在变）。

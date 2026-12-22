@@ -1,4 +1,4 @@
-# computer-use MCP 工具参考
+# computer-use-mcp MCP 工具参考
 
 所有工具都返回 JSON；出错时是 `{"error": "<ErrorCode>", "message": "...", "hint": "..."}`。
 
@@ -16,6 +16,9 @@
 | `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
 | `voice_next` | 等悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
 | `voice_speak` | 用本机系统 TTS 朗读一段文字 | `text` |
+| `voice_auto_start` | 后台连续监听：每句话经 `codex queue` 作为用户消息送进当前会话 | `thread_id`、`language` |
+| `voice_auto_stop` | 结束后台连续语音监听（等价于说“停止监听”） | 无 |
+| `voice_auto_status` | 查看后台监听是否在跑、送出几句、最近一句 | 无 |
 
 ## get_ui_tree
 
@@ -87,4 +90,21 @@
 - 首次调用会忽略旧会话，只读取当前悬浮窗会话；同一句不会重复返回。
 - 返回 `transcript` 时把它当作用户这一句的语音指令处理，然后再次调用；`PAUSED` 表示用户暂停了监听，
   `NOT_LISTENING` 表示还没有点击开始，`NO_SPEECH` 表示本次等待超时。
-- 语音是当前会话里的工具结果，MCP 不会伪造用户消息；只有用户明确要求连续语音模式时才循环调用。
+- 语音是当前会话里的工具结果；`voice_auto_start` 不可用时才用这条兜底路径。
+
+## voice_auto_start / voice_auto_stop / voice_auto_status
+
+- `voice_auto_start(thread_id=None, language=None)`：起一个后台守护进程（脱离 MCP 进程存活），
+  循环「录音 → 转写」；每句话经 `codex queue --thread <id>` 写成当前 Codex 会话的一条用户消息，
+  再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息形如 `[语音] 请打开浏览器`，并附带
+  “请先调用 `voice_speak` 朗读简短口头版”的提示。
+- `thread_id` 留空时自动定位当前会话：读 `~/.codex/state_*.sqlite` 的 `threads` 表，按 MCP 进程的
+  工作目录匹配 + `updated_at` 最近优先；没有数据库时退回最新的 `~/.codex/sessions/**/*.jsonl`。
+- 说“停止监听 / 退出语音 / 关闭监听 / stop listening”时守护进程自行退出，这句话不会入队。
+  `voice_auto_stop()` 手动结束（幂等）；`voice_auto_status()` 返回 `running`、`pid`、`thread_id`、
+  `delivered`、`last_transcript`、`status`（`starting` / `listening` / `stopped` / `error`）。
+- 状态文件 `~/.config/computer-use/voice-auto.json`，日志 `voice-auto.log`（Windows 在
+  `%APPDATA%/computer-use`）。`voice_auto_start` 返回 `ok: false` 时看 `error`：`THREAD_NOT_FOUND`、
+  `CODEX_CLI_NOT_FOUND`、`VOICE_AUTO_EXITED`（附日志尾部）、`MIC_ERROR`、`ConfigError`。
+- 守护进程随 MCP 进程退出而退出（`--parent-pid` 看门狗），不调用 LLM；转写失败只记 `last_error`
+  并继续监听。需要宿主是 Codex 桌面端（`codex queue` + `codex://` 深链）；其它宿主用 `voice_next`。

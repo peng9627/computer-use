@@ -6,7 +6,7 @@
   },
   "plugins": [
     {
-      "name": "computer-use",
+      "name": "computer-use-mcp",
       "source": "./",
       "description": "桌面自动化 MCP Server（macOS + Windows）+ 技能：快命令、批量动作、语音、任意 OpenAI 兼容模型",
       "version": "0.1.0"

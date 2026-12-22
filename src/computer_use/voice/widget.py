@@ -282,6 +282,12 @@ class FloatingVoiceWidget:
             self.root.destroy()
         except self.tk.TclError:
             pass
+        try:
+            from . import auto
+
+            auto.stop()
+        except Exception:  # noqa: BLE001 - 关闭悬浮窗不能因清理失败而卡住
+            pass
 
     def _watch_parent(self) -> None:
         stream = sys.stdin

@@ -760,7 +760,7 @@ computer-use/
 ├── pyproject.toml
 ├── .mcp.json                  # 插件/客户端的 MCP 启动清单
 ├── .claude-plugin/            # Claude Code 插件与本地市场清单
-├── skills/computer-use/       # Agent Skill（SKILL.md + references）
+├── skills/computer-use-mcp/   # Agent Skill（SKILL.md + references）
 ├── scripts/probe_ax.py        # 独立探测脚本，无第三方依赖
 ├── scripts/install_skill.py   # 复制技能、可选注册 Claude/Codex MCP
 ├── src/computer_use/
@@ -1064,11 +1064,11 @@ computer-use/
 
 ### 16.5 技能与插件打包
 
-技能遵循 Agent Skills 的目录约定：`skills/computer-use/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
+技能遵循 Agent Skills 的目录约定：`skills/computer-use-mcp/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
 
 技能通过 MCP 驱动桌面操作，规划交给宿主 agent 自己的模型。无 MCP 的宿主应先注册 MCP；`computer-use-agent --text` 只保留为独立的终端入口，不作为技能绕过宿主模型的回退路径。这样模型凭据与对话上下文都留在宿主里，插件只负责语音、桌面工具和安全执行。
 
-Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 启动 `computer-use`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
+Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 以服务名 `computer-use-mcp` 启动 `computer-use`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
 
 插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `computer-use*` 命令进入宿主可见的 `PATH`；模型由宿主 agent 自己管理，STT/TTS 设置放在用户级 `computer-use-mcp.conf` 或同名环境变量中。
 

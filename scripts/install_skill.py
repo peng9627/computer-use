@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""把 computer-use 技能装到各 agent 的 skills 目录，并可注册 MCP 服务。
+"""把 computer-use-mcp 技能装到各 agent 的 skills 目录，并可注册 MCP 服务。
 
 只做两件事，都能用 ``--dry-run`` 预演：
 
-1. 把 ``skills/computer-use/`` 复制到目标 skills 目录（默认探测已有 agent 目录）；
+1. 把 ``skills/computer-use-mcp/`` 复制到目标 skills 目录（默认探测已有 agent 目录）；
 2. ``--register-mcp`` 时调用 ``claude`` / ``codex`` 官方 CLI 注册用户级 MCP。
 
 用法::
@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SKILL_NAME = "computer-use"
+SKILL_NAME = "computer-use-mcp"
 SKILL_SRC = REPO_ROOT / "skills" / SKILL_NAME
 
 #: (agent 名, 探测目录, skills 目录) —— 探测目录存在就认为装了该 agent。
@@ -36,8 +36,8 @@ _AGENT_SKILL_DIRS: tuple[tuple[str, str, str], ...] = (
 )
 
 MCP_COMMANDS: tuple[tuple[str, list[str]], ...] = (
-    ("claude", ["mcp", "add", "--scope", "user", "computer-use", "--", "computer-use"]),
-    ("codex", ["mcp", "add", "computer-use", "--", "computer-use"]),
+    ("claude", ["mcp", "add", "--scope", "user", "computer-use-mcp", "--", "computer-use"]),
+    ("codex", ["mcp", "add", "computer-use-mcp", "--", "computer-use"]),
 )
 
 
@@ -105,16 +105,16 @@ def register_mcp(*, dry_run: bool = False) -> list[dict[str, object]]:
 
 def mcp_snippets() -> dict[str, object]:
     return {
-        "claude_code": "claude mcp add --scope user computer-use -- computer-use",
-        "codex": "codex mcp add computer-use -- computer-use",
-        "json": {"mcpServers": {"computer-use": {"command": "computer-use", "args": []}}},
+        "claude_code": "claude mcp add --scope user computer-use-mcp -- computer-use",
+        "codex": "codex mcp add computer-use-mcp -- computer-use",
+        "json": {"mcpServers": {"computer-use-mcp": {"command": "computer-use", "args": []}}},
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="install-skill",
-        description="把 computer-use 技能装到各 agent 的 skills 目录，并可注册 MCP。",
+        description="把 computer-use-mcp 技能装到各 agent 的 skills 目录，并可注册 MCP。",
     )
     parser.add_argument("--dir", action="append", default=[], metavar="DIR",
                         help="目标 skills 目录（可多次）；不给时自动探测")

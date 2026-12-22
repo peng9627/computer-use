@@ -1,0 +1,20 @@
+{
+  "name": "computer-use-mcp",
+  "interface": {
+    "displayName": "Computer Use MCP"
+  },
+  "plugins": [
+    {
+      "name": "computer-use-mcp",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

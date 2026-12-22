@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "computer-use": {
+    "computer-use-mcp": {
       "command": "computer-use",
       "args": []
     }

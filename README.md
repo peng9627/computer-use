@@ -26,7 +26,7 @@
 | AX 动作结果三态 | ✅ 单测覆盖：`SUCCESS` / `REJECTED` / `UNCERTAIN`。超时类错误（`kAXErrorCannotComplete`）归入不确定，**不降级为点击**、不重试，返回「结果不确定，请重新观察」，审计记 `uncertain` |
 | UIA 密码字段与写后回读 | ✅ 单测覆盖 + 只读控件真机验证：快照读 `IsPassword`，密码控件不读值（输出 `password: true`）、不报 `set_value`、写入口直接拒；`set_value` 写完回读精确比对，不一致报 `VALUE_NOT_APPLIED` 且只重读不重写。只读控件另走 `RISKY_BLOCKED`：`ValuePattern.SetValue` 对只读控件抛 `InvalidOperationException`、被 PowerShell 包成 `MethodInvocationException`，旧桥接只看顶层类型会归成 `EXCEPTION` → `INTERNAL`（真机踩到），现在前置判 `IsReadOnly` 并递归解包异常层；真机实测 `txtReadOnly` 报「是只读的，拒绝写入（当前值 'locked'）」 |
 | `RangeValue` 步进 `NaN` 防护 | ✅ **真机验证**（WPF 夹具）+ 单测：不支持微调的控件返回 `SmallChange = double.NaN`，而 PowerShell 里 `NaN -le 0` 为 `False`，旧判据会把 `NaN` 带进加法、`SetValue(NaN)`，却仍回 `ok=true`。现改为 `[double]::IsNaN($step) -or $step -le 0`，`NaN` 时退化为步长 `1`。真机实测：`sldNaN` 读 5 → 6 → 读回 6；`sldMax`（已在最大 10）报 `AT_EDGE` 而不是假成功。WPF `Slider` 默认 `SmallChange=0.1`（不是 `1`），所以断言写「方向正确 + 回读一致 + step 非空」，写死步长会把正确实现判成失败 |
-| MCP 工具面 | ✅ 12 个工具注册成功，工具层端到端验证通过（`quick` / `act_sequence` / `voice_listen` / `voice_next` / `voice_speak`） |
+| MCP 工具面 | ✅ 15 个工具注册成功，工具层端到端验证通过（`quick` / `act_sequence` / `voice_listen` / `voice_next` / `voice_speak` / `voice_auto_start` / `voice_auto_stop` / `voice_auto_status`） |
 | 快命令与批量动作 | ✅ 单测与 MCP 工具层验证：中英固定句式本地解析、重复滚动 15s 窗口、最多 50 步的批量执行与失败即停；都复用原有 Dispatcher 安全链 |
 | 语音输入 | ✅ 端点检测、提前转写复用、MCP 工具、CLI 与 macOS 真实麦克风回环已测（系统朗读 → 内建麦克风 → STT 得到“请帮我打开浏览器。”）；Windows 端到端仍待 Windows 真机 |
 | 语音输出与悬浮控制 | ✅ macOS 实测 MCP `voice_speak`、系统 TTS 回环与悬浮窗开始 / 暂停；MCP 首次工具调用时自动出现并随 MCP 退出关闭；暂停后麦克风线程退出；Windows 分支有自动化测试，待真机验收 |
@@ -121,9 +121,11 @@ computer-use-voice widget --execute
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 使用 macOS `say` 或 Windows `System.Speech` 朗读答案。
 
-MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音窗跟随 MCP 会话：首次调用 computer-use 工具时自动出现，MCP 服务退出时自动关闭，不需要常驻或手动启动。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
+MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音窗跟随 MCP 会话：首次调用 computer-use 工具时自动出现，MCP 服务退出时自动关闭，不需要常驻或手动启动；关掉悬浮窗（点 X 或 Esc）会同时停止 `voice_auto_start` 起的自动监听。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
 
 悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取悬浮窗队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
+
+在 Codex 里用 `@computer-use-mcp` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`computer-use-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息（以 `[语音]` 开头，并提示先用 `voice_speak` 朗读简短口头回答），再用 `codex://threads/wake/<id>` 唤醒桌面端派发。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`；`voice_auto_status()` 查看状态，状态文件在 `~/.config/computer-use/voice-auto.json`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
 
 转写端点和朗读音色放在插件自己的用户级配置文件里，不绑定 Codex，也不依赖某个 agent 的私有配置。默认路径是：
 
@@ -180,7 +182,7 @@ Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最
 
 ### 技能与插件：任意 agent 装上就能用
 
-`skills/computer-use/SKILL.md` 是标准 Agent Skills 包，告诉宿主「先快后慢」的调用顺序、何时用视觉兜底、语音如何进行、错误如何恢复。它驱动 MCP 工具，任务规划使用宿主 agent 自己的模型；`computer-use-agent` 只是可选的独立终端入口，不作为技能绕过宿主模型的回退路径。
+`skills/computer-use-mcp/SKILL.md` 是标准 Agent Skills 包，告诉宿主「先快后慢」的调用顺序、何时用视觉兜底、语音如何进行、错误如何恢复。它驱动 MCP 工具，任务规划使用宿主 agent 自己的模型；`computer-use-agent` 只是可选的独立终端入口，不作为技能绕过宿主模型的回退路径。
 
 仓库还提供 Claude Code 插件布局：`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.mcp.json` 与根目录 `skills/`。先把 Python 包装好并确保 `computer-use`、`computer-use-agent`、`computer-use-voice` 在 `PATH` 中：
 
@@ -192,14 +194,26 @@ python scripts/install_skill.py --print-mcp
 python scripts/install_skill.py --register-mcp
 ```
 
-`install_skill.py` 默认探测已有的 `~/.claude`、`~/.codex`、`~/.agents`，把技能复制到对应 `skills/computer-use`；`--register-mcp` 会在本机存在 `claude` / `codex` 命令时注册用户级 MCP。也可以手动添加 MCP：
+`install_skill.py` 默认探测已有的 `~/.claude`、`~/.codex`、`~/.agents`，把技能复制到对应 `skills/computer-use-mcp`；`--register-mcp` 会在本机存在 `claude` / `codex` 命令时注册用户级 MCP。也可以手动添加 MCP：
 
 ```bash
-claude mcp add --scope user computer-use -- computer-use
-codex mcp add computer-use -- computer-use
+claude mcp add --scope user computer-use-mcp -- computer-use
+codex mcp add computer-use-mcp -- computer-use
 ```
 
-通用 MCP 客户端配置为 `{"mcpServers":{"computer-use":{"command":"computer-use","args":[]}}}`。Claude Code 可以把本仓库当本地插件市场：`/plugin marketplace add /绝对路径/computer-use`，再执行 `/plugin install computer-use@computer-use-local`。本仓库提供标准插件清单；不同客户端版本的实际安装命令以其 `/plugin help` 为准。
+通用 MCP 客户端配置为 `{"mcpServers":{"computer-use-mcp":{"command":"computer-use","args":[]}}}`。Claude Code 可以把本仓库当本地插件市场：`/plugin marketplace add /绝对路径/computer-use`，再执行 `/plugin install computer-use-mcp@computer-use-local`。本仓库提供标准插件清单；不同客户端版本的实际安装命令以其 `/plugin help` 为准。
+
+Codex 的插件布局也在仓库根目录：`.codex-plugin/plugin.json`、`.agents/plugins/marketplace.json`、`.mcp.json` 与 `skills/`。把仓库克隆到本地后，可以直接当插件市场安装：
+
+```bash
+codex plugin marketplace add /绝对路径/computer-use
+codex plugin list
+codex plugin add computer-use-mcp@computer-use-mcp
+```
+
+如果之前用 `codex mcp add` 手动注册过 MCP 服务（例如 `computer-use-mcp`），先 `codex mcp remove computer-use-mcp` 掉它再装插件，避免两套 MCP 服务同时存在。装完插件后 Codex 会按 `.mcp.json` 以 `computer-use-mcp` 为服务名启动 `computer-use` 并加载 `skills/computer-use-mcp/SKILL.md`。其他具备 Agent Skills 的宿主只要复制 `skills/computer-use-mcp` 目录（或运行 `python scripts/install_skill.py`）即可作为技能使用。
+
+插件、技能与 MCP 服务统一使用 `computer-use-mcp` 这个名字，与 Codex 自带的 `computer-use@openai-bundled`（显示名 Computer Use）区分开，两者可以同时安装。Python 包提供的可执行命令仍叫 `computer-use`、`computer-use-agent`、`computer-use-voice`，不随插件名变化。
 
 ### 借鉴与验证边界
 

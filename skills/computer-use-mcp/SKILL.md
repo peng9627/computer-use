@@ -1,20 +1,36 @@
 ---
-name: computer-use
+name: computer-use-mcp
 description: >-
   操作本机 macOS 或 Windows 的桌面界面：找窗口、读无障碍界面树（AX / UIA / CDP）、点击、输入、
   滚动、拖拽。固定句式（滚动、快捷键、输入、指针处点击）走不经过模型的本地快命令，多步动作可合并成
-  一次批量调用；支持语音输入（录音 → 转写 → 本地快命令或交回模型规划）。当用户要求打开或切换应用、
-  点击按钮、填写表单、滚动页面、按快捷键、用语音控制电脑时使用。
+  一次批量调用；支持语音输入（录音 → 转写 → 本地快命令或交回模型规划），被 @ 提及时自动开启
+  连续语音监听，语音消息用 TTS 朗读回答。当用户要求打开或切换应用、点击按钮、填写表单、滚动页面、
+  按快捷键、用语音控制电脑时使用。
 license: MIT
 compatibility: 需要 macOS 或 Windows 与 computer-use MCP Server（pip install .），可选语音依赖 sounddevice
 metadata:
   version: "0.1.0"
 ---
 
-# computer-use：桌面操作技能
+# computer-use-mcp：桌面操作技能
 
-驱动 `computer-use` MCP Server（macOS 与 Windows 同一套工具）。宿主里工具名可能带前缀（例如
-`mcp__computer-use__quick`），按你实际看到的名称调用即可。
+驱动 `computer-use-mcp` MCP Server（macOS 与 Windows 同一套工具）。宿主里工具名可能带前缀（例如
+`mcp__computer-use-mcp__quick`），按你实际看到的名称调用即可。
+
+## 被 @ 提及：立即开启自动语音监听
+
+用户用 `@computer-use-mcp` 提及本技能（或明确要用语音控制电脑）时，**第一步就调用
+`voice_auto_start()`**：不用等用户说“开始监听”，也不要反问。它在后台起一个守护进程，持续
+录音 → 转写，把每句话经 `codex queue` 作为用户消息送进当前会话。成功后只回一句
+“已开始监听，直接说话就行；说「停止监听」结束”，然后结束本轮回复，等语音消息进来。
+
+- 语音消息以 `[语音]` 开头：照常规划执行，**回答时先调用 `voice_speak(text="...")` 把简短口头版
+  读出来**，再给文字回复（长回答先提炼成两三句）。
+- 收到语音消息时**不要**调用 `voice_next` 轮询，也不要让用户再发文字。
+- 用户说“停止监听 / 退出语音”时守护进程自己退出（这句话不会入队）；需要手动停止时调用
+  `voice_auto_stop()`，`voice_auto_status()` 看状态。
+- `voice_auto_start` 返回 `ok: false` 时把 `message` / `hint` 告诉用户：`THREAD_NOT_FOUND`
+  表示找不到当前 Codex 会话，`CODEX_CLI_NOT_FOUND` 表示本机没有可用的 `codex` 命令。
 
 ## 快 → 慢的选择顺序
 
@@ -53,15 +69,17 @@ metadata:
 - **语音输入**：`voice_listen(execute=true)` —— 录音 → 转写 → `quick`。返回 `matched: true` 表示已执行；
   返回 `needs_model: true` 表示这句话不是快命令，**由你**照常规划（不要再调 `voice_listen`）。
   只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。
-- **语音输出**：用户要求把回答读出来时，先形成最终文本，再调用 `voice_speak(text="...")`。它只调用
-  本机系统 TTS，不调用 LLM；长回答先提炼成简短口头版本。
-- **悬浮语音按钮**：使用本技能调用任意 computer-use MCP 工具时，悬浮窗会在当前 MCP 会话中自动出现，
-  MCP 服务退出时自动关闭；不要另行启动 `computer-use-voice widget`，也不要替用户点击开始或暂停。
+- **语音输出**：用户要求把回答读出来、或回答 `[语音]` 开头的语音消息时，先形成简短口头版，再调用
+  `voice_speak(text="...")`。它只调用本机系统 TTS，不调用 LLM；长回答先提炼成两三句。
+- **悬浮语音按钮**：使用本技能调用任意 computer-use-mcp MCP 工具时，悬浮窗会在当前 MCP 会话中自动出现，
+  MCP 服务退出时自动关闭；关掉悬浮窗（点 X 或 Esc）会同时停止 `voice_auto_start` 起的自动监听。
+  不要另行启动 `computer-use-voice widget`，也不要替用户点击开始或暂停。
   默认只转写并把结果复制到剪贴板；手动 `--execute` 入口才会执行命中的本地快命令。
-- **连续语音模式**：只有用户明确说“开始连续语音监听”时才进入。先让用户点击悬浮窗的「开始监听」，
-  然后在同一轮里反复调用 `voice_next(wait_seconds=60)`。每收到一条 `transcript`，就把它当作这位用户
-  刚刚说的话继续规划、执行并回答，然后再次调用 `voice_next`。收到 `PAUSED` / `NOT_LISTENING`，
-  或用户说出“停止监听 / 退出语音”时结束循环。空闲等待期间不会调用 STT 或 LLM。
+- **手动连续语音（兜底）**：`voice_auto_start` 不可用时（例如宿主没有 `codex queue`），用户明确要求
+  连续语音监听后，先让用户点击悬浮窗的「开始监听」，再在同一轮里反复调用
+  `voice_next(wait_seconds=60)`。每收到一条 `transcript`，就把它当作这位用户刚刚说的话继续规划、
+  执行并回答（同样用 `voice_speak` 读出来），然后再次调用 `voice_next`。收到 `PAUSED` /
+  `NOT_LISTENING`，或用户说出“停止监听 / 退出语音”时结束循环。空闲等待期间不会调用 STT 或 LLM。
 - **没有 MCP 工具时**：说明宿主还没有暴露 `computer-use-mcp` MCP，先让用户在该 agent 里注册
   MCP。规划使用宿主自己的模型；不要把转写文本交给另一个会自建模型循环的 CLI 来代替宿主。
 

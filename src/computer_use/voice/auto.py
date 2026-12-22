@@ -1,0 +1,635 @@
+"""后台连续语音监听：把每句话作为用户消息送进宿主 agent 的当前会话。
+
+用户用 ``@computer-use-mcp`` 提及插件后，agent 调用 ``voice_auto_start`` 起一个
+脱离 MCP 进程的后台守护：循环「录音 → 转写」，再用 ``codex queue`` 把文本写进当前
+Codex 会话的待处理队列，并用 ``codex://threads/wake/<thread_id>`` 唤醒桌面端派发。
+用户说「停止监听」时守护自行退出，也可以调 ``voice_auto_stop`` 结束。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ..plugin_config import ConfigError, config_path
+
+_STATE_FILENAME = "voice-auto.json"
+_LOG_FILENAME = "voice-auto.log"
+_ACTIVE_STATUSES = ("starting", "listening")
+
+_STOP_PHRASES = (
+    "停止监听", "停止语音", "停止聆听", "停止收音", "关闭监听", "关闭语音",
+    "退出语音", "退出监听", "结束监听", "别听了", "不要听了", "不用听了",
+    "stop listening", "stop voice", "stop the listening", "exit voice",
+    "stop voice input",
+)
+_NORMALIZE_RE = re.compile(r"[\s\W_]+")
+_VOICE_PREFIX = "[语音] "
+_VOICE_REPLY_HINT = (
+    "\n\n（这条消息来自语音监听：回答时请先调用 voice_speak 朗读简短口头版，再给文字回复。）"
+)
+_SESSION_RE = re.compile(
+    r"-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
+)
+
+_child: subprocess.Popen[Any] | None = None
+
+
+def state_path() -> Path:
+    return config_path().with_name(_STATE_FILENAME)
+
+
+def log_path() -> Path:
+    return config_path().with_name(_LOG_FILENAME)
+
+
+def read_state() -> dict[str, Any]:
+    try:
+        raw = state_path().read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def write_state(state: dict[str, Any]) -> None:
+    path = state_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _is_zombie(pid: int) -> bool:
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=2.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.stdout.strip().startswith("Z")
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    pid = int(pid)
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - 权限不足或系统调用失败都按不在运行处理
+            return False
+    child = _child
+    if child is not None and child.pid == pid:
+        try:
+            child.poll()
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return not _is_zombie(pid)
+
+
+def codex_home() -> Path:
+    override = os.environ.get("CODEX_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".codex"
+
+
+def _thread_database() -> Path | None:
+    best: tuple[int, Path] | None = None
+    for path in codex_home().glob("state_*.sqlite"):
+        match = re.fullmatch(r"state_(\d+)\.sqlite", path.name)
+        if match and (best is None or int(match.group(1)) > best[0]):
+            best = (int(match.group(1)), path)
+    return best[1] if best else None
+
+
+def _thread_from_db(target: str) -> str | None:
+    db = _thread_database()
+    if db is None:
+        return None
+    try:
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = conn.execute(
+            "select id, cwd from threads where archived = 0 order by updated_at desc limit 200"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    for thread_id, cwd in rows:
+        if cwd and os.path.realpath(str(cwd)) == target:
+            return str(thread_id)
+    return str(rows[0][0]) if rows else None
+
+
+def _thread_from_sessions() -> str | None:
+    sessions = codex_home() / "sessions"
+    if not sessions.is_dir():
+        return None
+    newest: tuple[float, str] | None = None
+    for path in sessions.glob("*/*/*/*.jsonl"):
+        match = _SESSION_RE.search(path.name)
+        if not match:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, match.group(1))
+    return newest[1] if newest else None
+
+
+def latest_thread_id(cwd: str | Path | None = None) -> str | None:
+    target = os.path.realpath(str(cwd or os.getcwd()))
+    found = _thread_from_db(target)
+    if found:
+        return found
+    return _thread_from_sessions()
+
+
+def find_codex_cli() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    if sys.platform == "darwin":
+        candidates = (
+            Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+            Path.home() / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        )
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def _cli_command(cli: str, args: list[str]) -> list[str]:
+    if sys.platform == "win32" and cli.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", cli, *args]
+    return [cli, *args]
+
+
+def wake_thread(thread_id: str) -> bool:
+    url = f"codex://threads/wake/{thread_id}"
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", "-g", url], capture_output=True, timeout=10.0)
+            return True
+        if sys.platform == "win32":
+            os.startfile(url)  # type: ignore[attr-defined]
+            return True
+        subprocess.run(["xdg-open", url], capture_output=True, timeout=10.0)
+        return True
+    except Exception:  # noqa: BLE001 - 唤醒失败不影响已入队的消息
+        return False
+
+
+def format_voice_message(text: str) -> str:
+    return f"{_VOICE_PREFIX}{str(text or '').strip()}{_VOICE_REPLY_HINT}"
+
+
+def deliver(text: str, thread_id: str, *, voice_reply: bool = True) -> dict[str, Any]:
+    content = str(text or "").strip()
+    if not content:
+        return {"ok": False, "error": "EMPTY_TEXT", "message": "没有可发送的语音文本"}
+    message = format_voice_message(content) if voice_reply else content
+    cli = find_codex_cli()
+    if cli is None:
+        return {
+            "ok": False, "error": "CODEX_CLI_NOT_FOUND",
+            "message": "找不到 codex 命令行",
+            "hint": "确认 Codex 已安装且 codex 在 PATH 里",
+        }
+    try:
+        proc = subprocess.run(
+            _cli_command(cli, ["queue", "--thread", thread_id, f"--message={message}"]),
+            capture_output=True, text=True, timeout=30.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": "CODEX_QUEUE_FAILED", "message": str(exc)}
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        return {
+            "ok": False, "error": "CODEX_QUEUE_FAILED",
+            "message": detail or f"codex queue 退出码 {proc.returncode}",
+        }
+    return {"ok": True, "queued": True, "woke": wake_thread(thread_id)}
+
+
+def is_stop_phrase(text: str) -> bool:
+    normalized = _NORMALIZE_RE.sub("", str(text or "").lower())
+    if not normalized:
+        return False
+    for phrase in _STOP_PHRASES:
+        if _NORMALIZE_RE.sub("", phrase.lower()) in normalized:
+            return True
+    return False
+
+
+def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
+    status = str(state.get("status") or "stopped")
+    if not alive and status in _ACTIVE_STATUSES:
+        status = "stopped"
+    out: dict[str, Any] = {
+        "ok": True,
+        "running": alive and status in _ACTIVE_STATUSES,
+        "status": status,
+        "pid": state.get("pid") if alive else None,
+        "thread_id": state.get("thread_id"),
+        "language": state.get("language"),
+        "delivered": int(state.get("delivered") or 0),
+        "last_transcript": state.get("last_transcript"),
+        "updated_at": state.get("updated_at"),
+    }
+    for key in ("error", "message", "hint", "stop_reason", "last_result", "last_error"):
+        if state.get(key) is not None:
+            out[key] = state[key]
+    return out
+
+
+def status() -> dict[str, Any]:
+    state = read_state()
+    if not state:
+        return {
+            "ok": True, "running": False, "status": "stopped", "pid": None,
+            "thread_id": None, "delivered": 0,
+        }
+    pid = state.get("pid")
+    alive = bool(pid) and pid_alive(int(pid))
+    if state.get("status") in _ACTIVE_STATUSES and not alive:
+        state = dict(state)
+        state["status"] = "stopped"
+        state["updated_at"] = time.time()
+        write_state(state)
+    return _public_state(state, alive)
+
+
+def _terminate(pid: int) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True, timeout=10.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def stop() -> dict[str, Any]:
+    state = read_state()
+    pid = state.get("pid")
+    alive = bool(pid) and pid_alive(int(pid))
+    if alive:
+        _terminate(int(pid))
+    deadline = time.monotonic() + 1.5
+    while alive and time.monotonic() < deadline and pid_alive(int(pid)):
+        time.sleep(0.05)
+    still = bool(pid) and pid_alive(int(pid))
+    if state:
+        state = dict(state)
+        state["status"] = "stopped"
+        state["stop_reason"] = state.get("stop_reason") or "manual"
+        state["updated_at"] = time.time()
+        state["running"] = False
+        write_state(state)
+    return {
+        "ok": not still,
+        "stopped": bool(alive) and not still,
+        "running": still,
+        "pid": int(pid) if still and pid else None,
+        "thread_id": state.get("thread_id") if state else None,
+    }
+
+
+def _tail(path: Path, limit: int = 600) -> str:
+    try:
+        data = path.read_bytes()[-limit:]
+    except OSError:
+        return ""
+    return data.decode("utf-8", "replace").strip()
+
+
+def _child_environment() -> dict[str, str]:
+    env = dict(os.environ)
+    src_root = str(Path(__file__).resolve().parents[2])
+    parts = [part for part in env.get("PYTHONPATH", "").split(os.pathsep) if part]
+    if src_root not in parts:
+        parts.insert(0, src_root)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+def start(thread_id: str | None = None, language: str | None = None) -> dict[str, Any]:
+    global _child
+
+    tid = str(thread_id or "").strip() or latest_thread_id()
+    if not tid:
+        return {
+            "ok": False, "running": False, "error": "THREAD_NOT_FOUND",
+            "message": "没有找到当前的 Codex 会话",
+            "hint": "在 Codex 会话里使用本技能，或显式传 thread_id",
+        }
+    state = read_state()
+    pid = state.get("pid")
+    if pid and pid_alive(int(pid)):
+        if state.get("thread_id") == tid and state.get("status") in _ACTIVE_STATUSES:
+            out = _public_state(state, True)
+            out["already_running"] = True
+            return out
+        stop()
+
+    log_file = log_path()
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if log_file.exists() and log_file.stat().st_size > 200_000:
+            log_file.unlink()
+    except OSError:
+        pass
+    command = [
+        sys.executable, "-m", "computer_use.voice", "auto",
+        "--thread", tid, "--parent-pid", str(os.getpid()),
+    ]
+    if language:
+        command += ["--language", language]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "env": _child_environment(),
+        "cwd": os.getcwd(),
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        log_stream = open(log_file, "ab")
+    except OSError:
+        log_stream = None
+    try:
+        if log_stream is None:
+            proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        else:
+            proc = subprocess.Popen(command, stdout=log_stream, stderr=subprocess.STDOUT, **kwargs)
+    except OSError as exc:
+        return {
+            "ok": False, "running": False, "error": "SPAWN_FAILED",
+            "message": f"无法启动语音监听进程：{exc}",
+        }
+    finally:
+        if log_stream is not None:
+            log_stream.close()
+    _child = proc
+
+    deadline = time.monotonic() + 4.0
+    current: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        snapshot = read_state()
+        if snapshot.get("pid") == proc.pid:
+            current = snapshot
+            if snapshot.get("status") == "listening":
+                out = _public_state(snapshot, True)
+                out["already_running"] = False
+                return out
+            if snapshot.get("status") == "error":
+                return {
+                    "ok": False, "running": False,
+                    "error": snapshot.get("error") or "VOICE_AUTO_ERROR",
+                    "message": snapshot.get("message"),
+                    "hint": snapshot.get("hint"),
+                    "thread_id": tid, "pid": proc.pid,
+                }
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+
+    if proc.poll() is not None:
+        tail = _tail(log_file)
+        return {
+            "ok": False, "running": False, "error": "VOICE_AUTO_EXITED",
+            "message": tail or f"语音监听进程已退出（退出码 {proc.returncode}）",
+            "hint": "检查麦克风权限与 STT 配置：computer-use-voice check",
+            "thread_id": tid,
+        }
+    if current:
+        out = _public_state(current, True)
+    else:
+        out = {
+            "ok": True, "running": True, "status": "starting", "pid": proc.pid,
+            "thread_id": tid, "language": language, "delivered": 0,
+            "last_transcript": None, "updated_at": time.time(),
+        }
+    out["already_running"] = False
+    return out
+
+
+def _install_signal_handlers(stop_event: threading.Event) -> None:
+    def _handle(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    for name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handle)
+        except (ValueError, OSError):
+            pass
+
+
+def _watch_parent(parent_pid: int, stop_event: threading.Event) -> None:
+    while not stop_event.wait(1.5):
+        if not pid_alive(parent_pid):
+            stop_event.set()
+            return
+
+
+def run_auto(
+    thread_id: str,
+    *,
+    language: str | None = None,
+    max_seconds: float = 15.0,
+    device: int | str | None = None,
+    parent_pid: int | None = None,
+    handle_signals: bool = True,
+) -> dict[str, Any]:
+    from .capture import MicError, record_utterance
+    from .pipeline import VoiceSession
+    from .stt import SttConfig, SttError, TranscriptionClient
+
+    stop_event = threading.Event()
+    if handle_signals:
+        _install_signal_handlers(stop_event)
+    if parent_pid:
+        threading.Thread(
+            target=_watch_parent, args=(int(parent_pid), stop_event),
+            daemon=True, name="computer-use-voice-parent-watch",
+        ).start()
+
+    state: dict[str, Any] = {
+        "pid": os.getpid(),
+        "thread_id": thread_id,
+        "language": language,
+        "status": "starting",
+        "started_at": time.time(),
+        "updated_at": time.time(),
+        "delivered": 0,
+        "last_transcript": None,
+    }
+    write_state(state)
+    session: VoiceSession | None = None
+    failed = False
+    try:
+        session = VoiceSession(
+            TranscriptionClient(SttConfig.from_env(language=language)),
+            language=language,
+        )
+        state["status"] = "listening"
+        state["updated_at"] = time.time()
+        write_state(state)
+        while not stop_event.is_set():
+            detector = session.new_detector(max_ms=int(max_seconds * 1000))
+            try:
+                pcm, reason = record_utterance(
+                    detector, sample_rate=session.sample_rate, device=device,
+                    on_pause=session.on_pause, stop_event=stop_event,
+                )
+            except MicError as exc:
+                state.update(
+                    status="error", error="MIC_ERROR", message=str(exc),
+                    hint=getattr(exc, "hint", None), updated_at=time.time(),
+                )
+                failed = True
+                break
+            if stop_event.is_set() or reason == "cancelled":
+                break
+            if not pcm:
+                continue
+            try:
+                text = session.transcribe(pcm).strip()
+            except SttError as exc:
+                state.update(
+                    last_error={
+                        "error": "STT_ERROR", "message": str(exc),
+                        "hint": getattr(exc, "hint", None),
+                    },
+                    updated_at=time.time(),
+                )
+                write_state(state)
+                time.sleep(0.3)
+                continue
+            if not text:
+                continue
+            if is_stop_phrase(text):
+                state.update(
+                    status="stopped", stop_reason="voice_command",
+                    last_transcript=text, updated_at=time.time(),
+                )
+                break
+            result = deliver(text, thread_id)
+            state["last_transcript"] = text
+            state["updated_at"] = time.time()
+            state["last_result"] = result
+            if result.get("ok"):
+                state["delivered"] = int(state.get("delivered") or 0) + 1
+                for key in ("error", "message", "hint"):
+                    state.pop(key, None)
+            else:
+                state["error"] = result.get("error") or "DELIVER_FAILED"
+                state["message"] = result.get("message")
+                state["hint"] = result.get("hint")
+            write_state(state)
+    except (ConfigError, SttError) as exc:
+        state.update(
+            status="error", error=type(exc).__name__, message=str(exc),
+            hint=getattr(exc, "hint", None), updated_at=time.time(),
+        )
+        failed = True
+    finally:
+        if session is not None:
+            session.close()
+        state["status"] = "error" if failed else "stopped"
+        state["running"] = False
+        state["updated_at"] = time.time()
+        write_state(state)
+    return state
+
+
+__all__ = [
+    "codex_home",
+    "deliver",
+    "find_codex_cli",
+    "format_voice_message",
+    "is_stop_phrase",
+    "latest_thread_id",
+    "log_path",
+    "pid_alive",
+    "read_state",
+    "run_auto",
+    "start",
+    "state_path",
+    "status",
+    "stop",
+    "wake_thread",
+    "write_state",
+]

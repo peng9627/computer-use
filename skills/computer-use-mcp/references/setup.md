@@ -15,13 +15,13 @@ pip install '.[voice]'        # 加语音：sounddevice（macOS CoreAudio / Wind
 Claude Code：
 
 ```bash
-claude mcp add --scope user computer-use -- computer-use
+claude mcp add --scope user computer-use-mcp -- computer-use
 ```
 
 Codex CLI：
 
 ```bash
-codex mcp add computer-use -- computer-use
+codex mcp add computer-use-mcp -- computer-use
 ```
 
 任何读取 `mcpServers` JSON 的客户端（Cursor、Cline、Windsurf、Gemini CLI 等）：
@@ -29,7 +29,7 @@ codex mcp add computer-use -- computer-use
 ```json
 {
   "mcpServers": {
-    "computer-use": {
+    "computer-use-mcp": {
       "command": "computer-use",
       "args": []
     }
@@ -39,7 +39,7 @@ codex mcp add computer-use -- computer-use
 
 ## 3. 安装这个技能 / 插件
 
-- 通用技能（Agent Skills 格式）：把 `skills/computer-use/` 整个目录复制到 agent 的 skills 目录，
+- 通用技能（Agent Skills 格式）：把 `skills/computer-use-mcp/` 整个目录复制到 agent 的 skills 目录，
   比如 `~/.claude/skills/`、`~/.codex/skills/`、`~/.agents/skills/`。
   仓库自带安装器：
 
@@ -53,7 +53,7 @@ codex mcp add computer-use -- computer-use
 
   ```text
   /plugin marketplace add <本仓库的本地路径或 git 地址>
-  /plugin install computer-use@computer-use-local
+  /plugin install computer-use-mcp@computer-use-local
   ```
 
 ## 4. 模型与语音配置的边界
@@ -143,18 +143,29 @@ computer-use-voice listen --file speech.wav       # 离线 WAV 转写（16k 单�
 computer-use-voice listen --execute --speak       # 用系统 TTS 念出结果（macOS say / Windows SAPI）
 computer-use-voice widget                         # 桌面悬浮按钮：手动开始/暂停，默认识别后复制到剪贴板
 computer-use-voice widget --execute               # 悬浮按钮命中本地快命令时直接执行
+computer-use-voice auto --thread <会话id>         # 后台连续监听：每句话作为用户消息送进该 Codex 会话
+computer-use-voice auto-status                    # 查看后台监听是否在跑
+computer-use-voice auto-stop                      # 结束后台监听
 ```
 
 悬浮按钮需要带 Tk 的 Python（Windows 官方安装包默认包含；macOS 可另装 `python-tk`）。在 MCP 会话里首次
-调用 computer-use 工具时，悬浮窗会自动出现，MCP 服务退出时自动关闭；上面的 `computer-use-voice widget`
+调用 computer-use-mcp 工具时，悬浮窗会自动出现，MCP 服务退出时自动关闭；上面的 `computer-use-voice widget`
 只用于脱离 MCP 的手动启动。点击「开始监听」后会持续监听并自动识别每一句，点击「暂停监听」立即关闭麦克风。
+关闭悬浮窗（点 X 或 Esc）会同时停止 `voice_auto_start` 起的自动监听。
 运行期间静音只有本地端点检测，不请求 STT；暂停后不再请求 STT。按钮本身不调用 LLM，未命中本地快命令的
 转写会显示并复制到剪贴板。
 
-如果要在同一个 agent 会话里持续接收语音，用户明确要求连续语音监听后，agent 可以循环调用
-`voice_next(wait_seconds=60)`；每次返回的 `transcript` 是悬浮窗收到的一句语音，由宿主 agent 自己的模型
-继续处理。它是工具结果，不会在聊天界面里伪造一条用户消息。没有语音时最多等待指定秒数，空闲等待不调用
-STT 或 LLM。若宿主已暴露 MCP，也可以直接调用 `voice_speak(text=...)` 用同一份 TTS 配置朗读回答。
+在 Codex 里用 `@computer-use-mcp` 提及本技能后，agent 第一步调用 `voice_auto_start()`：它在后台起一个
+守护进程（`computer-use-voice auto --thread <id>`），循环录音 → 转写，每句话用 `codex queue` 写成当前
+会话的一条用户消息（以 `[语音]` 开头，并提示先用 `voice_speak` 朗读简短口头回答），再用
+`codex://threads/wake/<id>` 唤醒桌面端派发。说“停止监听 / 退出语音”时守护自己退出，也可调用
+`voice_auto_stop()`。状态在 `~/.config/computer-use/voice-auto.json`（Windows `%APPDATA%/computer-use`）。
+守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
+
+如果宿主没有 `codex queue`（`voice_auto_start` 报错），仍可退回手动模式：用户明确要求连续语音监听后，
+agent 循环调用 `voice_next(wait_seconds=60)` 读取悬浮窗队列里的下一句；它是工具结果，不会在聊天界面里
+伪造一条用户消息。没有语音时最多等待指定秒数，空闲等待不调用 STT 或 LLM。若宿主已暴露 MCP，也可以
+直接调用 `voice_speak(text=...)` 用同一份 TTS 配置朗读回答。
 
 ## 6. 系统权限
 

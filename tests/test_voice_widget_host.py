@@ -104,3 +104,77 @@ def test_middleware_starts_widget_only_for_tool_calls():
     assert host.calls == 0
     assert asyncio.run(middleware(Ctx("tools/call"), call_next)) == "tools/call"
     assert host.calls == 1
+
+
+def test_host_does_not_restart_after_widget_closed_by_user():
+    calls = []
+    procs = [FakeProc(), FakeProc(pid=5678)]
+
+    def fake_popen(command, **kwargs):
+        calls.append(command)
+        return procs[len(calls) - 1]
+
+    host = VoiceWidgetHost(popen=fake_popen)
+    assert host.ensure_started()["running"] is True
+
+    procs[0].returncode = 0
+    closed = host.ensure_started()
+    assert closed["running"] is False
+    assert closed["dismissed"] is True
+    assert host.ensure_started()["running"] is False
+    assert host.status()["dismissed"] is True
+    assert len(calls) == 1
+
+    reopened = host.reopen()
+    assert reopened["running"] is True
+    assert reopened["pid"] == 5678
+    assert len(calls) == 2
+
+
+def test_host_reopen_replaces_widget_closed_before_poll():
+    calls = []
+    procs = [FakeProc(), FakeProc(pid=5678)]
+
+    def fake_popen(command, **kwargs):
+        calls.append(command)
+        return procs[len(calls) - 1]
+
+    host = VoiceWidgetHost(popen=fake_popen)
+    assert host.ensure_started()["running"] is True
+
+    procs[0].returncode = 0
+    reopened = host.reopen()
+    assert reopened["running"] is True
+    assert reopened["pid"] == 5678
+    assert len(calls) == 2
+
+
+def test_middleware_reopens_widget_only_for_voice_auto_start():
+    class Host:
+        def __init__(self) -> None:
+            self.ensured = 0
+            self.reopened = 0
+
+        def ensure_started(self) -> None:
+            self.ensured += 1
+
+        def reopen(self) -> None:
+            self.reopened += 1
+
+    class Ctx:
+        def __init__(self, name: str) -> None:
+            self.method = "tools/call"
+            self.params = {"name": name}
+
+    async def call_next(ctx):
+        return ctx.method
+
+    host = Host()
+    middleware = widget_activity_middleware(host)
+    asyncio.run(middleware(Ctx("voice_auto_status"), call_next))
+    asyncio.run(middleware(Ctx("voice_speak"), call_next))
+    assert host.ensured == 2
+    assert host.reopened == 0
+    asyncio.run(middleware(Ctx("voice_auto_start"), call_next))
+    assert host.ensured == 2
+    assert host.reopened == 1
