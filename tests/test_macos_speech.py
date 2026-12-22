@@ -142,3 +142,27 @@ def test_warm_up_does_not_block_and_runs_in_background(monkeypatch):
         import time
         time.sleep(0.01)
     assert calls == [["authorize"]]
+
+
+def test_native_build_command_compiles_and_reports_status(monkeypatch, capsys):
+    from computer_use.voice import __main__ as voice_cli
+
+    compiled = Path("/tmp/helper/computer-use-speech-helper.app")
+    monkeypatch.setattr(macos_speech, "ensure_helper", lambda: compiled)
+    monkeypatch.setattr(
+        macos_speech, "native_status",
+        lambda language="": {
+            "available": True,
+            "authorization": "authorized",
+            "helper": str(compiled),
+            "locale": "zh-CN",
+            "language_supported": True,
+        },
+    )
+    code = voice_cli.main(["native-build", "--language", "zh"])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert out["ok"] is True
+    assert out["helper"] == str(compiled)
+    assert out["authorization"] == "authorized"
+    assert out["language_supported"] is True

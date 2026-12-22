@@ -128,7 +128,17 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 | `COMPUTER_USE_STT_LANGUAGE` | 空（自动） | `zh` / `en` 等 |
 | `COMPUTER_USE_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名 |
 
-macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。首次使用会编译并缓存独立 helper 到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`computer-use-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
+macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。源码（`macos_speech_helper.m` 与 `macos_speech_info.plist`）随 Python 包分发，首次使用会编译并缓存独立 helper 到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`computer-use-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
+
+换机器安装后，可以不等第一句话自动触发，直接预编译并确认授权：
+
+```bash
+xcode-select -p                              # 确认有 Command Line Tools
+xcode-select --install                       # 没有时安装（弹系统安装器）
+computer-use-voice native-build --language zh # 编译 helper，输出路径、授权与语言支持
+```
+
+`native-build` 输出 `ok: true` 后即可使用原生识别；`authorization` 为 `not_determined` 时首次转写会弹出授权框，为 `denied` 时到 系统设置 → 隐私与安全性 → 语音识别 允许 `computer-use-speech-helper`。编译失败时 `stt` 会自动回退到 `api`，也可以把 `COMPUTER_USE_STT_PROVIDER` 显式设为 `api`。
 
 本地 whisper.cpp 示例（需自备编译好的二进制与模型）：
 

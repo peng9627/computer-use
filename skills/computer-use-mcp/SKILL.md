@@ -36,6 +36,27 @@ metadata:
 - `voice_auto_start` 返回 `ok: false` 时把 `message` / `hint` 告诉用户：`THREAD_NOT_FOUND`
   表示找不到当前 Codex 会话，`CODEX_CLI_NOT_FOUND` 表示本机没有可用的 `codex` 命令。
 
+## macOS 原生语音识别：换机器先编译辅助程序
+
+macOS 上语音转写默认走系统 `Speech.framework`（`COMPUTER_USE_STT_PROVIDER = "auto"`）。
+它由一个独立的 Objective-C 辅助程序完成，源码随插件包分发，第一次使用时自动编译到
+`~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`。新机器首次
+使用语音前，先确认编译和授权就绪，避免用户第一句话说完才发现缺工具链：
+
+1. 确认有 `clang`（Xcode Command Line Tools）：`xcode-select -p`。没有就告诉用户执行
+   `xcode-select --install`，装完再继续。
+2. 预编译并查看授权：`computer-use-voice native-build --language zh`（等价于
+   `python -m computer_use.voice native-build --language zh`）。返回 `ok: true` 且
+   `authorization: authorized` 表示已就绪；`not_determined` 表示首次转写时还会弹一次系统
+   授权框；`denied` 让用户到 系统设置 → 隐私与安全性 → 语音识别 里允许
+   `computer-use-speech-helper`。
+3. 编译或授权失败不要卡住：把 `COMPUTER_USE_STT_PROVIDER` 改成 `api` 即可走
+   OpenAI 兼容转写接口；原生识别失败本身也会自动回退到 `api`。Windows 不编译 helper，
+   只用 `api`。
+
+`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态和语言支持，
+排查时先看这一项。
+
 ## 快 → 慢的选择顺序
 
 1. `permissions` —— 本轮第一次操作前确认辅助功能 / 屏幕录制权限（`ok: true`）。

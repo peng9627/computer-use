@@ -5,6 +5,7 @@
 * ``listen``（默认）—— 从麦克风或 ``--file x.wav`` 录一句 → 转写 →
   本地快命令；``--agent`` 时未命中交给 OpenAI 兼容模型继续做。
 * ``check``    —— 打印麦克风 / 转写 / 模型配置是否就绪（绝不显示密钥）。
+* ``native-build`` —— 编译 macOS Speech 辅助程序并报告授权状态。
 * ``devices``  —— 列出输入设备。
 * ``widget``   —— 打开置顶悬浮按钮，手动开始 / 暂停连续语音输入。
 * ``auto``     —— 后台连续监听：每句话转写后经 ``codex queue`` 送进当前会话。
@@ -84,6 +85,17 @@ def command_devices() -> dict[str, Any]:
     except MicError as e:
         return {"sounddevice": True, "devices": [], "error": str(e), "hint": e.hint}
     return {"sounddevice": True, "devices": devices}
+
+
+def command_native_build(language: str | None = None) -> dict[str, Any]:
+    """编译 macOS Speech 辅助程序并返回路径与授权状态。"""
+    from . import macos_speech
+
+    app = macos_speech.ensure_helper()
+    info = macos_speech.native_status(language or "")
+    info["helper"] = str(app)
+    info["ok"] = True
+    return info
 
 
 def command_listen(args: argparse.Namespace) -> dict[str, Any]:
@@ -223,6 +235,10 @@ def _build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--max-rounds", type=int, default=12, help="--agent 的模型轮数上限")
 
     sub.add_parser("check", help="打印麦克风 / 转写 / 模型配置是否就绪")
+    native_build = sub.add_parser(
+        "native-build", help="编译 macOS Speech 辅助程序并报告授权状态"
+    )
+    native_build.add_argument("--language", help="检查支持的语言，如 zh / en")
     sub.add_parser("devices", help="列出输入设备")
 
     widget = sub.add_parser("widget", help="打开悬浮按钮：手动开始 / 暂停连续语音输入")
@@ -262,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             out = command_check()
+        elif args.command == "native-build":
+            out = command_native_build(args.language)
         elif args.command == "devices":
             out = command_devices()
         elif args.command == "widget":

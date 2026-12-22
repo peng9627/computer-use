@@ -158,6 +158,14 @@ COMPUTER_USE_TTS_VOICE = ""
 
 macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `COMPUTER_USE_STT_BASE_URL` 配置的 OpenAI 兼容接口。`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 
+换机器或想提前确认时，可以直接预编译 helper 并查看授权，不用等第一句话触发：
+
+```bash
+computer-use-voice native-build --language zh
+```
+
+它把辅助程序编译到上述缓存目录并输出 `ok`、`helper`、`authorization`、`language_supported`；编译失败时按提示装好 Xcode Command Line Tools，或把 `COMPUTER_USE_STT_PROVIDER` 设为 `api` 走兼容接口。
+
 这份配置只负责 STT 与 TTS。模型推理使用宿主 agent 自己的模型：`voice_listen` 没命中快命令时返回 `transcript` 和 `needs_model: true`，由宿主继续规划，不需要给插件再配置一套 LLM。
 
 ### 独立命令行模型循环（可选）
