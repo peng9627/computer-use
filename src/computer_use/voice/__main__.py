@@ -6,6 +6,7 @@
   本地快命令；``--agent`` 时未命中交给 OpenAI 兼容模型继续做。
 * ``check``    —— 打印麦克风 / 转写 / 模型配置是否就绪（绝不显示密钥）。
 * ``devices``  —— 列出输入设备。
+* ``widget``   —— 打开置顶悬浮按钮，手动开始 / 暂停连续语音输入。
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import sys
 from typing import Any
 
+from ..plugin_config import ConfigError, describe_config
 from .capture import (
     MicError,
     list_input_devices,
@@ -24,7 +26,7 @@ from .capture import (
 )
 from .pipeline import VoiceSession, dispatch_transcript, listen_once
 from .stt import SttConfig, SttError, TranscriptionClient
-from .tts import speak
+from .tts import TtsConfig, speak
 
 _INSTALL_HINT = "pip install 'computer-use[voice]'（或 pip install sounddevice）"
 
@@ -43,10 +45,8 @@ def _parse_device(raw: str | None) -> int | str | None:
 
 
 def command_check() -> dict[str, Any]:
-    from ..agent.llm import LLMConfig
-
     stt = SttConfig.from_env()
-    llm = LLMConfig.from_env()
+    tts = TtsConfig.from_env()
     mic = sounddevice_available()
     return {
         "platform": sys.platform,
@@ -54,11 +54,13 @@ def command_check() -> dict[str, Any]:
             "sounddevice": mic,
             "hint": None if mic else _INSTALL_HINT,
         },
+        "config": describe_config(),
         "stt": stt.public_dict(),
-        "llm": llm.public_dict(),
+        "tts": tts.public_dict(),
         "usage": {
             "transcribe_file": "python -m computer_use.voice listen --file speech.wav",
             "voice_drive": "python -m computer_use.voice listen --execute",
+            "voice_widget": "computer-use-voice widget",
             "voice_agent": "python -m computer_use.voice listen --agent",
             "text_agent": "python -m computer_use.agent --text \"...\"",
         },
@@ -141,6 +143,26 @@ def command_listen(args: argparse.Namespace) -> dict[str, Any]:
         session.close()
 
 
+def command_widget(args: argparse.Namespace) -> dict[str, Any]:
+    from ..mcp_server import ComputerUse
+
+    try:
+        from .widget import FloatingVoiceWidget
+
+        app = FloatingVoiceWidget(
+            ComputerUse(), max_seconds=float(args.seconds),
+            language=args.language, execute=bool(args.execute),
+            managed=bool(getattr(args, "managed", False)),
+        )
+        app.run()
+    except Exception as e:  # noqa: BLE001 - CLI 统一返回可读错误
+        return {
+            "ok": False, "error": type(e).__name__, "message": str(e),
+            "hint": "需要带 Tk 的 Python（Windows 官方安装包默认包含；macOS 可装 python-tk）",
+        }
+    return {"ok": True, "widget": "closed"}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="computer-use-voice",
@@ -162,6 +184,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("check", help="打印麦克风 / 转写 / 模型配置是否就绪")
     sub.add_parser("devices", help="列出输入设备")
+
+    widget = sub.add_parser("widget", help="打开悬浮按钮：手动开始 / 暂停连续语音输入")
+    widget.add_argument("--seconds", type=float, default=15.0, help="单句最长监听秒数（默认 15）")
+    widget.add_argument("--language", help="转写语言，如 zh / en")
+    widget.add_argument(
+        "--execute", action="store_true",
+        help="命中本地快命令时执行（默认只转写并复制到剪贴板）",
+    )
+    widget.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -177,9 +208,11 @@ def main(argv: list[str] | None = None) -> int:
             out = command_check()
         elif args.command == "devices":
             out = command_devices()
+        elif args.command == "widget":
+            out = command_widget(args)
         else:
             out = command_listen(args)
-    except (MicError, SttError) as e:
+    except (MicError, SttError, ConfigError) as e:
         out = {
             "ok": False, "error": type(e).__name__, "message": str(e),
             "hint": getattr(e, "hint", None),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import struct
 import sys
+import threading
 import types
 
 from computer_use.voice import capture
@@ -130,3 +131,35 @@ def test_record_utterance_stops_when_room_stays_silent(monkeypatch):
     assert pcm == b"" and reason == "no_speech"
     assert created[0].closed is True
     assert created[0].reads == 3
+
+
+def test_record_utterance_stop_event_cancels_immediately(monkeypatch):
+    created = []
+    stop_event = threading.Event()
+
+    class FakeStream:
+        def __init__(self, **_kwargs):
+            self.closed = False
+            self.reads = 0
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.closed = True
+            return False
+
+        def read(self, frames):
+            self.reads += 1
+            stop_event.set()
+            return b"\x00\x00" * frames, False
+
+    fake_sounddevice = types.SimpleNamespace(RawInputStream=FakeStream)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sounddevice)
+
+    pcm, reason = capture.record_utterance(EndpointDetector(max_ms=60), stop_event=stop_event)
+
+    assert pcm == b"" and reason == "cancelled"
+    assert created[0].closed is True
+    assert created[0].reads == 1

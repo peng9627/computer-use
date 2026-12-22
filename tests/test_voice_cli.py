@@ -24,14 +24,16 @@ def fake_wav(tmp_path):
 
 
 def test_check_reports_components_without_leaking_keys(monkeypatch, capsys):
-    monkeypatch.setenv("COMPUTER_USE_LLM_API_KEY", "sk-super-secret-123")
     monkeypatch.setenv("COMPUTER_USE_STT_API_KEY", "stt-secret-456")
+    monkeypatch.setenv("COMPUTER_USE_TTS_VOICE", "Tingting")
     code, out = _run(capsys, ["check"])
     assert code == 0
-    assert {"stt", "llm", "microphone"} <= set(out)
+    assert {"config", "stt", "tts", "microphone"} <= set(out)
+    assert "llm" not in out
     blob = json.dumps(out)
-    assert "sk-super-secret-123" not in blob and "stt-secret-456" not in blob
-    assert out["llm"]["api_key_set"] is True and out["stt"]["api_key_set"] is True
+    assert "stt-secret-456" not in blob
+    assert out["stt"]["api_key_set"] is True
+    assert out["tts"]["voice"] == "Tingting"
 
 
 def test_devices_without_sounddevice(monkeypatch, capsys):
@@ -129,3 +131,43 @@ def test_listen_file_agent_without_llm_config_reports_error(monkeypatch, capsys,
 def test_missing_wav_is_reported_as_json(capsys, tmp_path):
     code, out = _run(capsys, ["listen", "--file", str(tmp_path / "missing.wav")])
     assert code == 1 and out["ok"] is False and out["error"] == "MicError"
+
+
+def test_widget_command_defaults_to_clipboard_only(monkeypatch, capsys):
+    from computer_use.voice import widget as widget_mod
+
+    seen = {}
+
+    class FakeWidget:
+        def __init__(self, cu, **kwargs):
+            seen.update(kwargs)
+
+        def run(self):
+            seen["ran"] = True
+
+    monkeypatch.setattr(widget_mod, "FloatingVoiceWidget", FakeWidget)
+    code, out = _run(capsys, ["widget", "--language", "zh"])
+    assert code == 0 and out == {"ok": True, "widget": "closed"}
+    assert seen["language"] == "zh"
+    assert seen["execute"] is False
+    assert seen["managed"] is False
+    assert seen["ran"] is True
+
+
+def test_widget_command_can_be_managed_by_mcp(monkeypatch, capsys):
+    from computer_use.voice import widget as widget_mod
+
+    seen = {}
+
+    class FakeWidget:
+        def __init__(self, cu, **kwargs):
+            seen.update(kwargs)
+
+        def run(self):
+            seen["ran"] = True
+
+    monkeypatch.setattr(widget_mod, "FloatingVoiceWidget", FakeWidget)
+    code, out = _run(capsys, ["widget", "--managed"])
+    assert code == 0 and out["ok"] is True
+    assert seen["managed"] is True
+    assert seen["ran"] is True

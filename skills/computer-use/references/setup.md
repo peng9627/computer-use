@@ -56,10 +56,16 @@ codex mcp add computer-use -- computer-use
   /plugin install computer-use@computer-use-local
   ```
 
-## 4. 任意 OpenAI 兼容模型（不需要 ChatGPT 账号）
+## 4. 模型与语音配置的边界
 
-`computer-use-agent` 与 `voice_listen --agent` 用 `POST {BASE_URL}/chat/completions` + function calling；
-任何兼容服务都行，密钥只从环境变量读：
+在宿主 agent 中安装并使用本技能时，任务规划直接使用宿主自己的模型。插件不要求 ChatGPT
+账号，也不需要再配置一套 LLM：`voice_listen` 未命中快命令时只返回 `transcript` 与
+`needs_model: true`，由宿主继续规划。`computer-use-mcp.conf` 只保存 STT 与 TTS 设置，
+不要写 `COMPUTER_USE_LLM_*`。
+
+只有直接在终端使用可选的 `computer-use-agent` 或 `computer-use-voice listen --agent` 时，
+才需要自备 OpenAI 兼容模型（`POST {BASE_URL}/chat/completions` + function calling）。这些
+终端循环只读各自进程的环境变量，不读取插件配置文件：
 
 ```bash
 export COMPUTER_USE_LLM_BASE_URL="https://api.deepseek.com/v1"    # 带 /v1，末尾无 /chat/completions
@@ -81,23 +87,44 @@ export COMPUTER_USE_LLM_API_KEY="sk-..."
 本地地址（localhost / 127.0.0.1 / ::1）不填 key 也行。没设 `COMPUTER_USE_LLM_API_KEY` 时会回退用
 `OPENAI_API_KEY`。服务必须支持 function calling（tools），否则 `chat` 会返回 HTTP 400 并提示换模型。
 
-检查配置（不会显示密钥）：
+可选终端模型循环的配置检查（不会显示密钥）：
 
 ```bash
 computer-use-agent --check
-computer-use-voice check
 ```
 
-## 5. 语音转写与朗读
+## 5. 语音转写与朗读（插件独立配置）
 
-转写接口也是 OpenAI 兼容的 `POST {STT_BASE_URL}/audio/transcriptions`：
+STT/TTS 配置放在用户目录的 `computer-use-mcp.conf`，因此 Codex、Claude Code、Cursor 或其他
+agent 可以共用同一份设置。默认位置：
 
-| 变量 | 默认 | 说明 |
+- macOS / Linux：`~/.config/computer-use/computer-use-mcp.conf`（Linux 遵循 `XDG_CONFIG_HOME`）
+- Windows：`%APPDATA%\computer-use\computer-use-mcp.conf`
+- 其他位置：用 `COMPUTER_USE_CONFIG=/绝对路径/your.conf` 指定
+
+文件扩展名是 `.conf`，内容使用 TOML 顶层键值语法；字符串要加引号：
+
+```toml
+COMPUTER_USE_STT_BASE_URL = "http://127.0.0.1:8178/v1"
+COMPUTER_USE_STT_MODEL = "whisper-1"
+COMPUTER_USE_STT_LANGUAGE = "zh"
+COMPUTER_USE_STT_API_KEY = ""
+
+COMPUTER_USE_TTS_VOICE = ""
+```
+
+优先级是：命令行/调用参数 → 同名环境变量 → 配置文件 → 默认值。macOS / Linux 若在文件里写
+API Key，建议执行 `chmod 600` 只允许当前用户读取。
+
+转写接口是 OpenAI 兼容的 `POST {STT_BASE_URL}/audio/transcriptions`：
+
+| 配置项（也可作为环境变量） | 默认 | 说明 |
 |---|---|---|
 | `COMPUTER_USE_STT_BASE_URL` | `http://127.0.0.1:8178/v1` | opensky 同款本地 whisper.cpp server 端口 |
 | `COMPUTER_USE_STT_API_KEY` | 空 | 本地不需要；云端或第三方转写接口按需填 |
 | `COMPUTER_USE_STT_MODEL` | `whisper-1` | 服务端模型名 |
 | `COMPUTER_USE_STT_LANGUAGE` | 空（自动） | `zh` / `en` 等 |
+| `COMPUTER_USE_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名 |
 
 本地 whisper.cpp 示例（需自备编译好的二进制与模型）：
 
@@ -108,13 +135,26 @@ whisper-server -m ggml-small.bin --port 8178 --host 127.0.0.1
 语音命令：
 
 ```bash
-computer-use-voice check                          # 麦克风 / 转写 / 模型是否就绪
+computer-use-voice check                          # 显示配置路径、麦克风、STT/TTS 是否就绪（不显示密钥）
 computer-use-voice devices                        # 列出输入设备
 computer-use-voice listen --execute               # 录一句 → 快命令命中就执行
 computer-use-voice listen --agent                 # 未命中交给任意 OpenAI 兼容模型继续
 computer-use-voice listen --file speech.wav       # 离线 WAV 转写（16k 单声道 16-bit 最稳）
 computer-use-voice listen --execute --speak       # 用系统 TTS 念出结果（macOS say / Windows SAPI）
+computer-use-voice widget                         # 桌面悬浮按钮：手动开始/暂停，默认识别后复制到剪贴板
+computer-use-voice widget --execute               # 悬浮按钮命中本地快命令时直接执行
 ```
+
+悬浮按钮需要带 Tk 的 Python（Windows 官方安装包默认包含；macOS 可另装 `python-tk`）。在 MCP 会话里首次
+调用 computer-use 工具时，悬浮窗会自动出现，MCP 服务退出时自动关闭；上面的 `computer-use-voice widget`
+只用于脱离 MCP 的手动启动。点击「开始监听」后会持续监听并自动识别每一句，点击「暂停监听」立即关闭麦克风。
+运行期间静音只有本地端点检测，不请求 STT；暂停后不再请求 STT。按钮本身不调用 LLM，未命中本地快命令的
+转写会显示并复制到剪贴板。
+
+如果要在同一个 agent 会话里持续接收语音，用户明确要求连续语音监听后，agent 可以循环调用
+`voice_next(wait_seconds=60)`；每次返回的 `transcript` 是悬浮窗收到的一句语音，由宿主 agent 自己的模型
+继续处理。它是工具结果，不会在聊天界面里伪造一条用户消息。没有语音时最多等待指定秒数，空闲等待不调用
+STT 或 LLM。若宿主已暴露 MCP，也可以直接调用 `voice_speak(text=...)` 用同一份 TTS 配置朗读回答。
 
 ## 6. 系统权限
 

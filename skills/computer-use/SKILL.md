@@ -53,8 +53,17 @@ metadata:
 - **语音输入**：`voice_listen(execute=true)` —— 录音 → 转写 → `quick`。返回 `matched: true` 表示已执行；
   返回 `needs_model: true` 表示这句话不是快命令，**由你**照常规划（不要再调 `voice_listen`）。
   只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。
-- **没有 MCP 工具时**：宿主未配置 MCP 的话，用 shell 调 `computer-use-agent --text "..."`
-  （需要已安装）。同一个技能因此在没有 MCP 客户端的 agent 里也能工作。
+- **语音输出**：用户要求把回答读出来时，先形成最终文本，再调用 `voice_speak(text="...")`。它只调用
+  本机系统 TTS，不调用 LLM；长回答先提炼成简短口头版本。
+- **悬浮语音按钮**：使用本技能调用任意 computer-use MCP 工具时，悬浮窗会在当前 MCP 会话中自动出现，
+  MCP 服务退出时自动关闭；不要另行启动 `computer-use-voice widget`，也不要替用户点击开始或暂停。
+  默认只转写并把结果复制到剪贴板；手动 `--execute` 入口才会执行命中的本地快命令。
+- **连续语音模式**：只有用户明确说“开始连续语音监听”时才进入。先让用户点击悬浮窗的「开始监听」，
+  然后在同一轮里反复调用 `voice_next(wait_seconds=60)`。每收到一条 `transcript`，就把它当作这位用户
+  刚刚说的话继续规划、执行并回答，然后再次调用 `voice_next`。收到 `PAUSED` / `NOT_LISTENING`，
+  或用户说出“停止监听 / 退出语音”时结束循环。空闲等待期间不会调用 STT 或 LLM。
+- **没有 MCP 工具时**：说明宿主还没有暴露 `computer-use-mcp` MCP，先让用户在该 agent 里注册
+  MCP。规划使用宿主自己的模型；不要把转写文本交给另一个会自建模型循环的 CLI 来代替宿主。
 
 ## 安全红线
 
@@ -76,5 +85,5 @@ metadata:
 | `WINDOW_NOT_FOUND` | 窗口已关或最小化 | 重新 `list_windows` |
 | `PLATFORM_UNSUPPORTED` | 本机 / 本通道没有这项能力 | 换通道（语义 → 坐标 → 视觉 / CDP） |
 
-参数与返回值细节见 [references/tools.md](references/tools.md)；安装、第三方模型与语音配置见
+参数与返回值细节见 [references/tools.md](references/tools.md)；安装、语音配置与可选终端模型循环见
 [references/setup.md](references/setup.md)。

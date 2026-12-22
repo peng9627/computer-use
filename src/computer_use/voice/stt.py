@@ -1,6 +1,7 @@
 """语音转写客户端：默认本地 whisper.cpp，也支持任意 OpenAI 兼容转写接口。
 
-只用标准库（urllib），不新增依赖。配置全部来自环境变量，也可以是构造参数：
+只用标准库（urllib），不新增依赖。配置来自用户目录中的
+``computer-use-mcp.conf``，同名环境变量可以覆盖文件，也可以是构造参数：
 
 * ``COMPUTER_USE_STT_BASE_URL`` —— 默认 ``http://127.0.0.1:8178/v1``（opensky 用的
   whisper.cpp server 端口；freefall 也讲同一套 ``/v1/audio/transcriptions`` 协议）
@@ -12,13 +13,14 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import struct
 import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
+
+from ..plugin_config import load_config
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8178/v1"
 
@@ -60,10 +62,12 @@ class SttConfig:
         language: str | None = None,
         timeout_s: float | None = None,
     ) -> "SttConfig":
+        settings = load_config()
+
         def pick(value: str | None, env: str, default: str) -> str:
             if value is not None:
                 return value
-            return os.environ.get(env, default)
+            return settings.get(env, default)
 
         return cls(
             base_url=pick(base_url, "COMPUTER_USE_STT_BASE_URL", DEFAULT_BASE_URL).strip()

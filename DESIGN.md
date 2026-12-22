@@ -999,6 +999,10 @@ computer-use/
 替代手段：要改行为就改代码并在测试里留下依据。真正需要用户自定义的只有危险词清单，
 那已经有 `policy` 文件了。
 
+后续补充了范围更窄的 `computer-use-mcp.conf`：它只管理跨客户端共用的 STT/TTS
+设置，避免把语音服务地址与密钥绑在 Codex 的配置里；采集、安全和执行常量仍不做
+统一配置。它不是这里否决的「所有行为都能改」的配置文件。
+
 ### 曾经的第六项：UIA `ScrollPattern`（已补齐）
 
 原记录是「不做」：Windows 上的滚动只能靠鼠标注入，而注入要求前台，补上 `ScrollPattern`
@@ -1046,13 +1050,13 @@ computer-use/
 
 `VoiceSession` 在收到 `pause` 时把当前 PCM 交给单线程后台任务提前转写。最终音频若与那次停顿长度完全一致，直接取结果；如果用户又说了话（长度变化），或提前转写失败，就对完整音频重转。长度比较是廉价的保守条件，不需要比较音频哈希，也不会错用不完整文本去执行。
 
-转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`COMPUTER_USE_STT_*` 可改到任意兼容服务。`SttConfig.public_dict()` 只暴露是否设置了 key。麦克风采集用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 在 macOS 调 `say`、Windows 调 `System.Speech`，文本经环境变量传给 PowerShell，避免命令行转义注入。
+转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`computer-use-mcp.conf` 可改到任意兼容服务。macOS/Linux 的默认位置是 `~/.config/computer-use/computer-use-mcp.conf`（Linux 遵循 `XDG_CONFIG_HOME`），Windows 位于 `%APPDATA%\computer-use\computer-use-mcp.conf`，`COMPUTER_USE_CONFIG` 可覆盖路径。文件用 TOML 顶层键值语法，只接受 `COMPUTER_USE_STT_*` 与 `COMPUTER_USE_TTS_VOICE`；解析失败时报告路径和位置，不回显可能包含密钥的内容。优先级为显式参数 → 同名环境变量 → 配置文件 → 默认值。`SttConfig.public_dict()` 只暴露是否设置了 key，`describe_config()` 只返回路径和存在状态。麦克风采集用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 在 macOS 调 `say`、Windows 调 `System.Speech`；`COMPUTER_USE_TTS_VOICE` 留空时用系统默认音色，Windows 音色名经环境变量传给 PowerShell，避免命令行转义注入。
 
 `voice_listen` 只做录音、转写和 `quick`。命中就按快命令执行；未命中设置 `needs_model=true` 返回文本，让当前宿主 agent 用自己的模型规划。`execute=false` 仅转写，不触碰桌面。`MicError` 映射为 `PLATFORM_UNSUPPORTED`，`SttError` 映射为 `INTERNAL`，两者保留可执行的 `hint`。`computer-use-voice` 是同一链路的 CLI，并可用 `--agent` 接上下一节的模型循环。
 
 ### 16.4 OpenAI 兼容模型循环
 
-`OpenAICompatibleClient` 只发送 `POST {base_url}/chat/completions`。请求体仅含 `model`、`messages`、可选 `tools` / `tool_choice=auto` 与 `temperature`，不附加某家专属字段；有 key 时加 Bearer 头，本地地址允许无 key。`LLMConfig.from_env` 读取 `COMPUTER_USE_LLM_*`，API key 可从 `OPENAI_API_KEY` 回退。这里用的是 API Key，不涉及 ChatGPT 账号登录或 OAuth 会话；401/403 的提示也直接指向 API Key。
+宿主 agent 中运行时，规划与推理使用宿主自己的模型：`voice_listen` 未命中快命令时返回 `transcript` 与 `needs_model`，不加载本项目的 LLM 客户端。`OpenAICompatibleClient` 只服务于可选的终端 `computer-use-agent` / `voice listen --agent` 路径，发送 `POST {base_url}/chat/completions`。请求体仅含 `model`、`messages`、可选 `tools` / `tool_choice=auto` 与 `temperature`，不附加某家专属字段；有 key 时加 Bearer 头，本地地址允许无 key。`LLMConfig.from_env` 读取 `COMPUTER_USE_LLM_*`，API key 可从 `OPENAI_API_KEY` 回退；它不读取 `computer-use-mcp.conf`，插件配置也拒绝 `COMPUTER_USE_LLM_*` 键。这里用的是 API Key，不涉及 ChatGPT 账号登录或 OAuth 会话；401/403 的提示也直接指向 API Key。
 
 `Agent.run(text)` 先尝试一次 `quick`。命中或安全层拒绝都立即结束，不再请求模型；只有未命中（或没有前台窗口导致 `WINDOW_NOT_FOUND`）才进入模型循环。循环给模型六个工具：`list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`wait_change`。工具名、参数都过白名单；`allow_risky` 不在白名单且永远不会传给执行层，模型传了返回 `ARGUMENT_NOT_ALLOWED`。这是“模型可决定做什么、不能替用户放行危险动作”的边界。
 
@@ -1062,15 +1066,15 @@ computer-use/
 
 技能遵循 Agent Skills 的目录约定：`skills/computer-use/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
 
-技能既驱动 MCP，也给自己留了无 MCP 的执行路径：直接运行 `computer-use-agent --text`。所以“任意 agent 安装技能”不要求它必须支持 MCP；只要它能读技能并在 shell 调 CLI，就有完整模型循环。支持 MCP 的宿主则额外得到结构化工具与更低的单步延迟。
+技能通过 MCP 驱动桌面操作，规划交给宿主 agent 自己的模型。无 MCP 的宿主应先注册 MCP；`computer-use-agent --text` 只保留为独立的终端入口，不作为技能绕过宿主模型的回退路径。这样模型凭据与对话上下文都留在宿主里，插件只负责语音、桌面工具和安全执行。
 
 Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 启动 `computer-use`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
 
-插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `computer-use*` 命令进入宿主可见的 `PATH`；模型与转写凭据留在环境变量里。
+插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `computer-use*` 命令进入宿主可见的 `PATH`；模型由宿主 agent 自己管理，STT/TTS 设置放在用户级 `computer-use-mcp.conf` 或同名环境变量中。
 
 ### 16.6 验证边界
 
-本轮新增测试覆盖：整句语法与未命中无副作用、批量停止与快照、端点状态机与噪声逃逸、提前转写复用/重试、`voice_listen` 的错误映射、模型循环的短路/白名单/轮数/截断、配置与错误提示、技能安装与清单结构。`test_http_end_to_end.py` 起真实 `ThreadingHTTPServer` 环回服务，不 monkeypatch `urlopen`，验证了转写 multipart WAV、模型 JSON + Bearer 鉴权、工具调用响应和真实 HTTP 401 的映射。
+本轮新增测试覆盖：整句语法与未命中无副作用、批量停止与快照、端点状态机与噪声逃逸、提前转写复用/重试、`voice_listen` 的错误映射、模型循环的短路/白名单/轮数/截断、插件配置路径与优先级、错误脱敏、TTS 音色接线、配置与错误提示、技能安装与清单结构。`test_http_end_to_end.py` 起真实 `ThreadingHTTPServer` 环回服务，不 monkeypatch `urlopen`，验证了转写 multipart WAV、模型 JSON + Bearer 鉴权、工具调用响应和真实 HTTP 401 的映射。
 
 当前验证仍止于本机 macOS 与模拟依赖：已安装 `sounddevice 0.5.6` 并识别到内建麦克风，但没有用真实麦克风完成录音验收；Windows 的采集、TTS 与该轮回归未在 Windows 真机执行；没有向任何真实第三方模型或转写服务发请求；没有安装 `claude` CLI，未运行官方插件校验；也没有覆盖真实 GUI 的语音操作或可报告的延迟基准。单测证明协议与路由成立，不替代这些目标机验收。
 

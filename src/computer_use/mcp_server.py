@@ -131,6 +131,9 @@ class ComputerUse:
         #: 语音/文本快命令上一次成功的滚动（monotonic 时间, "down:3" 形式），
         #: 供「再来一次 / 多一点」在 15 秒内复用。
         self._last_quick_scroll: tuple[float, str] | None = None
+        #: 悬浮语音窗事件队列的读取位置；每个 MCP server 各自维护游标。
+        self._voice_inbox_session: str | None = None
+        self._voice_inbox_cursor = 0
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
@@ -1153,16 +1156,18 @@ class ComputerUse:
         from .voice.capture import MicError
         from .voice.pipeline import VoiceSession, listen_once
         from .voice.stt import SttConfig, SttError, TranscriptionClient
+        from .plugin_config import ConfigError
 
         try:
             seconds = float(max_seconds)
         except (TypeError, ValueError):
             seconds = 15.0
         seconds = max(1.0, min(seconds, 60.0))
-        session = VoiceSession(
-            TranscriptionClient(SttConfig.from_env(language=language)), language=language
-        )
+        session: VoiceSession | None = None
         try:
+            session = VoiceSession(
+                TranscriptionClient(SttConfig.from_env(language=language)), language=language
+            )
             return listen_once(
                 self, session=session, max_seconds=seconds,
                 execute=execute, allow_risky=allow_risky,
@@ -1177,8 +1182,127 @@ class ComputerUse:
                 ErrorCode.INTERNAL, str(e),
                 e.hint or "检查 COMPUTER_USE_STT_BASE_URL 与 COMPUTER_USE_STT_API_KEY",
             ) from e
+        except ConfigError as e:
+            raise ComputerUseError(
+                ErrorCode.INTERNAL, str(e),
+                e.hint or "检查 computer-use-mcp.conf 的 STT/TTS 配置",
+            ) from e
         finally:
-            session.close()
+            if session is not None:
+                session.close()
+
+    def voice_speak(self, text: str) -> dict[str, Any]:
+        """用本机系统 TTS 朗读文本；失败时映射成统一的 ComputerUseError。"""
+        from .plugin_config import ConfigError
+        from .voice.tts import TtsConfig, speak
+
+        content = str(text or "").strip()
+        if not content:
+            raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "朗读文本不能为空")
+        try:
+            config = TtsConfig.from_env()
+        except ConfigError as e:
+            raise ComputerUseError(
+                ErrorCode.INTERNAL, str(e),
+                e.hint or "检查 computer-use-mcp.conf 的 TTS 配置",
+            ) from e
+        if not speak(content, voice=config.voice):
+            raise ComputerUseError(
+                ErrorCode.PLATFORM_UNSUPPORTED,
+                "本地 TTS 朗读失败",
+                "确认系统具备 say（macOS）或 System.Speech（Windows），"
+                "并检查 COMPUTER_USE_TTS_VOICE",
+            )
+        return {
+            "ok": True,
+            "spoken": True,
+            "tts": config.public_dict(),
+            "chars": len(content),
+        }
+
+    def voice_next(self, wait_seconds: float = 30.0) -> dict[str, Any]:
+        """等待悬浮语音窗的下一条转写，让同一 agent 会话持续接收语音。
+
+        队列只在本机；没有语音时最多等待 ``wait_seconds`` 秒（上限 60），
+        期间不调用 STT 或 LLM。悬浮窗暂停 / 未启动时返回可读错误。
+        """
+        from .voice.inbox import read_events
+
+        try:
+            wait = float(wait_seconds)
+        except (TypeError, ValueError):
+            wait = 30.0
+        wait = max(0.0, min(wait, 60.0))
+        deadline = time.monotonic() + wait
+
+        while True:
+            events = read_events()
+            latest_index: int | None = None
+            session_id: str | None = None
+            for index, event in enumerate(events):
+                if event.get("type") == "session_start" and event.get("session"):
+                    latest_index = index
+                    session_id = str(event["session"])
+
+            if latest_index is None or session_id is None:
+                if time.monotonic() >= deadline:
+                    return {
+                        "ok": False, "error": "NOT_LISTENING", "listening": False,
+                        "hint": "在悬浮窗点击“开始监听”后再调用 voice_next",
+                    }
+                time.sleep(0.15)
+                continue
+
+            if self._voice_inbox_session != session_id:
+                self._voice_inbox_session = session_id
+                self._voice_inbox_cursor = latest_index + 1
+            if (
+                self._voice_inbox_cursor > len(events)
+                or self._voice_inbox_cursor <= latest_index
+            ):
+                self._voice_inbox_cursor = latest_index + 1
+
+            while self._voice_inbox_cursor < len(events):
+                event = events[self._voice_inbox_cursor]
+                self._voice_inbox_cursor += 1
+                if event.get("session") != session_id:
+                    continue
+                kind = event.get("type")
+                if kind == "transcript":
+                    text = str(event.get("text") or "").strip()
+                    if not text:
+                        continue
+                    matched = bool(event.get("matched"))
+                    return {
+                        "ok": bool(event.get("ok", True)),
+                        "transcript": text,
+                        "matched": matched,
+                        "needs_model": not matched,
+                        "source": "widget",
+                        "session": session_id,
+                        "listening": True,
+                    }
+                if kind == "session_paused":
+                    return {
+                        "ok": False, "error": "PAUSED", "paused": True,
+                        "listening": False, "session": session_id,
+                        "hint": "悬浮窗已暂停监听；需要继续时重新点击开始监听",
+                    }
+
+            last = events[-1]
+            if last.get("type") == "session_paused" and last.get("session") == session_id:
+                return {
+                    "ok": False, "error": "PAUSED", "paused": True,
+                    "listening": False, "session": session_id,
+                    "hint": "悬浮窗已暂停监听；需要继续时重新点击开始监听",
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "ok": False, "error": "NO_SPEECH", "listening": True,
+                    "session": session_id,
+                    "hint": "暂时没有新的语音；继续监听请再次调用 voice_next",
+                }
+            time.sleep(0.15)
 
     def act(
         self,
@@ -1254,7 +1378,7 @@ class ComputerUse:
 # ---------------------------------------------------------------------------
 
 
-def build_server():  # pragma: no cover - 需要 mcp 依赖
+def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - 需要 mcp 依赖
     from mcp.server.mcpserver import MCPServer
     from mcp_types import ToolAnnotations
 
@@ -1281,6 +1405,14 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
         title=platform_title,
         instructions=platform_instructions,
     )
+    if enable_voice_widget:
+        import atexit
+
+        from .voice.widget_host import VoiceWidgetHost, widget_activity_middleware
+
+        widget_host = VoiceWidgetHost()
+        atexit.register(widget_host.stop)
+        app.middleware.append(widget_activity_middleware(widget_host))
     cu = ComputerUse()
 
     def wrap(fn):
@@ -1462,18 +1594,49 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
 
         流程：麦克风采集（可选依赖 sounddevice）→ 能量端点检测（静音自动收尾，
         最长 max_seconds 秒，上限 60）→ OpenAI 兼容转写接口（默认本地 whisper.cpp：
-        http://127.0.0.1:8178/v1；用 COMPUTER_USE_STT_BASE_URL / API_KEY / MODEL /
-        LANGUAGE 改）→ quick(text)。
+        http://127.0.0.1:8178/v1；用用户目录的 computer-use-mcp.conf 或
+        COMPUTER_USE_STT_BASE_URL / API_KEY / MODEL / LANGUAGE 改）→ quick(text)。
 
         返回：transcript、matched、ok、needs_model。matched=true 表示动作已走与 act
         完全相同的安全检查并执行；matched=false 且 needs_model=true 说明这句话不是
         本地快命令——由你（宿主模型）照常规划，不要再重复调用 voice_listen。
+        插件不读取也不要求额外的 LLM 配置。
 
         execute=false 时只转写、不执行任何动作。没有麦克风时可用 CLI 对 WAV 转写：
         python -m computer_use.voice listen --file speech.wav
         语音未命中常用短语时可传 language="zh" / "en" 提高识别率。
         """
         return wrap(cu.voice_listen)(max_seconds, language, execute, allow_risky)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False,
+        idempotent_hint=False, open_world_hint=True,
+    ))
+    def voice_next(wait_seconds: float = 30.0) -> dict:
+        """等待悬浮语音窗的下一条转写，用于同一 agent 会话的连续语音模式。
+
+        悬浮语音窗出现后由用户点击“开始监听”；本工具最多等待 wait_seconds 秒
+        （上限 60）读取下一条语音转写。返回 transcript 后，把它当作用户这一句的
+        语音指令处理；处理完再次调用 voice_next。返回 PAUSED 表示用户暂停了监听，
+        NOT_LISTENING 表示还没有点击开始，NO_SPEECH 表示本次等待超时。
+
+        MCP 不能向宿主聊天注入伪造的用户消息；语音会作为本次工具结果进入当前
+        会话，由宿主 agent 自己的模型继续处理。空闲等待期间不调用 STT，也不调用 LLM。
+        只有用户明确要求连续语音监听时才循环调用；收到“停止监听 / 退出语音”后停止。
+        """
+        return wrap(cu.voice_next)(wait_seconds)
+
+    @app.tool(annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False,
+        idempotent_hint=False, open_world_hint=False,
+    ))
+    def voice_speak(text: str) -> dict:
+        """用本机系统 TTS 朗读一段文字（macOS say / Windows System.Speech）。
+
+        音色来自用户级 computer-use-mcp.conf 的 COMPUTER_USE_TTS_VOICE；留空使用系统
+        默认音色。该工具只输出本机声音，不调用 LLM，也不操作其它应用。
+        """
+        return wrap(cu.voice_speak)(text)
 
     # 截图只读且幂等，但 open_world_hint 保持开启：截图只能反映调用那一刻的
     # 屏幕内容，两次调用的结果不一定相同（界面可能在变）。
@@ -1534,7 +1697,7 @@ def build_server():  # pragma: no cover - 需要 mcp 依赖
 
 
 def main() -> None:  # pragma: no cover
-    build_server().run()
+    build_server(enable_voice_widget=True).run()
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -8,12 +8,13 @@ from computer_use.mcp_server import ComputerUse
 from computer_use.types import ComputerUseError, ErrorCode
 from computer_use.voice import capture as voice_capture
 from computer_use.voice import stt as voice_stt
+from computer_use.voice import tts as voice_tts
 
 
 def _patch_mic(monkeypatch, pcm: bytes = b"\x01\x00" * 1600):
     seen = {}
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None):
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None, **_kwargs):
         seen["device"] = device
         return pcm, "silence"
 
@@ -98,3 +99,57 @@ def test_voice_listen_silence_returns_no_speech(monkeypatch):
     _patch_mic(monkeypatch, pcm=b"")
     out = cu.voice_listen()
     assert out["ok"] is False and out["error"] == "NO_SPEECH"
+
+
+def test_voice_listen_bad_plugin_config_is_a_structured_mcp_error(monkeypatch, tmp_path):
+    path = tmp_path / "computer-use-mcp.conf"
+    path.write_text("not valid toml ===", encoding="utf-8")
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+
+    with pytest.raises(ComputerUseError) as exc_info:
+        ComputerUse().voice_listen()
+    assert exc_info.value.code is ErrorCode.INTERNAL
+    assert str(path) in exc_info.value.message
+    assert "语法" in (exc_info.value.hint or "")
+
+
+def test_voice_speak_uses_tts_config(monkeypatch, tmp_path):
+    path = tmp_path / "computer-use-mcp.conf"
+    path.write_text('COMPUTER_USE_TTS_VOICE = "Tingting"\n', encoding="utf-8")
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    seen = {}
+
+    def fake_speak(text, *, voice=None):
+        seen["text"] = text
+        seen["voice"] = voice
+        return True
+
+    monkeypatch.setattr(voice_tts, "speak", fake_speak)
+    out = ComputerUse().voice_speak("  你好，世界  ")
+    assert out["ok"] is True and out["spoken"] is True
+    assert out["tts"]["voice"] == "Tingting"
+    assert seen == {"text": "你好，世界", "voice": "Tingting"}
+
+
+def test_voice_speak_rejects_empty_text():
+    with pytest.raises(ComputerUseError) as exc_info:
+        ComputerUse().voice_speak("   ")
+    assert exc_info.value.code is ErrorCode.ACTION_UNSUPPORTED
+
+
+def test_voice_speak_failure_has_actionable_hint(monkeypatch):
+    monkeypatch.setattr(voice_tts, "speak", lambda text, *, voice=None: False)
+    with pytest.raises(ComputerUseError) as exc_info:
+        ComputerUse().voice_speak("你好")
+    assert exc_info.value.code is ErrorCode.PLATFORM_UNSUPPORTED
+    assert "COMPUTER_USE_TTS_VOICE" in (exc_info.value.hint or "")
+
+
+def test_voice_speak_bad_plugin_config_is_structured(monkeypatch, tmp_path):
+    path = tmp_path / "computer-use-mcp.conf"
+    path.write_text("not valid toml ===", encoding="utf-8")
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    with pytest.raises(ComputerUseError) as exc_info:
+        ComputerUse().voice_speak("你好")
+    assert exc_info.value.code is ErrorCode.INTERNAL
+    assert "语法" in (exc_info.value.hint or "")

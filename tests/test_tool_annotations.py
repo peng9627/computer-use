@@ -59,6 +59,20 @@ def test_register_points_is_writable_but_not_destructive():
     assert a.destructive_hint is False
 
 
+def test_voice_speak_is_non_destructive():
+    a = _tools()["voice_speak"].annotations
+    assert a.read_only_hint is False
+    assert a.destructive_hint is False
+    assert a.idempotent_hint is False
+
+
+def test_voice_next_waits_for_speech_without_being_destructive():
+    a = _tools()["voice_next"].annotations
+    assert a.read_only_hint is False
+    assert a.destructive_hint is False
+    assert a.open_world_hint is True
+
+
 def test_observing_the_screen_is_open_world():
     """截图与等待的结果取决于当时的界面状态，两次调用未必一致。"""
     tools = _tools()

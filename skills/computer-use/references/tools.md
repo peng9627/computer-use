@@ -14,6 +14,8 @@
 | `wait_change` | 等界面变更通知 | `pid`、`window_id`、`timeout`、`notifications` |
 | `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`max_dimension` |
 | `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
+| `voice_next` | 等悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
+| `voice_speak` | 用本机系统 TTS 朗读一段文字 | `text` |
 
 ## get_ui_tree
 
@@ -70,3 +72,19 @@
 - `execute: false`：只转写。
 - `language`：`zh` / `en` 等，默认由转写服务判断。
 - 返回 `transcript`、`matched`、`ok`、`needs_model`；没有识别到语音时 `{ok: false, error: "NO_SPEECH"}`。
+
+## voice_speak
+
+- `text` 不能为空；使用 `computer-use-mcp.conf` 中的 `COMPUTER_USE_TTS_VOICE`，留空使用系统默认音色。
+- macOS 调 `say`，Windows 调 PowerShell 的 `System.Speech`；不调用任何 LLM，也不操作其它应用。
+- 成功返回 `{ok: true, spoken: true, tts: {engine, voice}, chars}`；系统 TTS 不可用时返回
+  `PLATFORM_UNSUPPORTED`，配置错误返回 `INTERNAL`。
+
+## voice_next
+
+- 读取悬浮语音窗写入本机队列的下一条转写；`wait_seconds` 默认 30、上限 60。没有语音时最多等待该时长，
+  空闲等待不调用 STT 或 LLM。
+- 首次调用会忽略旧会话，只读取当前悬浮窗会话；同一句不会重复返回。
+- 返回 `transcript` 时把它当作用户这一句的语音指令处理，然后再次调用；`PAUSED` 表示用户暂停了监听，
+  `NOT_LISTENING` 表示还没有点击开始，`NO_SPEECH` 表示本次等待超时。
+- 语音是当前会话里的工具结果，MCP 不会伪造用户消息；只有用户明确要求连续语音模式时才循环调用。

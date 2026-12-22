@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import array
 import wave
+from threading import Event
 from typing import Callable
 
 from .endpoint import EndpointDetector
@@ -53,11 +54,15 @@ def record_utterance(
     sample_rate: int = DEFAULT_SAMPLE_RATE,
     device: int | str | None = None,
     on_pause: Callable[[bytes], None] | None = None,
+    stop_event: Event | None = None,
 ) -> tuple[bytes, str]:
     """录一句话直到端点检测结束，返回 ``(pcm, reason)``。
 
     Ctrl+C 视为「手动结束」：已说的部分照常返回（reason="flush"）。
+    ``stop_event`` 被置位时立即关闭输入流并返回 ``cancelled``，不提交这次录音。
     """
+    if stop_event is not None and stop_event.is_set():
+        return b"", "cancelled"
     try:
         import sounddevice as sd
     except Exception as e:  # noqa: BLE001
@@ -80,7 +85,11 @@ def record_utterance(
         with stream:
             max_frames = max(1, det.max_ms // det.frame_ms)
             for _ in range(max_frames):
+                if stop_event is not None and stop_event.is_set():
+                    return b"", "cancelled"
                 data, _overflowed = stream.read(block)
+                if stop_event is not None and stop_event.is_set():
+                    return b"", "cancelled"
                 for event in det.feed(bytes(data)):
                     if event.kind == "pause" and on_pause is not None:
                         on_pause(event.pcm or det.utterance_pcm())

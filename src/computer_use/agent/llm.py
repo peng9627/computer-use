@@ -3,7 +3,9 @@
 只要求服务实现 ``POST {base_url}/chat/completions`` 与 function calling：
 OpenAI、DeepSeek、通义千问 DashScope 兼容模式、Moonshot/Kimi、OpenRouter、
 SiliconFlow、Gemini 的 OpenAI 兼容端点、Ollama、vLLM、LM Studio 等都走同一套
-协议。配置全部来自环境变量（``from_env`` 也可显式传参，方便测试）：
+协议。这是独立命令行循环使用的客户端；在宿主 agent 中运行时，规划与推理
+使用宿主自己的模型，不读取插件配置。以下配置只用于可选的命令行循环，
+全部来自环境变量（``from_env`` 也可显式传参，方便测试）：
 
 * ``COMPUTER_USE_LLM_BASE_URL`` —— 默认 ``https://api.openai.com/v1``
 * ``COMPUTER_USE_LLM_API_KEY``  —— 可选；本地模型（Ollama 等）不填

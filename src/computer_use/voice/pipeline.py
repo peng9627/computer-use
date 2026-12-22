@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 
 from .endpoint import EndpointDetector
 from .stt import TranscriptionClient
@@ -84,6 +85,7 @@ def listen_once(
     device: int | str | None = None,
     execute: bool = True,
     allow_risky: bool = False,
+    stop_event: Event | None = None,
 ) -> dict:
     """录一句话并处理：转写 → 本地快命令（未命中则标记 needs_model）。"""
     from .capture import record_utterance
@@ -94,8 +96,10 @@ def listen_once(
         detector = session.new_detector(max_ms=int(max_seconds * 1000))
         pcm, reason = record_utterance(
             detector, sample_rate=session.sample_rate, device=device,
-            on_pause=session.on_pause,
+            on_pause=session.on_pause, stop_event=stop_event,
         )
+        if reason == "cancelled":
+            return {"ok": False, "error": "CANCELLED", "cancelled": True, "reason": reason}
         if not pcm:
             return {"ok": False, "error": "NO_SPEECH", "reason": reason,
                     "hint": "没有听到有效语音；确认麦克风权限与输入设备"}

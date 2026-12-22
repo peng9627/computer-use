@@ -61,3 +61,9 @@ def _isolate_audit_file(tmp_path_factory):
         os.environ.pop(audit.ENV_PATH, None)
     else:
         os.environ[audit.ENV_PATH] = old
+
+
+@pytest.fixture(autouse=True)
+def _isolate_plugin_config(monkeypatch, tmp_path):
+    """测试不读取用户真实的 ``computer-use-mcp.conf``。"""
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "missing-computer-use.conf"))
