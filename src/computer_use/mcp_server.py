@@ -107,7 +107,13 @@ _WAIT_NOTIFICATIONS = (
 class ComputerUse:
     """MCP 工具的宿主对象，持有 resolver 与 dispatcher 状态。"""
 
-    def __init__(self, screenshot_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        screenshot_dir: Path | None = None,
+        *,
+        session_key: str | None = None,
+    ) -> None:
+        self.session_key = session_key
         self.resolver = Resolver()
         self.dispatcher = Dispatcher(self.resolver)
         # 每次构造时重新解析：导入期算成常量会让 ``COMPUTER_USE_HOME`` 改了也不生效。
@@ -1236,7 +1242,7 @@ class ComputerUse:
         deadline = time.monotonic() + wait
 
         while True:
-            events = read_events()
+            events = read_events(session_key=self.session_key)
             latest_index: int | None = None
             session_id: str | None = None
             for index, event in enumerate(events):
@@ -1312,19 +1318,21 @@ class ComputerUse:
         """开启后台连续语音监听：每句话自动转写后作为用户消息进入当前会话。"""
         from .voice import auto
 
-        return auto.start(thread_id=thread_id, language=language)
+        return auto.start(
+            thread_id=thread_id, language=language, session_key=self.session_key,
+        )
 
     def voice_auto_stop(self) -> dict[str, Any]:
         """结束后台连续语音监听守护进程。"""
         from .voice import auto
 
-        return auto.stop()
+        return auto.stop(self.session_key)
 
     def voice_auto_status(self) -> dict[str, Any]:
         """查看后台连续语音监听的状态。"""
         from .voice import auto
 
-        return auto.status()
+        return auto.status(self.session_key)
 
     def act(
         self,
@@ -1427,15 +1435,21 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         title=platform_title,
         instructions=platform_instructions,
     )
+    voice_session_key: str | None = None
     if enable_voice_widget:
         import atexit
 
+        from .voice import session as voice_session
         from .voice.widget_host import VoiceWidgetHost, widget_activity_middleware
 
-        widget_host = VoiceWidgetHost()
+        voice_session_key = voice_session.session_key()
+        widget_host = VoiceWidgetHost(
+            session_key=voice_session_key,
+            session_label=voice_session.session_label(),
+        )
         atexit.register(widget_host.stop)
         app.middleware.append(widget_activity_middleware(widget_host))
-    cu = ComputerUse()
+    cu = ComputerUse(session_key=voice_session_key)
 
     def wrap(fn):
         """统一错误转换：把 ComputerUseError 转成可读文本返回给模型。"""

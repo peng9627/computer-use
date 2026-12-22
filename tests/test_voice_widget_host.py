@@ -178,3 +178,21 @@ def test_middleware_reopens_widget_only_for_voice_auto_start():
     asyncio.run(middleware(Ctx("voice_auto_start"), call_next))
     assert host.ensured == 2
     assert host.reopened == 1
+
+
+def test_host_passes_session_identity_to_widget_command():
+    calls = []
+
+    def fake_popen(command, **kwargs):
+        calls.append(command)
+        return FakeProc()
+
+    host = VoiceWidgetHost(
+        popen=fake_popen, session_key="alpha123", session_label="computer-use",
+    )
+    host.ensure_started()
+
+    command = calls[0]
+    assert "--session-key" in command
+    assert command[command.index("--session-key") + 1] == "alpha123"
+    assert command[command.index("--session-label") + 1] == "computer-use"

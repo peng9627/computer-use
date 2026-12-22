@@ -9,6 +9,7 @@ import pytest
 
 from computer_use.voice import auto
 from computer_use.voice import capture as voice_capture
+from computer_use.voice import session as voice_session
 from computer_use.voice import stt as voice_stt
 
 
@@ -199,6 +200,110 @@ def test_state_file_is_json_under_config_directory():
     assert auto.state_path().parent == auto.config_path().parent
     auto.write_state({"status": "listening"})
     assert json.loads(auto.state_path().read_text(encoding="utf-8"))["status"] == "listening"
+
+
+def test_state_and_log_paths_are_scoped_by_session():
+    assert auto.state_path("alpha").name == "voice-auto-alpha.json"
+    assert auto.log_path("alpha").name == "voice-auto-alpha.log"
+    assert auto.state_path("alpha") != auto.state_path("beta")
+
+
+def test_start_passes_session_key_to_separate_daemons(monkeypatch):
+    commands = []
+
+    def fake_popen(command, **kwargs):
+        commands.append(command)
+        key = command[command.index("--session-key") + 1]
+        pid = 100 + len(commands)
+        auto.write_state(
+            {"pid": pid, "thread_id": f"thread-{key}", "status": "listening"},
+            key,
+        )
+        return _FakeProc(pid)
+
+    monkeypatch.setattr(auto.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: False)
+
+    alpha = auto.start(thread_id="thread-alpha", session_key="alpha")
+    beta = auto.start(thread_id="thread-beta", session_key="beta")
+
+    assert alpha["ok"] is True and alpha["session_key"] == "alpha"
+    assert beta["ok"] is True and beta["session_key"] == "beta"
+    assert alpha["pid"] != beta["pid"]
+    for command, key in zip(commands, ("alpha", "beta")):
+        assert command[command.index("--session-key") + 1] == key
+    assert auto.read_state("alpha")["thread_id"] == "thread-alpha"
+    assert auto.read_state("beta")["thread_id"] == "thread-beta"
+
+
+def test_stop_only_affects_requested_session(monkeypatch):
+    auto.write_state({"pid": 111, "thread_id": "a", "status": "listening"}, "alpha")
+    auto.write_state({"pid": 222, "thread_id": "b", "status": "listening"}, "beta")
+    alive = {111, 222}
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
+    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+
+    out = auto.stop("alpha")
+
+    assert out["stopped"] is True and 111 not in alive
+    assert 222 in alive
+    assert auto.status("alpha")["running"] is False
+    assert auto.status("beta")["running"] is True
+
+
+def test_stop_all_stops_every_session_and_broadcasts_marker(monkeypatch):
+    auto.write_state({"pid": 301, "thread_id": "a", "status": "listening"}, "alpha")
+    auto.write_state({"pid": 302, "thread_id": "b", "status": "listening"}, "beta")
+    alive = {301, 302}
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
+    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+
+    out = auto.stop_all()
+
+    assert out["ok"] is True and out["stopped"] == 2
+    assert alive == set()
+    assert auto.stop_marker_ts() > 0
+    for key in ("alpha", "beta"):
+        state = auto.read_state(key)
+        assert state["status"] == "stopped"
+        assert state["stop_reason"] == "widget_closed"
+
+
+def test_latest_thread_id_prefers_codex_thread_environment(monkeypatch):
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-from-env")
+    assert auto.latest_thread_id() == "thread-from-env"
+
+
+def test_session_key_reuses_codex_thread_id(monkeypatch):
+    monkeypatch.delenv("COMPUTER_USE_SESSION_KEY", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-alpha")
+    alpha = voice_session.session_key()
+    assert alpha == voice_session.session_key()
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-beta")
+    assert voice_session.session_key() != alpha
+
+
+def test_run_auto_keeps_state_in_the_scoped_file_after_delivery(monkeypatch):
+    monkeypatch.setattr(auto, "deliver", lambda text, tid: {"ok": True, "queued": True})
+    transcripts = iter(["请打开浏览器", "停止监听"])
+
+    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None, stop_event=None):
+        return b"\x01\x00" * 100, "silence"
+
+    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: next(transcripts),
+    )
+
+    state = auto.run_auto("thread-1", handle_signals=False, session_key="alpha")
+
+    assert state["delivered"] == 1
+    saved = auto.read_state("alpha")
+    assert saved["delivered"] == 1
+    assert saved["last_transcript"] == "停止监听"
+    assert auto.read_state("hint") == {}
 
 
 def test_auto_tools_are_registered_and_not_destructive():

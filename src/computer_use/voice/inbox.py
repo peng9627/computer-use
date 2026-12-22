@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -18,17 +19,22 @@ _INBOX_FILENAME = "voice-inbox.jsonl"
 _MAX_INBOX_BYTES = 1_000_000
 
 
-def inbox_path() -> Path:
+def _session_suffix(session_key: str | None) -> str:
+    key = re.sub(r"[^A-Za-z0-9_-]", "", str(session_key or ""))[:32]
+    return f"-{key}" if key else ""
+
+
+def inbox_path(session_key: str | None = None) -> Path:
     """与插件配置放在同一目录；测试里 ``COMPUTER_USE_CONFIG`` 会一并隔离。"""
-    return config_path().with_name(_INBOX_FILENAME)
+    return config_path().with_name(f"voice-inbox{_session_suffix(session_key)}.jsonl")
 
 
 def new_session_id() -> str:
     return uuid.uuid4().hex
 
 
-def _append(event: dict[str, Any]) -> None:
-    path = inbox_path()
+def _append(event: dict[str, Any], session_key: str | None = None) -> None:
+    path = inbox_path(session_key)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > _MAX_INBOX_BYTES:
@@ -46,8 +52,8 @@ def _append(event: dict[str, Any]) -> None:
         pass
 
 
-def append_session_start(session: str) -> None:
-    _append({"type": "session_start", "session": session})
+def append_session_start(session: str, *, session_key: str | None = None) -> None:
+    _append({"type": "session_start", "session": session}, session_key)
 
 
 def append_transcript(
@@ -56,6 +62,7 @@ def append_transcript(
     *,
     matched: bool = False,
     ok: bool = True,
+    session_key: str | None = None,
 ) -> None:
     content = str(text or "").strip()
     if not content:
@@ -66,16 +73,16 @@ def append_transcript(
         "text": content,
         "matched": bool(matched),
         "ok": bool(ok),
-    })
+    }, session_key)
 
 
-def append_session_paused(session: str) -> None:
-    _append({"type": "session_paused", "session": session})
+def append_session_paused(session: str, *, session_key: str | None = None) -> None:
+    _append({"type": "session_paused", "session": session}, session_key)
 
 
-def read_events() -> list[dict[str, Any]]:
+def read_events(session_key: str | None = None) -> list[dict[str, Any]]:
     try:
-        raw = inbox_path().read_text(encoding="utf-8")
+        raw = inbox_path(session_key).read_text(encoding="utf-8")
     except OSError:
         return []
     events: list[dict[str, Any]] = []

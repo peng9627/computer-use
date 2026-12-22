@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 
 from computer_use.voice import capture as voice_capture
@@ -69,7 +70,7 @@ def test_widget_close_also_stops_auto_listening(monkeypatch):
 
     called = []
     monkeypatch.setattr(
-        voice_auto, "stop",
+        voice_auto, "stop_all",
         lambda: called.append("auto") or {"ok": True, "stopped": True},
     )
 
@@ -82,3 +83,115 @@ def test_widget_close_also_stops_auto_listening(monkeypatch):
 
     assert "loop" in called
     assert "auto" in called
+
+
+def test_widget_silent_close_only_stops_own_session(monkeypatch):
+    from computer_use.voice import auto as voice_auto
+    from computer_use.voice.widget import FloatingVoiceWidget
+
+    called = []
+    monkeypatch.setattr(
+        voice_auto, "stop",
+        lambda key=None: called.append(key) or {"ok": True, "stopped": True},
+    )
+    monkeypatch.setattr(
+        voice_auto, "stop_all",
+        lambda: called.append("all") or {"ok": True},
+    )
+
+    widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
+    widget._closed = False
+    widget.session_key = "alpha"
+    widget.loop = type("Loop", (), {"stop": lambda self: None})()
+    widget.root = type("Root", (), {"destroy": lambda self: None})()
+    widget.tk = type("Tk", (), {"TclError": Exception})()
+    widget.close(broadcast=False)
+
+    assert called == ["alpha"]
+
+
+def test_voice_loop_writes_session_scoped_inbox():
+    calls = []
+
+    def fake_listen(cu, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return {"ok": True, "transcript": "你好"}
+        kwargs["stop_event"].wait(2)
+        return {"ok": False, "error": "CANCELLED", "cancelled": True}
+
+    loop = VoiceLoop(
+        object(), session_key="alpha", listen_fn=fake_listen,
+    )
+    assert loop.start() is True
+    loop.wait(2)
+
+    assert inbox.read_events(session_key="alpha")[1]["text"] == "你好"
+    assert inbox.read_events(session_key="beta") == []
+
+
+def test_widget_refresh_auto_reflects_session_daemon(monkeypatch):
+    from computer_use.voice import auto as voice_auto
+    from computer_use.voice.widget import FloatingVoiceWidget
+
+    class Var:
+        def __init__(self, value: str = "") -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
+    widget.session_key = "alpha"
+    widget._auto_active = False
+    widget._auto_mode = False
+    widget._auto_unavailable = False
+    widget._listening = False
+    widget.button_var = Var("开始监听")
+    widget.status_var = Var("")
+    widget._style_button = lambda **kwargs: None
+
+    monkeypatch.setattr(voice_auto, "status", lambda key=None: {"running": True})
+    widget._refresh_auto()
+    assert widget._auto_active is True
+    assert widget.button_var.get() == "暂停监听"
+
+    monkeypatch.setattr(voice_auto, "status", lambda key=None: {"running": False})
+    widget._refresh_auto()
+    assert widget._auto_active is False
+    assert widget.button_var.get() == "开始监听"
+
+
+def test_widget_poll_stops_local_listening_on_global_close_marker():
+    from computer_use.voice.widget import FloatingVoiceWidget
+
+    class Var:
+        def __init__(self, value: str = "") -> None:
+            self.value = value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
+    widget._parent_gone = threading.Event()
+    widget._poll_count = 19
+    widget._listening = True
+    widget._auto_active = False
+    widget._stop_marker_seen = 1.0
+    widget._read_stop_marker = lambda: 2.0
+    widget.loop = type("Loop", (), {"stop": lambda self: None})()
+    widget.button_var = Var("暂停监听")
+    widget.status_var = Var("")
+    widget._style_button = lambda **kwargs: None
+    widget.events = queue.Queue()
+    widget.root = type("Root", (), {"after": lambda self, *args: None})()
+
+    widget._poll()
+
+    assert widget._listening is False
+    assert widget._stop_marker_seen == 2.0
+    assert widget.button_var.value == "开始监听"
+    assert "其他会话关闭了窗口" in widget.status_var.value

@@ -155,6 +155,8 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
             ComputerUse(), max_seconds=float(args.seconds),
             language=args.language, execute=bool(args.execute),
             managed=bool(getattr(args, "managed", False)),
+            session_key=getattr(args, "session_key", None),
+            session_label=getattr(args, "session_label", None),
         )
         app.run()
     except Exception as e:  # noqa: BLE001 - CLI 统一返回可读错误
@@ -174,19 +176,24 @@ def command_auto(args: argparse.Namespace) -> dict[str, Any]:
         max_seconds=float(args.seconds),
         device=_parse_device(args.device),
         parent_pid=args.parent_pid,
+        session_key=getattr(args, "session_key", None),
     )
 
 
-def command_auto_status() -> dict[str, Any]:
+def command_auto_status(session_key: str | None = None) -> dict[str, Any]:
     from .auto import status
 
-    return status()
+    return status(session_key)
 
 
-def command_auto_stop() -> dict[str, Any]:
-    from .auto import stop
+def command_auto_stop(
+    session_key: str | None = None,
+    *,
+    all_sessions: bool = False,
+) -> dict[str, Any]:
+    from .auto import stop, stop_all
 
-    return stop()
+    return stop_all() if all_sessions else stop(session_key)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -219,6 +226,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="命中本地快命令时执行（默认只转写并复制到剪贴板）",
     )
     widget.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    widget.add_argument("--session-key", help=argparse.SUPPRESS)
+    widget.add_argument("--session-label", help=argparse.SUPPRESS)
 
     auto = sub.add_parser("auto", help="后台连续监听：每句话送进当前 Codex 会话")
     auto.add_argument("--thread", required=True, help="目标会话 id（Codex thread uuid）")
@@ -226,9 +235,13 @@ def _build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--seconds", type=float, default=15.0, help="单句最长秒数（默认 15）")
     auto.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
     auto.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)
+    auto.add_argument("--session-key", help=argparse.SUPPRESS)
 
-    sub.add_parser("auto-status", help="查看后台语音监听状态")
-    sub.add_parser("auto-stop", help="结束后台语音监听")
+    auto_status = sub.add_parser("auto-status", help="查看后台语音监听状态")
+    auto_status.add_argument("--session-key", help="只看指定会话")
+    auto_stop = sub.add_parser("auto-stop", help="结束后台语音监听")
+    auto_stop.add_argument("--session-key", help="只停指定会话")
+    auto_stop.add_argument("--all", action="store_true", help="停止所有会话的监听")
     return parser
 
 
@@ -249,9 +262,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "auto":
             out = command_auto(args)
         elif args.command == "auto-status":
-            out = command_auto_status()
+            out = command_auto_status(getattr(args, "session_key", None))
         elif args.command == "auto-stop":
-            out = command_auto_stop()
+            out = command_auto_stop(
+                getattr(args, "session_key", None),
+                all_sessions=bool(getattr(args, "all", False)),
+            )
         else:
             out = command_listen(args)
     except (MicError, SttError, ConfigError) as e:

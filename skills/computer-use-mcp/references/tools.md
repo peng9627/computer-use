@@ -14,11 +14,11 @@
 | `wait_change` | 等界面变更通知 | `pid`、`window_id`、`timeout`、`notifications` |
 | `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`max_dimension` |
 | `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
-| `voice_next` | 等悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
+| `voice_next` | 等当前会话悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
 | `voice_speak` | 用本机系统 TTS 朗读一段文字 | `text` |
 | `voice_auto_start` | 后台连续监听：每句话经 `codex queue` 作为用户消息送进当前会话 | `thread_id`、`language` |
-| `voice_auto_stop` | 结束后台连续语音监听（等价于说“停止监听”） | 无 |
-| `voice_auto_status` | 查看后台监听是否在跑、送出几句、最近一句 | 无 |
+| `voice_auto_stop` | 结束当前会话的后台连续语音监听（等价于说“停止监听”） | 无 |
+| `voice_auto_status` | 查看当前会话后台监听是否在跑、送出几句、最近一句 | 无 |
 
 ## get_ui_tree
 
@@ -85,9 +85,9 @@
 
 ## voice_next
 
-- 读取悬浮语音窗写入本机队列的下一条转写；`wait_seconds` 默认 30、上限 60。没有语音时最多等待该时长，
+- 读取当前 MCP 会话悬浮语音窗写入本机队列的下一条转写；`wait_seconds` 默认 30、上限 60。没有语音时最多等待该时长，
   空闲等待不调用 STT 或 LLM。
-- 首次调用会忽略旧会话，只读取当前悬浮窗会话；同一句不会重复返回。
+- 首次调用会忽略旧会话，只读取当前会话的悬浮窗队列；不同会话的队列相互隔离，同一句不会重复返回。
 - 返回 `transcript` 时把它当作用户这一句的语音指令处理，然后再次调用；`PAUSED` 表示用户暂停了监听，
   `NOT_LISTENING` 表示还没有点击开始，`NO_SPEECH` 表示本次等待超时。
 - 语音是当前会话里的工具结果；`voice_auto_start` 不可用时才用这条兜底路径。
@@ -98,13 +98,16 @@
   循环「录音 → 转写」；每句话经 `codex queue --thread <id>` 写成当前 Codex 会话的一条用户消息，
   再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息形如 `[语音] 请打开浏览器`，并附带
   “请先调用 `voice_speak` 朗读简短口头版”的提示。
-- `thread_id` 留空时自动定位当前会话：读 `~/.codex/state_*.sqlite` 的 `threads` 表，按 MCP 进程的
-  工作目录匹配 + `updated_at` 最近优先；没有数据库时退回最新的 `~/.codex/sessions/**/*.jsonl`。
+- `thread_id` 留空时优先读取 `CODEX_THREAD_ID`；没有该环境变量时读 `~/.codex/state_*.sqlite` 的
+  `threads` 表，按 MCP 进程的工作目录匹配 + `updated_at` 最近优先；没有数据库时退回最新的
+  `~/.codex/sessions/**/*.jsonl`。
 - 说“停止监听 / 退出语音 / 关闭监听 / stop listening”时守护进程自行退出，这句话不会入队。
-  `voice_auto_stop()` 手动结束（幂等）；`voice_auto_status()` 返回 `running`、`pid`、`thread_id`、
+  `voice_auto_stop()` 手动结束当前会话（幂等）；`voice_auto_status()` 返回 `running`、`pid`、`thread_id`、
   `delivered`、`last_transcript`、`status`（`starting` / `listening` / `stopped` / `error`）。
-- 状态文件 `~/.config/computer-use/voice-auto.json`，日志 `voice-auto.log`（Windows 在
-  `%APPDATA%/computer-use`）。`voice_auto_start` 返回 `ok: false` 时看 `error`：`THREAD_NOT_FOUND`、
+- 每个会话的状态文件为 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为
+  `voice-auto-<session-key>.log`（Windows 在 `%APPDATA%/computer-use`）。关闭任一悬浮窗会调用
+  `stop_all()` 停止所有会话的自动监听并广播暂停其他悬浮窗；MCP 服务退出只停自己的会话。
+  `voice_auto_start` 返回 `ok: false` 时看 `error`：`THREAD_NOT_FOUND`、
   `CODEX_CLI_NOT_FOUND`、`VOICE_AUTO_EXITED`（附日志尾部）、`MIC_ERROR`、`ConfigError`。
 - 守护进程随 MCP 进程退出而退出（`--parent-pid` 看门狗），不调用 LLM；转写失败只记 `last_error`
   并继续监听。需要宿主是 Codex 桌面端（`codex queue` + `codex://` 深链）；其它宿主用 `voice_next`。

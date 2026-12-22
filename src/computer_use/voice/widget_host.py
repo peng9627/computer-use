@@ -18,8 +18,16 @@ from typing import Any, Callable
 _START_FAILURE_WINDOW = 5.0
 
 
-def widget_command() -> list[str]:
-    return [sys.executable, "-m", "computer_use.voice", "widget", "--managed"]
+def widget_command(
+    session_key: str | None = None,
+    session_label: str | None = None,
+) -> list[str]:
+    command = [sys.executable, "-m", "computer_use.voice", "widget", "--managed"]
+    if session_key:
+        command += ["--session-key", session_key]
+    if session_label:
+        command += ["--session-label", session_label]
+    return command
 
 
 class VoiceWidgetHost:
@@ -32,8 +40,13 @@ class VoiceWidgetHost:
         env: dict[str, str] | None = None,
         popen: Callable[..., Any] | None = None,
         retry_seconds: float = 30.0,
+        session_key: str | None = None,
+        session_label: str | None = None,
     ) -> None:
-        self._command = list(command) if command is not None else widget_command()
+        self._command = (
+            list(command) if command is not None
+            else widget_command(session_key, session_label)
+        )
         self._base_env = env
         self._popen = popen or subprocess.Popen
         self._retry_seconds = retry_seconds

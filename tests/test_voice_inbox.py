@@ -59,3 +59,16 @@ def test_voice_next_without_widget_reports_not_listening():
 
     assert out["ok"] is False
     assert out["error"] == "NOT_LISTENING"
+
+
+def test_voice_next_uses_session_scoped_inbox():
+    inbox.append_session_start("s", session_key="alpha")
+    inbox.append_transcript("s", "来自 alpha", session_key="alpha")
+    inbox.append_session_start("s", session_key="beta")
+    inbox.append_transcript("s", "来自 beta", session_key="beta")
+
+    alpha = ComputerUse(session_key="alpha")
+    beta = ComputerUse(session_key="beta")
+
+    assert alpha.voice_next(wait_seconds=0)["transcript"] == "来自 alpha"
+    assert beta.voice_next(wait_seconds=0)["transcript"] == "来自 beta"

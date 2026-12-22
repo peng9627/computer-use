@@ -28,7 +28,7 @@ metadata:
   读出来**，再给文字回复（长回答先提炼成两三句）。
 - 收到语音消息时**不要**调用 `voice_next` 轮询，也不要让用户再发文字。
 - 用户说“停止监听 / 退出语音”时守护进程自己退出（这句话不会入队）；需要手动停止时调用
-  `voice_auto_stop()`，`voice_auto_status()` 看状态。
+  `voice_auto_stop()`（只停当前会话），`voice_auto_status()` 看当前会话状态。
 - `voice_auto_start` 返回 `ok: false` 时把 `message` / `hint` 告诉用户：`THREAD_NOT_FOUND`
   表示找不到当前 Codex 会话，`CODEX_CLI_NOT_FOUND` 表示本机没有可用的 `codex` 命令。
 
@@ -71,8 +71,10 @@ metadata:
   只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。
 - **语音输出**：用户要求把回答读出来、或回答 `[语音]` 开头的语音消息时，先形成简短口头版，再调用
   `voice_speak(text="...")`。它只调用本机系统 TTS，不调用 LLM；长回答先提炼成两三句。
-- **悬浮语音按钮**：使用本技能调用任意 computer-use-mcp MCP 工具时，悬浮窗会在当前 MCP 会话中自动出现，
-  MCP 服务退出时自动关闭；关掉悬浮窗（点 X 或 Esc）会同时停止 `voice_auto_start` 起的自动监听。
+- **悬浮语音按钮（多会话）**：每个 MCP 会话有独立悬浮窗，标题显示项目名和会话 key，多个窗口纵向错开，
+  会话队列和监听状态互不串用。每个窗口的「开始监听 / 暂停监听」只控制当前会话；每个窗口还有「关闭」按钮。
+  点关闭、窗口 X 或 Esc 会停止所有会话的自动监听和本地监听（其他窗口保留但暂停）；MCP 服务退出时
+  只关闭自己的窗口并停止自己的监听。
   不要另行启动 `computer-use-voice widget`，也不要替用户点击开始或暂停。
   默认只转写并把结果复制到剪贴板；手动 `--execute` 入口才会执行命中的本地快命令。
 - **手动连续语音（兜底）**：`voice_auto_start` 不可用时（例如宿主没有 `codex queue`），用户明确要求

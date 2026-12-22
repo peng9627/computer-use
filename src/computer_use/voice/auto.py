@@ -25,6 +25,7 @@ from ..plugin_config import ConfigError, config_path
 
 _STATE_FILENAME = "voice-auto.json"
 _LOG_FILENAME = "voice-auto.log"
+_STOP_FILENAME = "voice-stop-all.json"
 _ACTIVE_STATUSES = ("starting", "listening")
 
 _STOP_PHRASES = (
@@ -45,17 +46,60 @@ _SESSION_RE = re.compile(
 _child: subprocess.Popen[Any] | None = None
 
 
-def state_path() -> Path:
-    return config_path().with_name(_STATE_FILENAME)
+def _sanitize_key(session_key: str | None) -> str | None:
+    if not session_key:
+        return None
+    key = re.sub(r"[^A-Za-z0-9_-]", "", str(session_key))[:32]
+    return key or None
 
 
-def log_path() -> Path:
-    return config_path().with_name(_LOG_FILENAME)
+def _session_suffix(session_key: str | None) -> str:
+    key = _sanitize_key(session_key)
+    return f"-{key}" if key else ""
 
 
-def read_state() -> dict[str, Any]:
+def state_path(session_key: str | None = None) -> Path:
+    return config_path().with_name(f"voice-auto{_session_suffix(session_key)}.json")
+
+
+def log_path(session_key: str | None = None) -> Path:
+    return config_path().with_name(f"voice-auto{_session_suffix(session_key)}.log")
+
+
+def stop_marker_path() -> Path:
+    return config_path().with_name(_STOP_FILENAME)
+
+
+def request_stop_all() -> None:
+    """写入全局停止标记：其他悬浮窗看到后停止各自的本地监听。"""
+    path = stop_marker_path()
     try:
-        raw = state_path().read_text(encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"ts": time.time()}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def stop_marker_ts() -> float:
+    try:
+        value = json.loads(stop_marker_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0.0
+    try:
+        return float(value.get("ts") or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def stop_requested_since(ts: float) -> bool:
+    return stop_marker_ts() > ts
+
+
+def read_state(session_key: str | None = None) -> dict[str, Any]:
+    try:
+        raw = state_path(session_key).read_text(encoding="utf-8")
     except OSError:
         return {}
     try:
@@ -65,8 +109,8 @@ def read_state() -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def write_state(state: dict[str, Any]) -> None:
-    path = state_path()
+def write_state(state: dict[str, Any], session_key: str | None = None) -> None:
+    path = state_path(session_key)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -184,6 +228,10 @@ def _thread_from_sessions() -> str | None:
 
 
 def latest_thread_id(cwd: str | Path | None = None) -> str | None:
+    if cwd is None:
+        env_thread = os.environ.get("CODEX_THREAD_ID", "").strip()
+        if env_thread:
+            return env_thread
     target = os.path.realpath(str(cwd or os.getcwd()))
     found = _thread_from_db(target)
     if found:
@@ -278,6 +326,7 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "running": alive and status in _ACTIVE_STATUSES,
         "status": status,
         "pid": state.get("pid") if alive else None,
+        "session_key": state.get("session_key"),
         "thread_id": state.get("thread_id"),
         "language": state.get("language"),
         "delivered": int(state.get("delivered") or 0),
@@ -290,8 +339,8 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
     return out
 
 
-def status() -> dict[str, Any]:
-    state = read_state()
+def status(session_key: str | None = None) -> dict[str, Any]:
+    state = read_state(session_key)
     if not state:
         return {
             "ok": True, "running": False, "status": "stopped", "pid": None,
@@ -303,7 +352,7 @@ def status() -> dict[str, Any]:
         state = dict(state)
         state["status"] = "stopped"
         state["updated_at"] = time.time()
-        write_state(state)
+        write_state(state, session_key)
     return _public_state(state, alive)
 
 
@@ -332,8 +381,8 @@ def _terminate(pid: int) -> None:
         pass
 
 
-def stop() -> dict[str, Any]:
-    state = read_state()
+def stop(session_key: str | None = None) -> dict[str, Any]:
+    state = read_state(session_key)
     pid = state.get("pid")
     alive = bool(pid) and pid_alive(int(pid))
     if alive:
@@ -348,13 +397,48 @@ def stop() -> dict[str, Any]:
         state["stop_reason"] = state.get("stop_reason") or "manual"
         state["updated_at"] = time.time()
         state["running"] = False
-        write_state(state)
+        write_state(state, session_key)
     return {
         "ok": not still,
         "stopped": bool(alive) and not still,
         "running": still,
         "pid": int(pid) if still and pid else None,
         "thread_id": state.get("thread_id") if state else None,
+    }
+
+
+def stop_all() -> dict[str, Any]:
+    """停止所有会话的后台监听，并通知所有悬浮窗暂停本地监听。"""
+    sessions: list[dict[str, Any]] = []
+    folder = config_path().parent
+    try:
+        paths = sorted(folder.glob("voice-auto*.json"))
+    except OSError:
+        paths = []
+    for path in paths:
+        name = path.name
+        key: str | None = None
+        if name.startswith("voice-auto-") and name.endswith(".json"):
+            key = name[len("voice-auto-"):-len(".json")]
+        state = read_state(key)
+        if not state:
+            continue
+        pid = state.get("pid")
+        alive = bool(pid) and pid_alive(int(pid))
+        if alive:
+            _terminate(int(pid))
+        state = dict(state)
+        state["status"] = "stopped"
+        state["stop_reason"] = state.get("stop_reason") or "widget_closed"
+        state["updated_at"] = time.time()
+        state["running"] = False
+        write_state(state, key)
+        sessions.append({"session_key": key, "pid": pid, "stopped": bool(alive)})
+    request_stop_all()
+    return {
+        "ok": True,
+        "stopped": sum(1 for item in sessions if item["stopped"]),
+        "sessions": sessions,
     }
 
 
@@ -376,9 +460,14 @@ def _child_environment() -> dict[str, str]:
     return env
 
 
-def start(thread_id: str | None = None, language: str | None = None) -> dict[str, Any]:
+def start(
+    thread_id: str | None = None,
+    language: str | None = None,
+    session_key: str | None = None,
+) -> dict[str, Any]:
     global _child
 
+    key = _sanitize_key(session_key)
     tid = str(thread_id or "").strip() or latest_thread_id()
     if not tid:
         return {
@@ -386,16 +475,17 @@ def start(thread_id: str | None = None, language: str | None = None) -> dict[str
             "message": "没有找到当前的 Codex 会话",
             "hint": "在 Codex 会话里使用本技能，或显式传 thread_id",
         }
-    state = read_state()
+    state = read_state(key)
     pid = state.get("pid")
     if pid and pid_alive(int(pid)):
         if state.get("thread_id") == tid and state.get("status") in _ACTIVE_STATUSES:
             out = _public_state(state, True)
+            out["session_key"] = out.get("session_key") or key
             out["already_running"] = True
             return out
-        stop()
+        stop(key)
 
-    log_file = log_path()
+    log_file = log_path(key)
     try:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         if log_file.exists() and log_file.stat().st_size > 200_000:
@@ -406,6 +496,8 @@ def start(thread_id: str | None = None, language: str | None = None) -> dict[str
         sys.executable, "-m", "computer_use.voice", "auto",
         "--thread", tid, "--parent-pid", str(os.getpid()),
     ]
+    if key:
+        command += ["--session-key", key]
     if language:
         command += ["--language", language]
     kwargs: dict[str, Any] = {
@@ -444,11 +536,12 @@ def start(thread_id: str | None = None, language: str | None = None) -> dict[str
     deadline = time.monotonic() + 4.0
     current: dict[str, Any] = {}
     while time.monotonic() < deadline:
-        snapshot = read_state()
+        snapshot = read_state(key)
         if snapshot.get("pid") == proc.pid:
             current = snapshot
             if snapshot.get("status") == "listening":
                 out = _public_state(snapshot, True)
+                out["session_key"] = out.get("session_key") or key
                 out["already_running"] = False
                 return out
             if snapshot.get("status") == "error":
@@ -473,10 +566,11 @@ def start(thread_id: str | None = None, language: str | None = None) -> dict[str
         }
     if current:
         out = _public_state(current, True)
+        out["session_key"] = out.get("session_key") or key
     else:
         out = {
             "ok": True, "running": True, "status": "starting", "pid": proc.pid,
-            "thread_id": tid, "language": language, "delivered": 0,
+            "session_key": key, "thread_id": tid, "language": language, "delivered": 0,
             "last_transcript": None, "updated_at": time.time(),
         }
     out["already_running"] = False
@@ -512,11 +606,14 @@ def run_auto(
     device: int | str | None = None,
     parent_pid: int | None = None,
     handle_signals: bool = True,
+    session_key: str | None = None,
 ) -> dict[str, Any]:
     from .capture import MicError, record_utterance
     from .pipeline import VoiceSession
     from .stt import SttConfig, SttError, TranscriptionClient
 
+    key = _sanitize_key(session_key)
+    started_at = time.time()
     stop_event = threading.Event()
     if handle_signals:
         _install_signal_handlers(stop_event)
@@ -528,6 +625,7 @@ def run_auto(
 
     state: dict[str, Any] = {
         "pid": os.getpid(),
+        "session_key": key,
         "thread_id": thread_id,
         "language": language,
         "status": "starting",
@@ -536,7 +634,7 @@ def run_auto(
         "delivered": 0,
         "last_transcript": None,
     }
-    write_state(state)
+    write_state(state, key)
     session: VoiceSession | None = None
     failed = False
     try:
@@ -546,8 +644,14 @@ def run_auto(
         )
         state["status"] = "listening"
         state["updated_at"] = time.time()
-        write_state(state)
+        write_state(state, key)
         while not stop_event.is_set():
+            if stop_requested_since(started_at):
+                state.update(
+                    status="stopped", stop_reason="widget_closed",
+                    updated_at=time.time(),
+                )
+                break
             detector = session.new_detector(max_ms=int(max_seconds * 1000))
             try:
                 pcm, reason = record_utterance(
@@ -575,7 +679,7 @@ def run_auto(
                     },
                     updated_at=time.time(),
                 )
-                write_state(state)
+                write_state(state, key)
                 time.sleep(0.3)
                 continue
             if not text:
@@ -592,13 +696,13 @@ def run_auto(
             state["last_result"] = result
             if result.get("ok"):
                 state["delivered"] = int(state.get("delivered") or 0) + 1
-                for key in ("error", "message", "hint"):
-                    state.pop(key, None)
+                for field in ("error", "message", "hint"):
+                    state.pop(field, None)
             else:
                 state["error"] = result.get("error") or "DELIVER_FAILED"
                 state["message"] = result.get("message")
                 state["hint"] = result.get("hint")
-            write_state(state)
+            write_state(state, key)
     except (ConfigError, SttError) as exc:
         state.update(
             status="error", error=type(exc).__name__, message=str(exc),
@@ -611,7 +715,7 @@ def run_auto(
         state["status"] = "error" if failed else "stopped"
         state["running"] = False
         state["updated_at"] = time.time()
-        write_state(state)
+        write_state(state, key)
     return state
 
 
@@ -626,10 +730,15 @@ __all__ = [
     "pid_alive",
     "read_state",
     "run_auto",
+    "request_stop_all",
     "start",
     "state_path",
     "status",
     "stop",
+    "stop_all",
+    "stop_marker_path",
+    "stop_marker_ts",
+    "stop_requested_since",
     "wake_thread",
     "write_state",
 ]
