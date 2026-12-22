@@ -13,7 +13,6 @@ import os
 import re
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -23,6 +22,7 @@ from typing import Any
 
 from ..plugin_config import ConfigError, config_path
 from . import echo
+from .session import session_key_for
 
 _STATE_FILENAME = "voice-auto.json"
 _LOG_FILENAME = "voice-auto.log"
@@ -36,12 +36,8 @@ _STOP_PHRASES = (
     "stop voice input",
 )
 _NORMALIZE_RE = re.compile(r"[\s\W_]+")
-_VOICE_PREFIX = "[语音] "
 _VOICE_REPLY_HINT = (
     "\n\n（这条消息来自语音监听：回答时请先调用 voice_speak 朗读简短口头版，再给文字回复。）"
-)
-_SESSION_RE = re.compile(
-    r"-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
 )
 
 _child: subprocess.Popen[Any] | None = None
@@ -179,65 +175,11 @@ def codex_home() -> Path:
     return Path.home() / ".codex"
 
 
-def _thread_database() -> Path | None:
-    best: tuple[int, Path] | None = None
-    for path in codex_home().glob("state_*.sqlite"):
-        match = re.fullmatch(r"state_(\d+)\.sqlite", path.name)
-        if match and (best is None or int(match.group(1)) > best[0]):
-            best = (int(match.group(1)), path)
-    return best[1] if best else None
-
-
-def _thread_from_db(target: str) -> str | None:
-    db = _thread_database()
-    if db is None:
-        return None
-    try:
-        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
-    except sqlite3.Error:
-        return None
-    try:
-        rows = conn.execute(
-            "select id, cwd from threads where archived = 0 order by updated_at desc limit 200"
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-    for thread_id, cwd in rows:
-        if cwd and os.path.realpath(str(cwd)) == target:
-            return str(thread_id)
-    return str(rows[0][0]) if rows else None
-
-
-def _thread_from_sessions() -> str | None:
-    sessions = codex_home() / "sessions"
-    if not sessions.is_dir():
-        return None
-    newest: tuple[float, str] | None = None
-    for path in sessions.glob("*/*/*/*.jsonl"):
-        match = _SESSION_RE.search(path.name)
-        if not match:
-            continue
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        if newest is None or mtime > newest[0]:
-            newest = (mtime, match.group(1))
-    return newest[1] if newest else None
-
-
 def latest_thread_id(cwd: str | Path | None = None) -> str | None:
-    if cwd is None:
-        env_thread = os.environ.get("CODEX_THREAD_ID", "").strip()
-        if env_thread:
-            return env_thread
-    target = os.path.realpath(str(cwd or os.getcwd()))
-    found = _thread_from_db(target)
-    if found:
-        return found
-    return _thread_from_sessions()
+    """仅在宿主显式提供环境变量时返回 thread；不再按工作目录猜会话。"""
+    del cwd
+    env_thread = os.environ.get("CODEX_THREAD_ID", "").strip()
+    return env_thread or None
 
 
 def find_codex_cli() -> str | None:
@@ -276,8 +218,20 @@ def wake_thread(thread_id: str) -> bool:
         return False
 
 
+def reply_hint_enabled() -> bool:
+    """是否在语音消息末尾附加 voice_speak 提醒；默认开启。"""
+    from ..plugin_config import load_config
+
+    try:
+        value = load_config().get("COMPUTER_USE_VOICE_REPLY_HINT", "on")
+    except ConfigError:
+        return False
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
 def format_voice_message(text: str) -> str:
-    return f"{_VOICE_PREFIX}{str(text or '').strip()}{_VOICE_REPLY_HINT}"
+    content = str(text or "").strip()
+    return f"{content}{_VOICE_REPLY_HINT}" if reply_hint_enabled() else content
 
 
 def deliver(text: str, thread_id: str, *, voice_reply: bool = True) -> dict[str, Any]:
@@ -329,9 +283,11 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "pid": state.get("pid") if alive else None,
         "session_key": state.get("session_key"),
         "thread_id": state.get("thread_id"),
+        "project": state.get("project"),
         "language": state.get("language"),
         "delivered": int(state.get("delivered") or 0),
         "last_transcript": state.get("last_transcript"),
+        "first_transcript": state.get("first_transcript"),
         "stt_provider": state.get("stt_provider"),
         "updated_at": state.get("updated_at"),
     }
@@ -363,28 +319,71 @@ def _iter_states() -> list[tuple[str | None, dict[str, Any]]]:
     return out
 
 
-def _legacy_running_state(session_key: str | None) -> dict[str, Any] | None:
-    """按 session_key 查不到时，兜底看没有 session_key 的旧版默认守护进程是否在跑。"""
-    if session_key is None:
-        return None
+def _migrate_legacy_state(thread_id: str, session_key: str | None) -> dict[str, Any]:
+    """只把 thread 精确匹配的旧默认状态迁移到新会话文件。
+
+    旧版本把所有监听写进 ``voice-auto.json``。升级后不能按工作目录或“任意旧
+    守护进程”复用，否则同一项目的多个会话仍会串线。只有调用方明确提供的
+    thread_id 与旧状态完全相等时才迁移，并把副本写到派生 key。
+    """
+    key = _sanitize_key(session_key)
+    if not key or state_path(key).exists():
+        return {}
     legacy = read_state(None)
-    if not legacy or legacy.get("session_key") not in (None, ""):
-        return None
+    if not legacy or str(legacy.get("thread_id") or "") != str(thread_id):
+        return {}
     pid = legacy.get("pid")
-    if pid and pid_alive(int(pid)):
-        return legacy
-    return None
+    if not pid or not pid_alive(int(pid)):
+        return {}
+    if legacy.get("status") not in _ACTIVE_STATUSES:
+        return {}
+    migrated = dict(legacy)
+    migrated["session_key"] = key
+    migrated["migrated_from"] = _STATE_FILENAME
+    migrated["updated_at"] = time.time()
+    write_state(migrated, key)
+    return migrated
 
 
-def status(session_key: str | None = None) -> dict[str, Any]:
+def _read_state_for_request(
+    session_key: str | None,
+    thread_id: str | None = None,
+) -> tuple[str | None, dict[str, Any]]:
     key = _sanitize_key(session_key)
     state = read_state(key)
+    if (
+        state
+        and thread_id
+        and str(state.get("thread_id") or "")
+        not in ("", str(thread_id))
+    ):
+        state = dict(state)
+        state["_session_key_conflict"] = True
+        return key, state
+    if state or not thread_id:
+        return key, state
+    migrated = _migrate_legacy_state(thread_id, key)
+    return key, migrated
+
+
+def status(
+    session_key: str | None = None,
+    *,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    key, state = _read_state_for_request(session_key, thread_id)
+    if state.get("_session_key_conflict"):
+        return {
+            "ok": False,
+            "running": False,
+            "status": "conflict",
+            "error": "SESSION_KEY_CONFLICT",
+            "message": "会话 key 属于另一个 thread，拒绝读取其语音状态",
+            "hint": "使用当前 MCP 请求派生的 session key",
+            "session_key": key,
+        }
     pid = state.get("pid")
     alive = bool(pid) and pid_alive(int(pid))
-    if key is not None and not alive:
-        legacy = _legacy_running_state(key)
-        if legacy is not None:
-            return _public_state(legacy, True)
     if not state:
         return {
             "ok": True, "running": False, "status": "stopped", "pid": None,
@@ -423,20 +422,24 @@ def _terminate(pid: int) -> None:
         pass
 
 
-def stop(session_key: str | None = None) -> dict[str, Any]:
-    key = _sanitize_key(session_key)
-    state = read_state(key)
+def stop(
+    session_key: str | None = None,
+    *,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    key, state = _read_state_for_request(session_key, thread_id)
+    if state.get("_session_key_conflict"):
+        return {
+            "ok": False,
+            "stopped": False,
+            "running": False,
+            "error": "SESSION_KEY_CONFLICT",
+            "message": "会话 key 属于另一个 thread，拒绝停止其语音监听",
+            "hint": "使用当前 MCP 请求派生的 session key",
+            "session_key": key,
+        }
     pid = state.get("pid")
     alive = bool(pid) and pid_alive(int(pid))
-    if key is not None and not alive:
-        # 旧版 MCP 服务起的守护进程没有 session_key（voice-auto.json），
-        # 新会话按自己的 key 停不掉它，会导致“点了停止还在继续听”。
-        legacy = _legacy_running_state(key)
-        if legacy is not None:
-            key = None
-            state = legacy
-            pid = legacy.get("pid")
-            alive = True
     if alive:
         _terminate(int(pid))
     deadline = time.monotonic() + 1.5
@@ -450,6 +453,17 @@ def stop(session_key: str | None = None) -> dict[str, Any]:
         state["updated_at"] = time.time()
         state["running"] = False
         write_state(state, key)
+        if state.get("migrated_from") == _STATE_FILENAME:
+            legacy = read_state(None)
+            if (
+                str(legacy.get("thread_id") or "") == str(state.get("thread_id") or "")
+                and int(legacy.get("pid") or 0) == int(state.get("pid") or 0)
+            ):
+                legacy["status"] = "stopped"
+                legacy["stop_reason"] = state["stop_reason"]
+                legacy["running"] = False
+                legacy["updated_at"] = state["updated_at"]
+                write_state(legacy, None)
     return {
         "ok": not still,
         "stopped": bool(alive) and not still,
@@ -462,11 +476,15 @@ def stop(session_key: str | None = None) -> dict[str, Any]:
 def stop_all() -> dict[str, Any]:
     """停止所有会话的后台监听，并通知所有悬浮窗暂停本地监听。"""
     sessions: list[dict[str, Any]] = []
+    stopped_pids: set[int] = set()
     for key, state in _iter_states():
         pid = state.get("pid")
         alive = bool(pid) and pid_alive(int(pid))
-        if alive:
+        if alive and int(pid) not in stopped_pids:
             _terminate(int(pid))
+            stopped_pids.add(int(pid))
+        elif alive:
+            alive = False
         state = dict(state)
         state["status"] = "stopped"
         state["stop_reason"] = state.get("stop_reason") or "widget_closed"
@@ -504,10 +522,10 @@ def start(
     thread_id: str | None = None,
     language: str | None = None,
     session_key: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     global _child
 
-    key = _sanitize_key(session_key)
     tid = str(thread_id or "").strip() or latest_thread_id()
     if not tid:
         return {
@@ -515,7 +533,20 @@ def start(
             "message": "没有找到当前的 Codex 会话",
             "hint": "在 Codex 会话里使用本技能，或显式传 thread_id",
         }
-    state = read_state(key)
+    # 会话 key 由 thread 派生：同一项目里两个会话的 thread 不同，key 就不同，
+    # 不会再把语音投到别的会话；显式传入的 session_key 仍然优先（测试/调试）。
+    key = _sanitize_key(session_key) or session_key_for(tid)
+    _, state = _read_state_for_request(key, tid)
+    if state.get("_session_key_conflict"):
+        return {
+            "ok": False,
+            "running": False,
+            "error": "SESSION_KEY_CONFLICT",
+            "message": "会话 key 属于另一个 thread，拒绝覆盖其语音状态",
+            "hint": "使用当前 thread 派生的 session key",
+            "session_key": key,
+            "thread_id": state.get("thread_id"),
+        }
     pid = state.get("pid")
     if pid and pid_alive(int(pid)):
         if state.get("thread_id") == tid and state.get("status") in _ACTIVE_STATUSES:
@@ -523,25 +554,16 @@ def start(
             out["session_key"] = out.get("session_key") or key
             out["already_running"] = True
             return out
-        stop(key)
-
-    # 同一个 thread 已经有一个别 key（或旧版无后缀）的守护进程在跑时直接复用，
-    # 不要再开第二个麦克风采集进程，否则两路转写一起投递。
-    if key is not None:
-        for other_key, other in _iter_states():
-            if other_key == key:
-                continue
-            other_pid = other.get("pid")
-            if (
-                other.get("thread_id") == tid
-                and other.get("status") in _ACTIVE_STATUSES
-                and other_pid
-                and pid_alive(int(other_pid))
-            ):
-                out = _public_state(other, True)
-                out["session_key"] = out.get("session_key") or other_key
-                out["already_running"] = True
-                return out
+        return {
+            "ok": False,
+            "running": True,
+            "error": "SESSION_KEY_CONFLICT",
+            "message": "会话 key 已被另一个 thread 占用，拒绝覆盖其语音监听",
+            "hint": "删除旧状态文件或使用当前 thread 派生的 session key",
+            "session_key": key,
+            "thread_id": state.get("thread_id"),
+            "pid": int(pid),
+        }
 
     log_file = log_path(key)
     try:
@@ -553,11 +575,13 @@ def start(
     command = [
         sys.executable, "-m", "computer_use.voice", "auto",
         "--thread", tid, "--parent-pid", str(os.getpid()),
+        "--session-key", key,
     ]
-    if key:
-        command += ["--session-key", key]
     if language:
         command += ["--language", language]
+    label = (project or Path.cwd().name or "").strip()
+    if label:
+        command += ["--project", label]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "env": _child_environment(),
@@ -665,6 +689,7 @@ def run_auto(
     parent_pid: int | None = None,
     handle_signals: bool = True,
     session_key: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     from .capture import MicError, record_utterance
     from .pipeline import VoiceSession
@@ -685,12 +710,14 @@ def run_auto(
         "pid": os.getpid(),
         "session_key": key,
         "thread_id": thread_id,
+        "project": project,
         "language": language,
         "status": "starting",
         "started_at": time.time(),
         "updated_at": time.time(),
         "delivered": 0,
         "last_transcript": None,
+        "first_transcript": None,
         "stt_provider": None,
     }
     write_state(state, key)
@@ -764,6 +791,8 @@ def run_auto(
                 break
             result = deliver(text, thread_id)
             state["last_transcript"] = text
+            if not state.get("first_transcript"):
+                state["first_transcript"] = text
             state["updated_at"] = time.time()
             state["last_result"] = result
             if result.get("ok"):

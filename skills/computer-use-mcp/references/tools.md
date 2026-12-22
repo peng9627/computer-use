@@ -96,17 +96,17 @@
 
 - `voice_auto_start(thread_id=None, language=None)`：起一个后台守护进程（脱离 MCP 进程存活），
   循环「录音 → 转写」；每句话经 `codex queue --thread <id>` 写成当前 Codex 会话的一条用户消息，
-  再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息形如 `[语音] 请打开浏览器`，并附带
-  “请先调用 `voice_speak` 朗读简短口头版”的提示。
-- `thread_id` 留空时优先读取 `CODEX_THREAD_ID`；没有该环境变量时读 `~/.codex/state_*.sqlite` 的
-  `threads` 表，按 MCP 进程的工作目录匹配 + `updated_at` 最近优先；没有数据库时退回最新的
-  `~/.codex/sessions/**/*.jsonl`。
+  再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附带“请先调用 `voice_speak`
+  朗读简短口头版”的提示；设置 `COMPUTER_USE_VOICE_REPLY_HINT = "off"` 可去掉该提示。
+- `thread_id` 留空时使用当前 MCP 请求的 `threadId`，由中间件自动传入；非 MCP CLI 场景才读取
+  `CODEX_THREAD_ID` / `CODEX_SESSION_ID`。不会通过工作目录、数据库最近时间或最新文件猜测会话。
 - 说“停止监听 / 退出语音 / 关闭监听 / stop listening”时守护进程自行退出，这句话不会入队。
   `voice_auto_stop()` 手动结束当前会话（幂等）；`voice_auto_status()` 返回 `running`、`pid`、`thread_id`、
   `delivered`、`last_transcript`、`status`（`starting` / `listening` / `stopped` / `error`）。
 - 每个会话的状态文件为 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为
-  `voice-auto-<session-key>.log`（Windows 在 `%APPDATA%/computer-use`）。关闭任一悬浮窗会调用
-  `stop_all()` 停止所有会话的自动监听并广播暂停其他悬浮窗；MCP 服务退出只停自己的会话。
+  `voice-auto-<session-key>.log`（Windows 在 `%APPDATA%/computer-use`）。所有 MCP 会话共用一个悬浮面板，
+  面板按项目列出会话。关闭某一行只停止并隐藏该会话，关闭面板窗口才会调用 `stop_all()` 停止全部会话；
+  MCP 服务退出只移除自己的会话行。
   `voice_auto_start` 返回 `ok: false` 时看 `error`：`THREAD_NOT_FOUND`、
   `CODEX_CLI_NOT_FOUND`、`VOICE_AUTO_EXITED`（附日志尾部）、`MIC_ERROR`、`ConfigError`。
 - 守护进程随 MCP 进程退出而退出（`--parent-pid` 看门狗），不调用 LLM；转写失败只记 `last_error`

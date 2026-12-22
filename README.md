@@ -29,7 +29,7 @@
 | MCP 工具面 | ✅ 15 个工具注册成功，工具层端到端验证通过（`quick` / `act_sequence` / `voice_listen` / `voice_next` / `voice_speak` / `voice_auto_start` / `voice_auto_stop` / `voice_auto_status`） |
 | 快命令与批量动作 | ✅ 单测与 MCP 工具层验证：中英固定句式本地解析、重复滚动 15s 窗口、最多 50 步的批量执行与失败即停；都复用原有 Dispatcher 安全链 |
 | 语音输入 | ✅ 端点检测、提前转写复用、MCP 工具、CLI 与 macOS 真实麦克风回环已测（系统朗读 → 内建麦克风 → STT 得到“请帮我打开浏览器。”）；Windows 端到端仍待 Windows 真机 |
-| 语音输出与悬浮控制 | ✅ macOS 实测 MCP `voice_speak`、系统 TTS 回环与悬浮窗开始 / 暂停；多会话独立窗口、队列隔离与关窗全局停止已有自动化测试；Windows 分支有自动化测试，待真机验收 |
+| 语音输出与悬浮控制 | ✅ macOS 实测 MCP `voice_speak`、系统 TTS 回环与悬浮面板开始 / 暂停；多会话列表、thread 隔离、队列隔离与关窗全局停止已有自动化测试；Windows 分支有自动化测试，待真机验收 |
 | 第三方模型与技能/插件 | ✅ 任意 OpenAI 兼容 Chat Completions 客户端已用本地回环 HTTP 验证；Agent Skill、Claude Code 插件清单与安装脚本已测；未对真实第三方服务或 Claude CLI 做端到端验证 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
 | 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
@@ -121,11 +121,11 @@ computer-use-voice widget --execute
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 使用 macOS `say` 或 Windows `System.Speech` 朗读答案。
 
-MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音窗跟随 MCP 会话：每个会话有独立窗口，标题显示项目名和会话 key，多个窗口纵向错开；首次调用 computer-use 工具时自动出现，MCP 服务退出时只关闭自己的窗口并停止自己的监听。每个窗口的「开始监听 / 暂停监听」只控制当前会话，另有「关闭」按钮；点关闭、窗口 X 或 Esc 会停止所有会话的自动监听和本地监听，其他窗口保留但暂停。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
+MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」及「关闭」按钮。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
 
 悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。每个会话的转写队列相互隔离；在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
 
-在 Codex 里用 `@computer-use-mcp` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`computer-use-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息（以 `[语音]` 开头，并提示先用 `voice_speak` 朗读简短口头回答），再用 `codex://threads/wake/<id>` 唤醒桌面端派发。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态文件为 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
+在 Codex 里用 `@computer-use-mcp` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`computer-use-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息，再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附加语音回复提示，要求宿主先调用 `voice_speak` 朗读简短口头回答。设置 `COMPUTER_USE_VOICE_REPLY_HINT = "off"` 可去掉该提示。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态文件为 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
 
 转写端点和朗读音色放在插件自己的用户级配置文件里，不绑定 Codex，也不依赖某个 agent 的私有配置。默认路径是：
 
@@ -143,6 +143,7 @@ COMPUTER_USE_STT_LANGUAGE = "zh"
 COMPUTER_USE_STT_API_KEY = ""
 
 COMPUTER_USE_TTS_VOICE = ""
+COMPUTER_USE_VOICE_REPLY_HINT = "off"
 ```
 
 优先级从高到低是：命令行或调用参数 → 同名环境变量 → 配置文件 → 默认值。把密钥写在用户文件里时，macOS / Linux 可执行 `chmod 600 ~/.config/computer-use/computer-use-mcp.conf`。
@@ -155,6 +156,7 @@ COMPUTER_USE_TTS_VOICE = ""
 | `COMPUTER_USE_STT_MODEL` | 转写模型名，默认 `whisper-1` |
 | `COMPUTER_USE_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
 | `COMPUTER_USE_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。macOS 调 `say`，Windows 调 `System.Speech` |
+| `COMPUTER_USE_VOICE_REPLY_HINT` | 是否在语音转写末尾附加“先调用 `voice_speak`”提示；`on` 开启，`off` 关闭。关闭后仍可直接调用 `voice_speak` |
 
 macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `COMPUTER_USE_STT_BASE_URL` 配置的 OpenAI 兼容接口。`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 

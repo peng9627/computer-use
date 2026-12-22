@@ -11,6 +11,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -487,4 +488,260 @@ class FloatingVoiceWidget:
                 target=self._watch_parent, daemon=True,
                 name="computer-use-widget-parent-watch",
             ).start()
+        self.root.mainloop()
+
+
+class VoicePanel:
+    """全机唯一的置顶语音面板：列表展示所有 MCP 会话，每行独立开始/暂停/关闭。
+
+    行数据来自 :mod:`computer_use.voice.registry`（MCP 进程登记）与各会话的
+    ``voice-auto-<key>.json`` 状态文件；关闭窗口会停止全部会话的监听。
+    """
+
+    BG = FloatingVoiceWidget.BG
+    BORDER = FloatingVoiceWidget.BORDER
+    TEXT = FloatingVoiceWidget.TEXT
+    MUTED = FloatingVoiceWidget.MUTED
+    START = FloatingVoiceWidget.START
+    STOP = FloatingVoiceWidget.STOP
+    ROW_BG = "#1F2937"
+
+    def __init__(
+        self,
+        *,
+        language: str | None = None,
+        managed: bool = True,
+    ) -> None:
+        import tkinter as tk
+
+        from . import registry
+
+        self.tk = tk
+        self.language = language
+        self._managed = managed
+        self._closed = False
+        self._rows: dict[str, dict[str, Any]] = {}
+        self._tick_count = 0
+        self._idle_ticks = 0
+        self._last_beat = 0.0
+
+        self.root = tk.Tk()
+        self.root.title("语音监听")
+        self.root.resizable(False, False)
+        self.root.configure(bg=self.BG)
+        self.root.attributes("-topmost", True)
+        try:
+            self.root.attributes("-alpha", 0.97)
+        except tk.TclError:
+            pass
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+        self._family = family
+
+        card = tk.Frame(
+            self.root, bg=self.BG, highlightbackground=self.BORDER,
+            highlightcolor=self.BORDER, highlightthickness=1,
+        )
+        card.pack(fill="both", expand=True)
+        self.header_var = tk.StringVar(value="语音监听 · 等待会话…")
+        header = tk.Label(
+            card, textvariable=self.header_var, bg=self.BG, fg=self.TEXT,
+            font=(family, 12, "bold"), anchor="w", padx=14, pady=8,
+        )
+        header.pack(fill="x")
+        self.list_frame = tk.Frame(card, bg=self.BG)
+        self.list_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.empty_label = tk.Label(
+            self.list_frame, text="暂无会话", bg=self.BG, fg=self.MUTED,
+            font=(family, 11), padx=6, pady=12, anchor="w",
+        )
+
+        self.root.update_idletasks()
+        width = 420
+        x = max(16, self.root.winfo_screenwidth() - width - 24)
+        self.root.geometry(f"{width}x120+{x}+72")
+        self.root.bind("<Escape>", lambda _event: self.close())
+        registry.write_panel_pid(os.getpid())
+        self._last_beat = time.time()
+        self.root.after(100, self._tick)
+
+    # -- 渲染 -------------------------------------------------------------
+    def _short(self, text: Any, limit: int) -> str:
+        clean = " ".join(str(text or "").split())
+        return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+    @staticmethod
+    def _status_text(state: dict[str, Any]) -> str:
+        if state.get("running"):
+            status = str(state.get("status") or "listening")
+            return "正在监听" if status == "listening" else "正在启动…"
+        status = str(state.get("status") or "stopped")
+        if status == "error":
+            return "出错：" + str(state.get("error") or "未知错误")
+        return "已暂停"
+
+    def _make_row(self, entry: dict[str, Any], label: str) -> dict[str, Any]:
+        tk = self.tk
+        key = str(entry.get("session_key") or "")
+        row_bg = self.ROW_BG
+        frame = tk.Frame(self.list_frame, bg=row_bg, highlightbackground=self.BORDER,
+                         highlightthickness=1)
+        frame.pack(fill="x", pady=(0, 6))
+        top = tk.Frame(frame, bg=row_bg)
+        top.pack(fill="x", padx=10, pady=(6, 0))
+        title = tk.Label(top, text=label, bg=row_bg, fg=self.TEXT,
+                         font=(self._family, 12, "bold"), anchor="w")
+        title.pack(side="left")
+        status_var = tk.StringVar(value="已暂停")
+        status = tk.Label(top, textvariable=status_var, bg=row_bg, fg=self.MUTED,
+                          font=(self._family, 10), anchor="e")
+        status.pack(side="right")
+        first_var = tk.StringVar(value="")
+        first = tk.Label(frame, textvariable=first_var, bg=row_bg, fg=self.MUTED,
+                         font=(self._family, 10), anchor="w", justify="left",
+                         wraplength=380)
+        first.pack(fill="x", padx=10, pady=(2, 4))
+        buttons = tk.Frame(frame, bg=row_bg)
+        buttons.pack(fill="x", padx=10, pady=(0, 6))
+        toggle_var = tk.StringVar(value="开始监听")
+        toggle = tk.Label(buttons, textvariable=toggle_var, bg=self.START, fg="white",
+                          font=(self._family, 11, "bold"), padx=12, pady=5, cursor="hand2")
+        toggle.bind("<Button-1>", lambda _e, k=key: self._toggle(k))
+        toggle.pack(side="left")
+        close_btn = tk.Label(buttons, text="关闭", bg=row_bg, fg=self.MUTED,
+                             font=(self._family, 11), padx=10, pady=5, cursor="hand2")
+        close_btn.bind("<Button-1>", lambda _e, k=key: self._close_row(k))
+        close_btn.pack(side="left", padx=(8, 0))
+        return {
+            "frame": frame, "title": title, "status_var": status_var,
+            "first_var": first_var, "toggle": toggle, "toggle_var": toggle_var,
+            "close": close_btn, "running": False,
+        }
+
+    def _labels(self, rows: list[dict[str, Any]]) -> dict[str, str]:
+        counts: dict[str, int] = {}
+        for entry in rows:
+            project = str(entry.get("project") or "未命名项目")
+            counts[project] = counts.get(project, 0) + 1
+        out: dict[str, str] = {}
+        for entry in rows:
+            project = str(entry.get("project") or "未命名项目")
+            key = str(entry.get("session_key") or "")
+            if counts[project] > 1:
+                out[key] = f"{project} · {key}"
+            else:
+                out[key] = project
+        return out
+
+    def _refresh(self) -> None:
+        from . import registry
+
+        rows = registry.visible_sessions()
+        labels = self._labels(rows)
+        wanted = [str(entry.get("session_key") or "") for entry in rows]
+        if wanted != list(self._rows.keys()):
+            for row in self._rows.values():
+                try:
+                    row["frame"].destroy()
+                except self.tk.TclError:
+                    pass
+            self._rows = {}
+            if not rows:
+                self.empty_label.pack(anchor="w")
+            else:
+                self.empty_label.pack_forget()
+            for entry in rows:
+                key = str(entry.get("session_key") or "")
+                self._rows[key] = self._make_row(entry, labels.get(key, key))
+            self.root.update_idletasks()
+            self.root.geometry(
+                f"420x{max(96, 56 + 92 * len(rows))}+"
+                f"{max(16, self.root.winfo_screenwidth() - 444)}+72"
+            )
+        for entry in rows:
+            key = str(entry.get("session_key") or "")
+            row = self._rows.get(key)
+            if row is None:
+                continue
+            state = entry.get("state") or {}
+            running = bool(state.get("running"))
+            row["status_var"].set(self._status_text(state))
+            first_text = state.get("first_transcript") or state.get("last_transcript") or ""
+            row["first_var"].set(self._short(first_text, 48) if first_text else "（还没有语音）")
+            if running != row["running"]:
+                row["running"] = running
+                row["toggle_var"].set("暂停监听" if running else "开始监听")
+                row["toggle"].configure(bg=self.STOP if running else self.START)
+        self.header_var.set(f"语音监听 · {len(rows)} 个会话")
+
+    # -- 动作 -------------------------------------------------------------
+    def _toggle(self, key: str) -> None:
+        from . import auto, registry
+
+        state = auto.status(key)
+        if state.get("running"):
+            auto.stop(key)
+            return
+        entry = registry.read_entry(key)
+        thread_id = str(entry.get("thread_id") or state.get("thread_id") or "").strip()
+        if not thread_id:
+            return
+        auto.start(
+            thread_id=thread_id, language=self.language,
+            session_key=key, project=str(entry.get("project") or ""),
+        )
+
+    def _close_row(self, key: str) -> None:
+        from . import auto, registry
+
+        auto.stop(key)
+        registry.mark_closed(key)
+        self._refresh()
+
+    # -- 轮询与生命周期 ---------------------------------------------------
+    def _tick(self) -> None:
+        if self._closed:
+            return
+        from . import registry
+
+        self._tick_count += 1
+        try:
+            self._refresh()
+        except self.tk.TclError:
+            return
+        now = time.time()
+        if now - self._last_beat > 1.5:
+            registry.write_panel_pid(os.getpid())
+            self._last_beat = now
+        if self._tick_count % 5 == 0:
+            from . import auto
+
+            registry.prune_dead()
+            alive = any(
+                auto.pid_alive(int(entry.get("pid") or 0))
+                for entry in registry.entries()
+            )
+            self._idle_ticks = 0 if alive else self._idle_ticks + 1
+            if self._idle_ticks >= 8:
+                self.close(broadcast=False)
+                return
+        self.root.after(300, self._tick)
+
+    def close(self, *, broadcast: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.root.destroy()
+        except self.tk.TclError:
+            pass
+        from . import auto, registry
+
+        if broadcast:
+            auto.stop_all()
+            registry.mark_all_closed()
+            registry.mark_panel_closed()
+        registry.clear_panel_pid(os.getpid())
+
+    def run(self) -> None:
         self.root.mainloop()

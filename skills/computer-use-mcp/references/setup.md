@@ -163,17 +163,17 @@ computer-use-voice auto-stop [--session-key <key>]    # 只停当前/指定会�
 computer-use-voice auto-stop --all                # 停止所有会话的后台监听
 ```
 
-悬浮按钮需要带 Tk 的 Python（Windows 官方安装包默认包含；macOS 可另装 `python-tk`）。每个 MCP 会话
-有独立悬浮窗，标题显示项目名和会话 key，多个窗口纵向错开；首次调用 computer-use-mcp 工具时自动出现，
-MCP 服务退出时只关闭自己的窗口并停止自己的监听。上面的 `computer-use-voice widget` 只用于脱离 MCP 的手动启动。
-点击「开始监听」后会持续监听并自动识别每一句，点击「暂停监听」立即关闭当前会话麦克风。
-每个窗口还有「关闭」按钮；点关闭、窗口 X 或 Esc 会停止所有会话的自动监听和本地监听（其他窗口保留但暂停）。
+悬浮按钮需要带 Tk 的 Python（Windows 官方安装包默认包含；macOS 可另装 `python-tk`）。所有 MCP 会话
+共用一个悬浮面板，首次调用 computer-use-mcp 工具时自动出现，列表按项目显示每个会话的首次语音文字、
+监听状态和按钮。MCP 服务退出时只移除自己的会话行并停止自己的监听。上面的
+`computer-use-voice widget` 只用于脱离 MCP 的手动启动。点击行内「开始监听」后会持续监听并自动识别每一句，
+点击「暂停监听」立即关闭该会话麦克风。「关闭」只隐藏并停止当前行，关闭面板窗口或按 Esc 才会停止所有会话。
 运行期间静音只有本地端点检测，不请求 STT；暂停后不再请求 STT。按钮本身不调用 LLM，未命中本地快命令的
 转写会显示并复制到剪贴板。
 
 在 Codex 里用 `@computer-use-mcp` 提及本技能后，agent 第一步调用 `voice_auto_start()`：它在后台起一个
 守护进程（`computer-use-voice auto --thread <id>`），循环录音 → 转写，每句话用 `codex queue` 写成当前
-会话的一条用户消息（以 `[语音]` 开头，并提示先用 `voice_speak` 朗读简短口头回答），再用
+会话的一条用户消息，再用
 `codex://threads/wake/<id>` 唤醒桌面端派发。说“停止监听 / 退出语音”时守护自己退出，也可调用
 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态在
 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`，队列为

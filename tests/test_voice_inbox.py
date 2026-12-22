@@ -5,8 +5,17 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
+
 from computer_use.mcp_server import ComputerUse
 from computer_use.voice import inbox
+
+
+@pytest.fixture(autouse=True)
+def isolate_voice_inbox(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
 
 
 def test_voice_next_reads_transcript_from_latest_widget_session():

@@ -1,7 +1,9 @@
-"""MCP 会话按需管理悬浮语音窗子进程。
+"""MCP 会话按需管理统一悬浮面板子进程。
 
-MCP server 在第一次收到工具调用时启动悬浮窗，因此它只随使用 MCP 的会话出现；
-子进程通过 stdin 管道感知 MCP 进程退出，宿主退出时窗口自动关闭。
+所有会话共用一个置顶面板（列表形式，每个会话一行）：MCP server 在收到带 ``threadId``
+的工具调用时先在会话注册表登记一行，再确保面板进程已启动；面板常驻，宿主退出后
+对应行自动消失，全部宿主退出后面板自行关闭。用户关闭面板会写 closed 标记，宿主
+不会自动把它加回来，直到再次 @ 插件（``voice_auto_start`` → ``reopen``）。
 """
 
 from __future__ import annotations
@@ -19,15 +21,24 @@ _START_FAILURE_WINDOW = 5.0
 
 
 def widget_command(
+    *,
+    panel: bool = True,
     session_key: str | None = None,
     session_label: str | None = None,
 ) -> list[str]:
     command = [sys.executable, "-m", "computer_use.voice", "widget", "--managed"]
+    if panel and not session_key:
+        command.append("--panel")
     if session_key:
         command += ["--session-key", session_key]
     if session_label:
         command += ["--session-label", session_label]
     return command
+
+
+def _clean_project(label: str | None) -> str:
+    text = " ".join(str(label or "").split())
+    return text[:60]
 
 
 class VoiceWidgetHost:
@@ -40,13 +51,21 @@ class VoiceWidgetHost:
         env: dict[str, str] | None = None,
         popen: Callable[..., Any] | None = None,
         retry_seconds: float = 30.0,
-        session_key: str | None = None,
         session_label: str | None = None,
+        session_key: str | None = None,
+        panel: bool = False,
     ) -> None:
+        self._session_key = session_key
+        self._panel = bool(panel and not session_key)
         self._command = (
             list(command) if command is not None
-            else widget_command(session_key, session_label)
+            else widget_command(
+                panel=self._panel,
+                session_key=session_key,
+                session_label=session_label,
+            )
         )
+        self._default_label = _clean_project(session_label)
         self._base_env = env
         self._popen = popen or subprocess.Popen
         self._retry_seconds = retry_seconds
@@ -56,6 +75,7 @@ class VoiceWidgetHost:
         self._last_error: str | None = None
         self._dismissed = False
         self._lock = threading.Lock()
+        self._session_keys: set[str] = set()
 
     def _environment(self) -> dict[str, str]:
         env = dict(os.environ if self._base_env is None else self._base_env)
@@ -75,9 +95,35 @@ class VoiceWidgetHost:
     def _dismissed_result() -> dict[str, Any]:
         return {"ok": True, "running": False, "pid": None, "dismissed": True}
 
-    def ensure_started(self) -> dict[str, Any]:
+    def ensure_started(
+        self,
+        *,
+        session_key: str | None = None,
+        thread_id: str | None = None,
+        project: str | None = None,
+        reopen: bool = False,
+    ) -> dict[str, Any]:
+        """登记当前会话并确保共享面板在跑；关闭过面板时只有 reopen=True 才重开。"""
+        from . import registry
+
+        if session_key and thread_id:
+            self._session_keys.add(session_key)
+            registry.register(
+                session_key, thread_id,
+                _clean_project(project or self._default_label) or thread_id[:8],
+            )
+            if reopen:
+                registry.reopen_session(session_key)
+        if reopen:
+            registry.clear_panel_closed()
+        elif registry.panel_closed():
+            return self._dismissed_result()
+        existing = registry.panel_pid()
+        if existing is not None and (self._process is None or self._process.poll() is not None):
+            self._process = None
+            return {"ok": True, "running": True, "pid": existing}
         with self._lock:
-            if self._dismissed:
+            if self._dismissed and not reopen:
                 return self._dismissed_result()
             proc = self._process
             if proc is not None:
@@ -86,8 +132,6 @@ class VoiceWidgetHost:
                     return self._running(proc)
                 self._process = None
                 if code == 0:
-                    # 用户主动关闭悬浮窗：本 MCP 会话内不再自动弹出，
-                    # 只有显式重新开启语音监听（reopen）才会恢复。
                     self._dismissed = True
                     self._last_error = None
                     return self._dismissed_result()
@@ -118,6 +162,28 @@ class VoiceWidgetHost:
                 self._last_error = f"无法启动悬浮语音窗：{exc}"
                 self._retry_at = time.monotonic() + self._retry_seconds
                 return {"ok": False, "running": False, "error": self._last_error}
+            if self._panel:
+                # 另一个会话可能抢先起了面板：等它写出心跳后直接复用，不再多开窗口。
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    existing = registry.panel_pid()
+                    if existing is not None:
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if existing is not None:
+                    try:
+                        stream = getattr(proc, "stdin", None)
+                        if stream is not None:
+                            stream.close()
+                    except (OSError, ValueError):
+                        pass
+                    self._process = None
+                    self._started_at = time.monotonic()
+                    self._retry_at = 0.0
+                    self._last_error = None
+                    return {"ok": True, "running": True, "pid": existing}
             self._process = proc
             self._started_at = time.monotonic()
             self._retry_at = 0.0
@@ -133,7 +199,7 @@ class VoiceWidgetHost:
             self._dismissed = False
             self._retry_at = 0.0
             self._last_error = None
-        return self.ensure_started()
+        return self.ensure_started(reopen=True)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -153,9 +219,15 @@ class VoiceWidgetHost:
             }
 
     def stop(self) -> dict[str, Any]:
+        from . import registry
+
+        for key in tuple(self._session_keys):
+            registry.remove(key, owner_pid=os.getpid())
         with self._lock:
             proc = self._process
             self._process = None
+        if self._panel and registry.visible_sessions():
+            return {"ok": True, "stopped": False, "shared": True}
         if proc is None:
             return {"ok": True, "stopped": False}
         stream = getattr(proc, "stdin", None)
@@ -181,7 +253,8 @@ class VoiceWidgetHost:
 
 
 def widget_activity_middleware(host: VoiceWidgetHost):
-    """在 MCP 首次工具调用时显示悬浮窗；非工具请求不触发。"""
+    """在 MCP 工具调用时登记当前会话并显示统一面板；非工具请求不触发。"""
+    from . import session as voice_session
 
     def _tool_name(ctx: Any) -> str:
         params = getattr(ctx, "params", None)
@@ -193,6 +266,24 @@ def widget_activity_middleware(host: VoiceWidgetHost):
 
     async def middleware(ctx: Any, call_next: Callable[..., Any]) -> Any:
         if getattr(ctx, "method", "") == "tools/call":
+            meta = getattr(ctx, "meta", None)
+            thread_id = voice_session.extract_thread_id(meta)
+            if thread_id:
+                key = voice_session.session_key_for(thread_id)
+                try:
+                    if _tool_name(ctx) == "voice_auto_start":
+                        host.ensure_started(
+                            session_key=key, thread_id=thread_id, reopen=True,
+                        )
+                    else:
+                        host.ensure_started(session_key=key, thread_id=thread_id)
+                except Exception:  # noqa: BLE001 - 浮窗失败不能阻断桌面工具
+                    pass
+                handle = voice_session.set_current_thread_id(thread_id)
+                try:
+                    return await call_next(ctx)
+                finally:
+                    voice_session.reset_current_thread_id(handle)
             if _tool_name(ctx) == "voice_auto_start":
                 host.reopen()
             else:

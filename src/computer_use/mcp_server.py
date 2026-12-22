@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from pathlib import Path
@@ -113,7 +114,8 @@ class ComputerUse:
         *,
         session_key: str | None = None,
     ) -> None:
-        self.session_key = session_key
+        #: 显式传入的会话 key（测试/调试）；为空时按每次请求的 threadId 动态派生。
+        self._session_key = session_key
         self.resolver = Resolver()
         self.dispatcher = Dispatcher(self.resolver)
         # 每次构造时重新解析：导入期算成常量会让 ``COMPUTER_USE_HOME`` 改了也不生效。
@@ -140,6 +142,38 @@ class ComputerUse:
         #: 悬浮语音窗事件队列的读取位置；每个 MCP server 各自维护游标。
         self._voice_inbox_session: str | None = None
         self._voice_inbox_cursor = 0
+
+    @property
+    def session_key(self) -> str | None:
+        """当前请求的会话 key：显式覆盖 > 请求 threadId 派生 > 环境变量派生。
+
+        三者都没有时返回 None（对应无后缀的默认状态/队列文件，兼容 CLI 用法）。
+        """
+        if self._session_key is not None:
+            return self._session_key
+        from .voice import session as voice_session
+
+        thread = voice_session.current_thread_id()
+        if thread:
+            return voice_session.session_key_for(thread)
+        for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            value = os.environ.get(name, "").strip()
+            if value:
+                return voice_session.session_key_for(value)
+        return None
+
+    def voice_thread_id(self) -> str | None:
+        """当前请求所属的宿主会话 id（Codex threadId 或环境变量兜底）。"""
+        from .voice import session as voice_session
+
+        thread = voice_session.current_thread_id()
+        if thread:
+            return thread
+        for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            value = os.environ.get(name, "").strip()
+            if value:
+                return value
+        return None
 
     def _bind(self, scope: tuple[int, int | None], snap) -> None:
         """把本次采集产生的 element_id 绑定到作用域，供 act 反查 pid/window。"""
@@ -1318,21 +1352,31 @@ class ComputerUse:
         """开启后台连续语音监听：每句话自动转写后作为用户消息进入当前会话。"""
         from .voice import auto
 
+        tid = str(thread_id or "").strip() or self.voice_thread_id()
         return auto.start(
-            thread_id=thread_id, language=language, session_key=self.session_key,
+            thread_id=tid,
+            language=language,
+            session_key=self._session_key,
+            project=self.voice_project(),
         )
+
+    @staticmethod
+    def voice_project() -> str:
+        from .voice import session as voice_session
+
+        return voice_session.session_label()
 
     def voice_auto_stop(self) -> dict[str, Any]:
         """结束后台连续语音监听守护进程。"""
         from .voice import auto
 
-        return auto.stop(self.session_key)
+        return auto.stop(self.session_key, thread_id=self.voice_thread_id())
 
     def voice_auto_status(self) -> dict[str, Any]:
         """查看后台连续语音监听的状态。"""
         from .voice import auto
 
-        return auto.status(self.session_key)
+        return auto.status(self.session_key, thread_id=self.voice_thread_id())
 
     def act(
         self,
@@ -1452,10 +1496,9 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         from .voice import session as voice_session
         from .voice.widget_host import VoiceWidgetHost, widget_activity_middleware
 
-        voice_session_key = voice_session.session_key()
         widget_host = VoiceWidgetHost(
-            session_key=voice_session_key,
             session_label=voice_session.session_label(),
+            panel=True,
         )
         atexit.register(widget_host.stop)
         app.middleware.append(widget_activity_middleware(widget_host))
@@ -1697,12 +1740,13 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         不要先探索或操作窗口、不要接着做上一轮的任务（也不用等用户说“开始监听”）。
         成功后只回一句“已开始监听，直接说话就行；说「停止监听」结束”并结束本轮。
         守护进程持续录音 → 转写，每句话经
-        `codex queue` 作为用户消息送进当前 Codex 会话（消息以 `[语音]` 开头）；
-        你收到这样的用户消息时照常规划执行，并先用 voice_speak 朗读简短口头回答。
+        `codex queue` 作为用户消息送进当前 Codex 会话。默认只发送转写文本，
+        可在插件配置里打开 voice_speak 提示；你收到这样的用户消息时照常规划执行，
+        并先用 voice_speak 朗读简短口头回答。
 
         不需要调用 voice_next 轮询。用户说“停止监听 / 退出语音”时守护进程自己
         退出；也可以用 voice_auto_stop 手动停止，voice_auto_status 查看状态。
-        thread_id 留空时自动定位当前会话（按工作目录 + 最近更新时间）。
+        thread_id 留空时使用当前 MCP 请求的 threadId；非 MCP CLI 场景才读取环境变量。
         返回 running / pid / thread_id；ok=false 时把 message / hint 告诉用户。
         """
         return wrap(cu.voice_auto_start)(thread_id, language)

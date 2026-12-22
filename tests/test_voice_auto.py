@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-
 import pytest
 
 from computer_use.voice import auto
@@ -34,44 +32,26 @@ def test_normal_speech_is_not_a_stop_phrase(text):
 
 def test_format_voice_message_marks_voice_and_asks_for_spoken_reply():
     message = auto.format_voice_message("请打开浏览器")
-    assert message.startswith("[语音] 请打开浏览器")
+    assert message.startswith("请打开浏览器")
+    assert not message.startswith("[语音]")
     assert "voice_speak" in message
 
 
-def test_latest_thread_id_prefers_matching_cwd_and_recent_update(tmp_path, monkeypatch):
-    codex_home = tmp_path / "codex"
-    codex_home.mkdir()
-    db = codex_home / "state_5.sqlite"
-    conn = sqlite3.connect(db)
-    conn.execute("create table threads (id text, cwd text, archived integer, updated_at integer)")
-    conn.executemany(
-        "insert into threads values (?, ?, ?, ?)",
-        [
-            ("thread-other", "/tmp/other-project", 0, 300),
-            ("thread-old", str(tmp_path), 0, 100),
-            ("thread-new", str(tmp_path), 0, 200),
-            ("thread-archived", str(tmp_path), 1, 999),
-        ],
-    )
-    conn.commit()
-    conn.close()
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-
-    assert auto.latest_thread_id(tmp_path) == "thread-new"
-    assert auto.latest_thread_id("/tmp/other-project") == "thread-other"
+def test_format_voice_message_can_disable_reply_hint(monkeypatch):
+    config = auto.config_path()
+    config.write_text('COMPUTER_USE_VOICE_REPLY_HINT = "off"\n', encoding="utf-8")
+    assert auto.format_voice_message("请打开浏览器") == "请打开浏览器"
 
 
-def test_latest_thread_id_falls_back_to_newest_session_file(tmp_path, monkeypatch):
-    codex_home = tmp_path / "codex"
-    day = codex_home / "sessions" / "2026" / "12" / "22"
-    day.mkdir(parents=True)
-    old = day / "rollout-2026-12-22T10-00-00-11111111-1111-1111-1111-111111111111.jsonl"
-    new = day / "rollout-2026-12-22T11-00-00-22222222-2222-2222-2222-222222222222.jsonl"
-    old.write_text("{}", encoding="utf-8")
-    new.write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+def test_latest_thread_id_does_not_guess_from_project_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    assert auto.latest_thread_id(tmp_path) is None
 
-    assert auto.latest_thread_id(tmp_path) == "22222222-2222-2222-2222-222222222222"
+
+def test_latest_thread_id_uses_explicit_environment_only(monkeypatch):
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-from-env")
+    assert auto.latest_thread_id() == "thread-from-env"
 
 
 def test_deliver_queues_message_and_wakes_thread(monkeypatch):
@@ -95,7 +75,8 @@ def test_deliver_queues_message_and_wakes_thread(monkeypatch):
     assert out["ok"] is True and out["queued"] is True
     command = seen["command"]
     assert command[:4] == ["/usr/bin/codex", "queue", "--thread", "thread-1"]
-    assert command[4].startswith("--message=[语音] 请打开浏览器")
+    assert command[4].startswith("--message=请打开浏览器")
+    assert "voice_speak" in command[4]
     assert seen["woke"] == "thread-1"
 
 
@@ -270,11 +251,6 @@ def test_stop_all_stops_every_session_and_broadcasts_marker(monkeypatch):
         assert state["stop_reason"] == "widget_closed"
 
 
-def test_latest_thread_id_prefers_codex_thread_environment(monkeypatch):
-    monkeypatch.setenv("CODEX_THREAD_ID", "thread-from-env")
-    assert auto.latest_thread_id() == "thread-from-env"
-
-
 def test_session_key_reuses_codex_thread_id(monkeypatch):
     monkeypatch.delenv("COMPUTER_USE_SESSION_KEY", raising=False)
     monkeypatch.setenv("CODEX_THREAD_ID", "thread-alpha")
@@ -323,16 +299,16 @@ def test_auto_tools_are_registered_and_not_destructive():
     assert tools["voice_auto_start"].annotations.read_only_hint is False
 
 
-def test_status_with_session_key_sees_legacy_daemon(monkeypatch):
+def test_status_with_session_key_does_not_see_unrelated_legacy_daemon(monkeypatch):
     auto.write_state({"pid": 441, "thread_id": "thread-legacy", "status": "listening"})
     monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) == 441)
 
     out = auto.status("alpha")
 
-    assert out["running"] is True and out["pid"] == 441
+    assert out["running"] is False and out["status"] == "stopped"
 
 
-def test_stop_with_session_key_also_stops_legacy_daemon(monkeypatch):
+def test_stop_with_session_key_does_not_stop_unrelated_legacy_daemon(monkeypatch):
     auto.write_state({"pid": 442, "thread_id": "thread-legacy", "status": "listening"})
     alive = {442}
     monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
@@ -340,8 +316,8 @@ def test_stop_with_session_key_also_stops_legacy_daemon(monkeypatch):
 
     out = auto.stop("alpha")
 
-    assert out["stopped"] is True and alive == set()
-    assert auto.read_state()["status"] == "stopped"
+    assert out["stopped"] is False and alive == {442}
+    assert auto.read_state()["status"] == "listening"
 
 
 def test_start_reuses_legacy_daemon_for_the_same_thread(monkeypatch):
@@ -351,7 +327,7 @@ def test_start_reuses_legacy_daemon_for_the_same_thread(monkeypatch):
     out = auto.start(thread_id="thread-1", session_key="alpha")
 
     assert out["ok"] is True and out["already_running"] is True and out["pid"] == 443
-    assert auto.read_state("alpha") == {}
+    assert auto.read_state("alpha")["migrated_from"] == "voice-auto.json"
 
 
 def test_run_auto_does_not_deliver_when_stopped_during_transcription(monkeypatch):

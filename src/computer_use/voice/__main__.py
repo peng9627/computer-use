@@ -173,15 +173,23 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
     from ..mcp_server import ComputerUse
 
     try:
-        from .widget import FloatingVoiceWidget
+        if getattr(args, "panel", False):
+            from .widget import VoicePanel
 
-        app = FloatingVoiceWidget(
-            ComputerUse(), max_seconds=float(args.seconds),
-            language=args.language, execute=bool(args.execute),
-            managed=bool(getattr(args, "managed", False)),
-            session_key=getattr(args, "session_key", None),
-            session_label=getattr(args, "session_label", None),
-        )
+            app = VoicePanel(
+                language=args.language,
+                managed=bool(getattr(args, "managed", False)),
+            )
+        else:
+            from .widget import FloatingVoiceWidget
+
+            app = FloatingVoiceWidget(
+                ComputerUse(), max_seconds=float(args.seconds),
+                language=args.language, execute=bool(args.execute),
+                managed=bool(getattr(args, "managed", False)),
+                session_key=getattr(args, "session_key", None),
+                session_label=getattr(args, "session_label", None),
+            )
         app.run()
     except Exception as e:  # noqa: BLE001 - CLI 统一返回可读错误
         return {
@@ -201,6 +209,7 @@ def command_auto(args: argparse.Namespace) -> dict[str, Any]:
         device=_parse_device(args.device),
         parent_pid=args.parent_pid,
         session_key=getattr(args, "session_key", None),
+        project=getattr(args, "project", None),
     )
 
 
@@ -254,6 +263,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="命中本地快命令时执行（默认只转写并复制到剪贴板）",
     )
     widget.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    widget.add_argument("--panel", action="store_true", help=argparse.SUPPRESS)
     widget.add_argument("--session-key", help=argparse.SUPPRESS)
     widget.add_argument("--session-label", help=argparse.SUPPRESS)
 
@@ -264,6 +274,7 @@ def _build_parser() -> argparse.ArgumentParser:
     auto.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
     auto.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)
     auto.add_argument("--session-key", help=argparse.SUPPRESS)
+    auto.add_argument("--project", help=argparse.SUPPRESS)
 
     auto_status = sub.add_parser("auto-status", help="查看后台语音监听状态")
     auto_status.add_argument("--session-key", help="只看指定会话")
