@@ -85,13 +85,14 @@
 
 ## voice_speak
 
-- `text` 不能为空；`SAY_PILOT_TTS_PROVIDER` 默认 `system`（macOS `say` / Windows `System.Speech`，音色 `SAY_PILOT_TTS_VOICE`，留空用系统默认）。设为 `api` 时调用 OpenAI 兼容 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，模型 `SAY_PILOT_TTS_MODEL`（默认 `tts-1`），音色 `SAY_PILOT_TTS_API_VOICE`（默认 `alloy`；未设置且 `provider=api` 时沿用 `SAY_PILOT_TTS_VOICE`），密钥 `SAY_PILOT_TTS_API_KEY`。`auto` 先试系统 TTS，失败再回退 API，用户打断后不回退。
+- `text` 不能为空；`SAY_PILOT_TTS_PROVIDER` 默认 `system`（macOS `say` / Windows `System.Speech`，音色 `SAY_PILOT_TTS_VOICE`，留空用系统默认）。设为 `api` 时调用 OpenAI 兼容 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，模型 `SAY_PILOT_TTS_MODEL`（默认 `tts-1`），音色 `SAY_PILOT_TTS_API_VOICE`（默认 `alloy`；未设置且 `provider=api` 时沿用 `SAY_PILOT_TTS_VOICE`），密钥 `SAY_PILOT_TTS_API_KEY`。`auto` 先试系统 TTS，系统合成失败可回退 API。全双工监听器接收播放请求后或用户打断时不重播。
 - 该工具不调用 LLM（`api` 只调用 TTS 语音合成接口），也不操作其它应用；成功返回
   `{ok: true, spoken: true, tts: {engine, provider, voice, api_voice, base_url, model, api_key_set}, chars}`；
   朗读失败返回 `PLATFORM_UNSUPPORTED`，`message` 含 HTTP 状态或连接错误摘要，`hint` 指出要检查的配置项，配置错误返回 `INTERNAL`。
- - 用户在悬浮面板点「打断朗读」时播放进程被终止，返回
-   `{ok: true, spoken: false, interrupted: true, tts: {engine, voice}, chars}`，属于正常打断，
-   不要当作出错重试；静音窗口立即清除，监听继续。
+- 点击面板某行的「打断朗读」会停止该会话的播放，返回 `ok: true`、`spoken: false`、`interrupted: true`。保留其他会话的播放，不重试被打断的朗读。
+- 全双工监听确认用户语音插话时，返回 `ok: true`、`spoken: false`、`interrupted: true`、
+  `barge_in: true`；此时停止旧计划并等待新的语音指令，不要再次调用 `voice_speak` 重试。暂停标记尚未解除时，
+  旧任务新的 `voice_speak` 调用会返回 `VOICE_INTERRUPTED`。
 
 ## voice_next
 
@@ -101,6 +102,14 @@
 - 返回 `transcript` 时把它当作用户这一句的语音指令处理，然后再次调用；`PAUSED` 表示用户暂停了监听，
   `NOT_LISTENING` 表示还没有点击开始，`NO_SPEECH` 表示本次等待超时。
 - 语音是当前会话里的工具结果；`voice_auto_start` 不可用时才用这条兜底路径。
+
+## 实时插话与 VOICE_INTERRUPTED
+
+- 当 `voice_auto_status()` 返回 `full_duplex: true` 时，当前会话在播放期间保持采集，确认插话后停止朗读。同一会话执行动作或等待界面变化时也可以被语音打断。
+- 暂停期间 `act`、`quick`、`act_sequence` 会在下一次动作前返回 `VOICE_INTERRUPTED`；`act_sequence` 还会带
+  `interrupted: true`、`executed` 和 `stopped_early`，未执行的后续步骤不会补跑。`wait_change` 会在等待期间提前退出并报同一错误。
+- 收到 `barge_in: true` 或 `VOICE_INTERRUPTED` 后放弃旧计划，不要重试。新转写经自动模式的 `codex queue` 或手动模式的 `voice_next` 进入会话。仅匹配当前插话的消息能解除暂停。
+- 空转写、识别或投递失败、监听停止后会清理本轮暂停。异常退出的暂停最多保留约 30 秒。已取消的操作批次不会恢复。已经发出的键鼠事件无法撤回，MCP 无法强行终止外部模型推理。
 
 ## voice_auto_start / voice_auto_stop / voice_auto_status
 
@@ -112,7 +121,7 @@
   `CODEX_THREAD_ID` / `CODEX_SESSION_ID`。不会通过工作目录、数据库最近时间或最新文件猜测会话。
 - 说“停止监听 / 退出语音 / 关闭监听 / stop listening”时守护进程自行退出，这句话不会入队。
   `voice_auto_stop()` 手动结束当前会话（幂等）；`voice_auto_status()` 返回 `running`、`pid`、`thread_id`、
-  `delivered`、`last_transcript`、`status`（`starting` / `listening` / `stopped` / `error`）。
+  `delivered`、`last_transcript`、`status`（`starting` / `listening` / `stopped` / `error`）、`full_duplex`，回退时还会记录 `full_duplex_error`。
 - 每个会话的状态文件为 `~/.config/say-pilot/voice-auto-<session-key>.json`，日志为
   `voice-auto-<session-key>.log`（Windows 在 `%APPDATA%/say-pilot`）。所有 MCP 会话共用一个悬浮面板，
   面板按项目列出会话。关闭某一行只停止并隐藏该会话，关闭面板窗口才会调用 `stop_all()` 停止全部会话；

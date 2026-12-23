@@ -23,6 +23,33 @@ def fake_wav(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("override", [None, "explicit"])
+def test_auto_derives_listener_key_from_thread(monkeypatch, capsys, override):
+    from say_pilot.voice import auto, session
+
+    monkeypatch.setattr(auto, "run_auto", lambda thread, **options: {"ok": True, **options})
+    args = ["auto", "--thread", "thread-A"]
+    if override:
+        args += ["--session-key", override]
+    code, out = _run(capsys, args)
+    assert code == 0
+    assert out["session_key"] == (override or session.session_key_for("thread-A"))
+
+
+@pytest.mark.parametrize("command", ["auto-stop", "auto-status"])
+def test_auto_commands_select_same_thread(monkeypatch, capsys, command):
+    from say_pilot.voice import auto, session
+
+    def select(key, *, thread_id=None):
+        return {"ok": True, "key": key, "thread": thread_id}
+
+    monkeypatch.setattr(auto, "stop", select)
+    monkeypatch.setattr(auto, "status", select)
+    code, result = _run(capsys, [command, "--thread", "thread-A"])
+    assert code == 0 and result["thread"] == "thread-A"
+    assert result["key"] == session.session_key_for("thread-A")
+
+
 def test_check_reports_components_without_leaking_keys(monkeypatch, capsys):
     monkeypatch.setenv("SAY_PILOT_STT_API_KEY", "stt-secret-456")
     monkeypatch.setenv("SAY_PILOT_TTS_VOICE", "Tingting")

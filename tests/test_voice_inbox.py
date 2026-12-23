@@ -8,7 +8,7 @@ import time
 import pytest
 
 from say_pilot.mcp_server import SayPilot
-from say_pilot.voice import inbox
+from say_pilot.voice import barge_in, inbox
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +61,32 @@ def test_voice_next_waits_for_new_transcript():
 
     assert out["ok"] is True
     assert out["transcript"] == "现在说话"
+
+
+def test_voice_next_releases_barge_in_after_delivering_transcript():
+    inbox.append_session_start("s", session_key="alpha")
+    inbox.append_transcript("s", "旧指令", session_key="alpha")
+    barge_in.arm("alpha")
+    cu = SayPilot(session_key="alpha")
+    assert cu.voice_next(wait_seconds=0)["error"] == "NO_SPEECH"
+    assert barge_in.active("alpha")
+
+    inbox.append_transcript("s", "改点左边", session_key="alpha")
+    out = cu.voice_next(wait_seconds=0)
+
+    assert out["transcript"] == "改点左边"
+    assert barge_in.active("alpha") is False
+
+
+def test_inbox_cursor_is_not_reset_when_switching_threads(monkeypatch):
+    cu = SayPilot()
+    for name in ("first", "second"):
+        monkeypatch.setenv("CODEX_THREAD_ID", name)
+        inbox.append_session_start(name, session_key=cu.session_key)
+        inbox.append_transcript(name, name, session_key=cu.session_key)
+        assert cu.voice_next(wait_seconds=0)["transcript"] == name
+    monkeypatch.setenv("CODEX_THREAD_ID", "first")
+    assert cu.voice_next(wait_seconds=0)["error"] == "NO_SPEECH"
 
 
 def test_voice_next_without_widget_reports_not_listening():

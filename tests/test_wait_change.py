@@ -17,8 +17,13 @@ def captured(monkeypatch):
     """拦住真正的 AXObserver，记录传下去的参数。"""
     calls: list[dict] = []
 
-    def fake(pid, element=None, timeout=3.0, notifications=None):
-        calls.append({"pid": pid, "timeout": timeout, "notifications": tuple(notifications or ())})
+    def fake(pid, element=None, timeout=3.0, notifications=None, abort_check=None):
+        calls.append({
+            "pid": pid,
+            "timeout": timeout,
+            "notifications": tuple(notifications or ()),
+            "abort_check": abort_check,
+        })
         return {"pid": pid, "registered": 1, "timed_out": False, "count": 0, "changes": []}
 
     monkeypatch.setattr(mcp_server.ax_observer, "wait_change", fake)
@@ -31,7 +36,9 @@ def captured(monkeypatch):
 def test_window_id_resolves_pid(captured):
     out = mcp_server.SayPilot().wait_change(window_id=777, timeout=1.5)
     assert out["pid"] == 4321
-    assert captured[0] == {"pid": 4321, "timeout": 1.5, "notifications": captured[0]["notifications"]}
+    assert captured[0]["pid"] == 4321
+    assert captured[0]["timeout"] == 1.5
+    assert callable(captured[0]["abort_check"])
 
 
 def test_pid_passthrough(captured):

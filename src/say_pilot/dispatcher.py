@@ -11,6 +11,7 @@ import time
 from . import windows as win_mod
 from . import audit
 from .policy import RiskyRules, load_rules
+from .voice import barge_in
 from .types import (
     Action,
     ActionResult,
@@ -128,6 +129,7 @@ class Dispatcher:
         quiet: bool = True,
     ) -> ActionResult:
         target = self.resolver.resolve(pid, window_id, element_id)
+        barge_in.check()
         return self.dispatch(
             target, pid, window_id, action, value, allow_risky, verify, quiet
         )
@@ -248,7 +250,7 @@ class Dispatcher:
                 res = self._try_semantic(target, action, value, window_id)
             except SayPilotError as e:
                 self._discard_baseline(baseline)
-                if e.code is ErrorCode.AT_EDGE:
+                if e.code in (ErrorCode.AT_EDGE, ErrorCode.VOICE_INTERRUPTED):
                     # 边界是终态结论，降级成滚轮注入只会再撞一次边界。
                     raise
                 if quiet:
@@ -402,6 +404,7 @@ class Dispatcher:
         两者返回值形状一致（都是 ``ActionResult``），所以分叉只在这一层，
         上面的降级链、闸门、审计全不用改。
         """
+        barge_in.check()
         if target.channel == "uia":
             if window_id is None:
                 raise SayPilotError(
@@ -472,6 +475,7 @@ class Dispatcher:
             baseline = self._take_baseline(window_id, verify)
             # 安静模式下不给 activate 留「失败就退化成点击」的后门：
             # 那会让一个纯 IPC 的动作静默变成注入，绕过上面所有闸门。
+            barge_in.check()
             res = coords.execute(
                 target, action, value, Point(0, 0), allow_click_fallback=not quiet
             )
@@ -587,6 +591,7 @@ class Dispatcher:
         # 可选的「动作后界面变化」校验。
         # 基准图必须在动作之前拍，否则动完再拍只能得到两张一样的图。
         baseline = self._take_baseline(window_id, verify)
+        barge_in.check()
         res = coords.execute(target, action, value, point)
         self._apply_change(res, window_id, baseline, verify)
 

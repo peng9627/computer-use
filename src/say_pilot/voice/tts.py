@@ -4,18 +4,19 @@ provider 来自 ``say-pilot.conf`` 或同名环境变量：
 
 * ``system``（默认）—— macOS ``say`` / Windows ``System.Speech``，不消耗 token；
 * ``api`` —— ``POST {SAY_PILOT_TTS_BASE_URL}/audio/speech``，返回 WAV 后本机播放；
-* ``auto`` —— 优先系统 TTS，失败时回退 API（用户点“打断朗读”后不回退）。
+* ``auto`` 优先系统 TTS，合成失败可回退 API，打断或已提交全双工播放时不重播。
 
 API 设置：``SAY_PILOT_TTS_BASE_URL``（默认 https://api.openai.com/v1）、
 ``SAY_PILOT_TTS_API_KEY``、``SAY_PILOT_TTS_MODEL``（默认 tts-1）、
 ``SAY_PILOT_TTS_API_VOICE``（默认 alloy）。系统音色是 ``SAY_PILOT_TTS_VOICE``；
 provider=api 且未设 API_VOICE 时，VOICE 也作为 API 音色。
 
-朗读中轮询 echo.interrupted_since：悬浮面板点“打断朗读”时立即终止播放进程。
+按会话轮询打断请求，停止原生播放节点或系统播放器。
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
@@ -26,10 +27,13 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from pathlib import Path
 
 from ..plugin_config import ConfigError, load_config
-from . import echo
+from . import echo, full_duplex
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "tts-1"
@@ -116,6 +120,29 @@ _SPEAK_TIMEOUT_SECONDS = 60.0
 last_error: str = ""
 last_error_hint: str = ""
 
+_CURRENT_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "say_pilot_tts_session", default=None,
+)
+
+
+@contextmanager
+def session_scope(session_key: str | None) -> Iterator[None]:
+    """让当前调用链里的朗读请求归到指定会话（MCP 工具与后台监听共享）。"""
+    token = _CURRENT_SESSION.set(full_duplex.normalize_session_key(session_key))
+    try:
+        yield
+    finally:
+        _CURRENT_SESSION.reset(token)
+
+
+def current_session_key() -> str | None:
+    return _CURRENT_SESSION.get()
+
+
+def _interrupted(started: float) -> bool:
+    owner = current_session_key() or full_duplex.DEFAULT_SESSION_KEY
+    return echo.interrupted_since(started, owner=owner)
+
 
 def _stop_process(proc: subprocess.Popen) -> None:
     try:
@@ -159,7 +186,7 @@ def _run_until_done(
             code = proc.poll()
             if code is not None:
                 return code == 0
-            if echo.interrupted_since(started) or time.time() >= deadline:
+            if _interrupted(started) or time.time() >= deadline:
                 _stop_process(proc)
                 return False
             time.sleep(_INTERRUPT_POLL_SECONDS)
@@ -168,8 +195,61 @@ def _run_until_done(
             _stop_process(proc)
 
 
-def _speak_system(content: str, config: TtsConfig, started: float) -> bool:
-    """用系统 TTS 朗读；正常完成返回 True。"""
+def _finish_listener_result(result: dict, started: float) -> bool:
+    """把全双工播放结果转换成 TTS 的布尔返回值与错误提示。"""
+    global last_error, last_error_hint
+    if result.get("ok") and not result.get("interrupted"):
+        return True
+    if result.get("interrupted") or _interrupted(started):
+        return False
+    last_error = str(result.get("message") or "全双工音频播放失败")
+    hint = result.get("hint")
+    last_error_hint = str(hint) if hint else "检查麦克风与扬声器权限，或把 SAY_PILOT_VOICE_FULL_DUPLEX 设为 off"
+    return False
+
+
+def _speak_system_via_listener(
+    exe: str, content: str, voice: str | None, started: float, session_key: str | None,
+) -> bool | None:
+    """先用 say 合成 AIFF，再交给全双工监听器统一播放与打断。"""
+    global last_error, last_error_hint
+    with tempfile.TemporaryDirectory(prefix="say-pilot-say-") as tmp:
+        audio_path = Path(tmp) / "speech.aiff"
+        cmd = [exe, "-o", str(audio_path)] + (["-v", voice] if voice else []) + [content]
+        if not _run_until_done(cmd, started=started):
+            if _interrupted(started):
+                return False
+            if not last_error:
+                last_error = "系统 TTS（say）合成失败"
+                last_error_hint = (
+                    "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
+                    "（say -v '?' 可查看）"
+                )
+            return None
+        if _interrupted(started):
+            return False
+        result = full_duplex.request_speak(
+            audio_path, session_key=session_key, started=started
+        )
+        if result is not None:
+            return _finish_listener_result(result, started)
+        # 监听器刚好退出：回退旧的直接朗读路径。
+        direct = [exe] + (["-v", voice] if voice else []) + [content]
+        ok = _run_until_done(direct, started=started)
+        if not ok and not last_error and not _interrupted(started):
+            last_error = "系统 TTS（say）朗读失败"
+            last_error_hint = (
+                "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
+                "（say -v '?' 可查看）"
+            )
+        return ok
+
+
+def _speak_system(
+    content: str, config: TtsConfig, started: float,
+    session_key: str | None = None,
+) -> bool | None:
+    """True 表示已播完，False 表示禁止重播，只有 None 允许 auto 回退。"""
     global last_error, last_error_hint
     voice = (config.voice or "").strip() or None
     try:
@@ -181,16 +261,20 @@ def _speak_system(content: str, config: TtsConfig, started: float) -> bool:
                     "确认系统自带的 /usr/bin/say 可用，"
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
-                return False
+                return None
+            if full_duplex.listener_available(session_key):
+                return _speak_system_via_listener(
+                    exe, content, voice, started, session_key,
+                )
             cmd = [exe] + (["-v", voice] if voice else []) + [content]
             ok = _run_until_done(cmd, started=started)
-            if not ok and not last_error and not echo.interrupted_since(started):
+            if not ok and not last_error and not _interrupted(started):
                 last_error = "系统 TTS（say）朗读失败"
                 last_error_hint = (
                     "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
                     "（say -v '?' 可查看）"
                 )
-            return ok
+            return True if ok else None
         if sys.platform == "win32":
             ps = shutil.which("powershell") or shutil.which("pwsh")
             if not ps:
@@ -199,7 +283,7 @@ def _speak_system(content: str, config: TtsConfig, started: float) -> bool:
                     "确认 Windows PowerShell 可用，"
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
-                return False
+                return None
             script = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
@@ -219,23 +303,25 @@ def _speak_system(content: str, config: TtsConfig, started: float) -> bool:
                 started=started,
                 env=env,
             )
-            if not ok and not last_error and not echo.interrupted_since(started):
+            if not ok and not last_error and not _interrupted(started):
                 last_error = "系统 TTS（System.Speech）朗读失败"
                 last_error_hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
-            return ok
+            return True if ok else None
         last_error = f"当前平台（{sys.platform}）不支持系统 TTS"
         last_error_hint = (
             "macOS 使用 say，Windows 使用 System.Speech；"
             "其他平台请把 SAY_PILOT_TTS_PROVIDER 设为 api"
         )
-        return False
+        return None
     except (OSError, subprocess.SubprocessError) as exc:
         last_error = f"系统 TTS 启动失败：{exc}"
         last_error_hint = "确认系统 TTS 命令可用，或把 SAY_PILOT_TTS_PROVIDER 设为 api"
-        return False
+        return None
 
 
-def _play_audio(audio: bytes, *, started: float) -> bool:
+def _play_audio(
+    audio: bytes, *, started: float, session_key: str | None = None,
+) -> bool:
     """把 API 返回的 WAV 写到临时文件并用系统播放器朗读，结束后删除。"""
     global last_error, last_error_hint
     fd = -1
@@ -247,6 +333,12 @@ def _play_audio(audio: bytes, *, started: float) -> bool:
         with handle:
             handle.write(audio)
         if sys.platform == "darwin":
+            if full_duplex.listener_available(session_key):
+                result = full_duplex.request_speak(
+                    path, session_key=session_key, started=started
+                )
+                if result is not None:
+                    return _finish_listener_result(result, started)
             exe = shutil.which("afplay")
             if not exe:
                 last_error = "找不到 macOS 的 afplay，无法播放 API TTS 音频"
@@ -291,10 +383,13 @@ def _play_audio(audio: bytes, *, started: float) -> bool:
                 pass
 
 
-def _speak_api(content: str, config: TtsConfig, started: float) -> bool:
+def _speak_api(
+    content: str, config: TtsConfig, started: float,
+    session_key: str | None = None,
+) -> bool:
     """调用 OpenAI 兼容 POST /audio/speech 并播放返回的音频。"""
     global last_error, last_error_hint
-    if echo.interrupted_since(started):
+    if _interrupted(started):
         return False
     payload = json.dumps(
         {
@@ -350,10 +445,10 @@ def _speak_api(content: str, config: TtsConfig, started: float) -> bool:
         last_error = "TTS 服务返回了空音频"
         last_error_hint = "确认服务实现了 OpenAI 兼容的 POST /audio/speech（response_format=wav）"
         return False
-    if echo.interrupted_since(started):
+    if _interrupted(started):
         return False
-    ok = _play_audio(audio, started=started)
-    if not ok and not last_error and not echo.interrupted_since(started):
+    ok = _play_audio(audio, started=started, session_key=session_key)
+    if not ok and not last_error and not _interrupted(started):
         last_error = "API TTS 音频播放失败"
     return ok
 
@@ -363,6 +458,7 @@ def speak(
     *,
     voice: str | None = None,
     config: TtsConfig | None = None,
+    session_key: str | None = None,
 ) -> bool:
     """按 provider 朗读一段文字；失败或被用户打断返回 False，不抛异常。"""
     global last_error, last_error_hint
@@ -388,15 +484,23 @@ def speak(
         5.0, config.timeout_s
     ) + 2 * _SPEAK_TIMEOUT_SECONDS + 5.0
     # 朗读全程写入跨进程静音窗口，让后台连续监听暂停采集、丢弃当前这句。
-    with echo.speaking(max_seconds=max_seconds) as started:
-        if provider == "api":
-            ok = _speak_api(content, config, started)
-        elif provider == "auto":
-            ok = _speak_system(content, config, started)
-            if not ok and not echo.interrupted_since(started):
-                ok = _speak_api(content, config, started)
-        else:
-            ok = _speak_system(content, config, started)
+    key = full_duplex.normalize_session_key(
+        session_key if session_key is not None else current_session_key()
+    )
+    owner = key or full_duplex.DEFAULT_SESSION_KEY
+    try:
+        with session_scope(key), echo.speaking(max_seconds=max_seconds, owner=owner) as started:
+            if provider == "api":
+                ok = _speak_api(content, config, started, session_key=key)
+            else:
+                result = _speak_system(content, config, started, session_key=key)
+                ok = result is True
+                if provider == "auto" and result is None and not _interrupted(started):
+                    ok = _speak_api(content, config, started, session_key=key)
+    except OSError:
+        last_error = "无法读写朗读状态或临时音频文件"
+        last_error_hint = "检查配置目录和临时目录的写入权限及磁盘空间"
+        return False
     if ok:
         last_error = ""
         last_error_hint = ""
@@ -410,5 +514,7 @@ __all__ = [
     "TTS_PROVIDERS",
     "TtsConfig",
     "normalize_provider",
+    "current_session_key",
+    "session_scope",
     "speak",
 ]

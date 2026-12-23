@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import ConfigError, config_path
-from . import echo
+from . import barge_in, echo
 from .session import session_key_for
 
 _STATE_FILENAME = "voice-auto.json"
@@ -206,14 +206,11 @@ def _cli_command(cli: str, args: list[str]) -> list[str]:
 def wake_thread(thread_id: str) -> bool:
     url = f"codex://threads/wake/{thread_id}"
     try:
-        if sys.platform == "darwin":
-            subprocess.run(["open", "-g", url], capture_output=True, timeout=10.0)
-            return True
         if sys.platform == "win32":
             os.startfile(url)  # type: ignore[attr-defined]
             return True
-        subprocess.run(["xdg-open", url], capture_output=True, timeout=10.0)
-        return True
+        command = ["open", "-g", url] if sys.platform == "darwin" else ["xdg-open", url]
+        return subprocess.run(command, capture_output=True, timeout=10.0).returncode == 0
     except Exception:  # noqa: BLE001 - 唤醒失败不影响已入队的消息
         return False
 
@@ -259,7 +256,10 @@ def deliver(text: str, thread_id: str, *, voice_reply: bool = True) -> dict[str,
             "ok": False, "error": "CODEX_QUEUE_FAILED",
             "message": detail or f"codex queue 退出码 {proc.returncode}",
         }
-    return {"ok": True, "queued": True, "woke": wake_thread(thread_id)}
+    result: dict[str, Any] = {"ok": True, "queued": True, "woke": wake_thread(thread_id)}
+    if not result["woke"]:
+        result["hint"] = "语音消息已入队，未能唤醒会话。无需重复发送"
+    return result
 
 
 def is_stop_phrase(text: str) -> bool:
@@ -289,9 +289,13 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "last_transcript": state.get("last_transcript"),
         "first_transcript": state.get("first_transcript"),
         "stt_provider": state.get("stt_provider"),
+        "full_duplex": alive and status == "listening" and bool(state.get("full_duplex")),
         "updated_at": state.get("updated_at"),
     }
-    for key in ("error", "message", "hint", "stop_reason", "last_result", "last_error"):
+    for key in (
+        "error", "message", "hint", "stop_reason", "last_result", "last_error",
+        "full_duplex_error",
+    ):
         if state.get(key) is not None:
             out[key] = state[key]
     return out
@@ -392,6 +396,7 @@ def status(
     if state.get("status") in _ACTIVE_STATUSES and not alive:
         state = dict(state)
         state["status"] = "stopped"
+        state["full_duplex"] = False
         state["updated_at"] = time.time()
         write_state(state, key)
     return _public_state(state, alive)
@@ -450,6 +455,7 @@ def stop(
         state = dict(state)
         state["status"] = "stopped"
         state["stop_reason"] = state.get("stop_reason") or "manual"
+        state["full_duplex"] = False
         state["updated_at"] = time.time()
         state["running"] = False
         write_state(state, key)
@@ -462,6 +468,7 @@ def stop(
                 legacy["status"] = "stopped"
                 legacy["stop_reason"] = state["stop_reason"]
                 legacy["running"] = False
+                legacy["full_duplex"] = False
                 legacy["updated_at"] = state["updated_at"]
                 write_state(legacy, None)
     return {
@@ -690,6 +697,7 @@ def run_auto(
     handle_signals: bool = True,
     session_key: str | None = None,
     project: str | None = None,
+    full_duplex: bool = False,
 ) -> dict[str, Any]:
     from .capture import MicError, record_utterance
     from .pipeline import VoiceSession
@@ -719,15 +727,38 @@ def run_auto(
         "last_transcript": None,
         "first_transcript": None,
         "stt_provider": None,
+        "full_duplex": False,
     }
     write_state(state, key)
     session: VoiceSession | None = None
+    listener: Any = None
     failed = False
     try:
         session = VoiceSession(
             TranscriptionClient(SttConfig.from_env(language=language)),
             language=language,
         )
+        if full_duplex and device is None:
+            from .full_duplex import FullDuplexError, FullDuplexListener
+
+            candidate = FullDuplexListener(
+                session_key=key,
+                max_ms=int(max_seconds * 1000),
+                on_pause=session.prepare,
+            )
+            try:
+                candidate.start()
+                listener = candidate
+                state["full_duplex"] = True
+            except FullDuplexError as exc:
+                state["full_duplex"] = False
+                state["full_duplex_error"] = str(exc)
+                try:
+                    candidate.stop()
+                except Exception:  # noqa: BLE001 - 清理失败不影响旧链路回退
+                    pass
+        elif full_duplex:
+            state["full_duplex_error"] = "指定了录音设备，继续使用旧的录音链路"
         state["status"] = "listening"
         state["updated_at"] = time.time()
         write_state(state, key)
@@ -738,29 +769,62 @@ def run_auto(
                     updated_at=time.time(),
                 )
                 break
-            detector = session.new_detector(max_ms=int(max_seconds * 1000))
-            try:
-                pcm, reason = record_utterance(
-                    detector, sample_rate=session.sample_rate, device=device,
-                    on_pause=session.on_pause, stop_event=stop_event,
-                    should_pause=echo.is_speaking,
-                )
-            except MicError as exc:
-                state.update(
-                    status="error", error="MIC_ERROR", message=str(exc),
-                    hint=getattr(exc, "hint", None), updated_at=time.time(),
-                )
-                failed = True
-                break
-            if stop_event.is_set() or reason == "cancelled":
-                break
-            if reason == "muted":
+            version = barge_in.generation(key)
+            interrupted = False
+            if listener is not None:
+                item = listener.next_utterance(timeout=0.25)
+                if stop_event.is_set():
+                    break
+                if item is None:
+                    if listener.error or not listener.running:
+                        state["full_duplex"] = False
+                        state["full_duplex_error"] = (
+                            listener.error or "全双工监听已停止，回退旧录音链路"
+                        )
+                        state["updated_at"] = time.time()
+                        write_state(state, key)
+                        listener.stop()
+                        listener = None
+                    continue
+                pcm = bytes(item.get("pcm") or b"")
+                version = item.get("generation", version)
+                interrupted = bool(item.get("barge_in"))
+                reason = str(item.get("reason") or "silence")
+                if not pcm:
+                    if interrupted:
+                        barge_in.release(key, generation=version)
+                    continue
+            else:
+                detector = session.new_detector(max_ms=int(max_seconds * 1000))
+                try:
+                    pcm, reason = record_utterance(
+                        detector, sample_rate=session.sample_rate, device=device,
+                        on_pause=session.on_pause, stop_event=stop_event,
+                        should_pause=echo.is_speaking,
+                    )
+                except MicError as exc:
+                    state.update(
+                        status="error", error="MIC_ERROR", message=str(exc),
+                        hint=getattr(exc, "hint", None), updated_at=time.time(),
+                    )
+                    failed = True
+                    break
+                if stop_event.is_set() or reason == "cancelled":
+                    break
+                if reason == "muted":
+                    continue
+                if not pcm:
+                    continue
+            if version != barge_in.generation(key):
                 continue
-            if not pcm:
-                continue
             try:
-                text = session.transcribe(pcm).strip()
+                if listener is not None:
+                    text = session.transcribe(pcm, early=item.get("early")).strip()
+                else:
+                    text = session.transcribe(pcm).strip()
             except SttError as exc:
+                if interrupted:
+                    barge_in.release(key, generation=version)
                 state.update(
                     last_error={
                         "error": "STT_ERROR", "message": str(exc),
@@ -773,7 +837,9 @@ def run_auto(
                 time.sleep(0.3)
                 continue
             state["stt_provider"] = getattr(session.stt, "last_provider", None)
-            if not text:
+            if not text or version != barge_in.generation(key):
+                if interrupted:
+                    barge_in.release(key, generation=version)
                 continue
             # 转写期间用户点了停止（或关窗）：这句话不再投递，避免停下之后又冒出一条语音回复。
             if stop_event.is_set() or stop_requested_since(started_at):
@@ -784,6 +850,8 @@ def run_auto(
                 )
                 break
             if is_stop_phrase(text):
+                if interrupted:
+                    barge_in.release(key, generation=version)
                 state.update(
                     status="stopped", stop_reason="voice_command",
                     last_transcript=text, updated_at=time.time(),
@@ -795,6 +863,8 @@ def run_auto(
                 state["first_transcript"] = text
             state["updated_at"] = time.time()
             state["last_result"] = result
+            if interrupted or result.get("ok"):
+                barge_in.release(key, generation=version)
             if result.get("ok"):
                 state["delivered"] = int(state.get("delivered") or 0) + 1
                 for field in ("error", "message", "hint"):
@@ -811,9 +881,15 @@ def run_auto(
         )
         failed = True
     finally:
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:  # noqa: BLE001 - 收尾清理不能影响状态落盘
+                pass
         if session is not None:
             session.close()
         state["status"] = "error" if failed else "stopped"
+        state["full_duplex"] = False
         state["running"] = False
         state["updated_at"] = time.time()
         write_state(state, key)

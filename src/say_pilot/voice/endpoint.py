@@ -17,15 +17,17 @@ from __future__ import annotations
 import math
 import struct
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
 
 @dataclass(frozen=True)
 class EndpointEvent:
-    kind: Literal["speech_start", "pause", "end"]
+    kind: Literal["speech_start", "confirm", "pause", "end"]
     reason: str | None = None
     pcm: bytes | None = None
+    reuse_pause: bool = False
 
 
 class EndpointDetector:
@@ -43,6 +45,8 @@ class EndpointDetector:
         pre_roll_ms: int = 240,
         noise_escape_ms: int = 1200,
         steady_db: float = 2.0,
+        confirm_ms: int = 0,
+        on_end: Callable[[EndpointEvent], None] | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -54,6 +58,8 @@ class EndpointDetector:
         self.max_ms = max_ms
         self.noise_escape_ms = noise_escape_ms
         self.steady_db = steady_db
+        self.confirm_ms = max(0, int(confirm_ms))
+        self._on_end = on_end
         self._frame_bytes = sample_rate * frame_ms // 1000 * 2
         self._pre = deque(maxlen=max(1, pre_roll_ms // frame_ms))
         #: 最近 noise_escape_ms 的音量；整段极差 ≤ steady_db 才判稳态背景声，
@@ -70,6 +76,9 @@ class EndpointDetector:
         self._buf = bytearray()
         self._active = False
         self._voiced_ms = 0
+        self._voiced_streak_ms = 0
+        self._confirmed = False
+        self._accepted = False
         self._silence_ms = 0
         self._elapsed_ms = 0
         self._pause_sent = False
@@ -87,6 +96,20 @@ class EndpointDetector:
     @property
     def elapsed_ms(self) -> int:
         return self._elapsed_ms
+
+    @property
+    def confirmed(self) -> bool:
+        """当前这句话是否已经跨过持续人声确认阈值。"""
+        return self._confirmed
+
+    def accept_interruption(self) -> None:
+        """独立人声检测已确认本句，允许短于普通录音门槛的插话。"""
+        if self._active:
+            self._accepted = True
+
+    @property
+    def _valid(self) -> bool:
+        return self._accepted or self._voiced_ms >= self.min_speech_ms
 
     # -- 能量 ---------------------------------------------------------------
 
@@ -119,16 +142,20 @@ class EndpointDetector:
 
     def flush(self) -> list[EndpointEvent]:
         """强制结束（松开按键 / 停止听）。无有效语音则直接丢弃。"""
-        if not self._active or self._voiced_ms < self.min_speech_ms:
+        if not self._active or not self._valid:
             self._reset_state()
             return []
         return [self._end("flush")]
 
     def _end(self, reason: str) -> EndpointEvent:
         pcm = bytes(self._buf)
+        reuse_pause = self._pause_sent
         self._reset_state()
         self._pre.clear()
-        return EndpointEvent("end", reason=reason, pcm=pcm)
+        event = EndpointEvent("end", reason=reason, pcm=pcm, reuse_pause=reuse_pause)
+        if self._on_end is not None:
+            self._on_end(event)
+        return event
 
     def _feed_frame(self, frame: bytes) -> list[EndpointEvent]:
         events: list[EndpointEvent] = []
@@ -151,31 +178,41 @@ class EndpointDetector:
 
         if voiced:
             self._voiced_ms += self.frame_ms
+            self._voiced_streak_ms += self.frame_ms
             self._silence_ms = 0
             self._pause_sent = False
         else:
+            self._voiced_streak_ms = 0
             self._silence_ms += self.frame_ms
+
+        if (
+            self.confirm_ms > 0
+            and not self._confirmed
+            and self._voiced_streak_ms >= self.confirm_ms
+        ):
+            self._confirmed = True
+            events.append(EndpointEvent("confirm"))
 
         # 稳态噪声逃逸：满窗且整窗音量极差 ≤ steady_db 才判成背景声。
         if self.noise_escape_ms > 0:
             self._levels.append(level)
             full = len(self._levels) == self._levels.maxlen
             if (full and max(self._levels) - min(self._levels) <= self.steady_db
-                    and self._voiced_ms >= self.min_speech_ms):
+                    and self._valid):
                 return events + [self._end("noise")]
 
         if self._elapsed_ms >= self.max_ms:
-            if self._voiced_ms >= self.min_speech_ms:
+            if self._valid:
                 return events + [self._end("max_duration")]
             self._reset_state()
             return events
 
-        if not self._pause_sent and self._silence_ms >= self.pause_ms and self._voiced_ms >= self.min_speech_ms:
+        if not self._pause_sent and self._silence_ms >= self.pause_ms and self._valid:
             self._pause_sent = True
             events.append(EndpointEvent("pause", pcm=bytes(self._buf)))
 
         if self._silence_ms >= self.end_silence_ms:
-            if self._voiced_ms >= self.min_speech_ms:
+            if self._valid:
                 events.append(self._end("silence"))
             else:
                 # 不足最短语音：当作噪声丢弃，回到待机（预录帧保留最近一段）。

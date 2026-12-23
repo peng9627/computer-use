@@ -214,6 +214,17 @@ def test_api_tts_without_key_omits_authorization_header(isolated_config, monkeyp
     assert "Authorization" not in seen["headers"]
 
 
+def test_tts_unwritable_echo_state_does_not_play_or_raise(monkeypatch):
+    def fail_write(*args):
+        raise PermissionError("状态目录只读")
+
+    monkeypatch.setattr(echo, "write_atomic", fail_write)
+    monkeypatch.setattr(tts, "_speak_system", lambda *a, **kw: pytest.fail("不应直接外放"))
+    monkeypatch.setattr(tts, "_speak_api", lambda *a, **kw: pytest.fail("不应请求 API"))
+    assert not tts.speak("测试", config=TtsConfig(provider="auto"))
+    assert "状态" in tts.last_error and "权限" in tts.last_error_hint
+
+
 def test_auto_falls_back_to_api_when_system_tts_fails(isolated_config, monkeypatch):
     isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "auto"\n', encoding="utf-8")
     calls = _install_mac_players(monkeypatch, say_code=1)
@@ -229,6 +240,30 @@ def test_auto_falls_back_to_api_when_system_tts_fails(isolated_config, monkeypat
     assert [cmd[0] for cmd in calls] == ["/usr/bin/say", "/usr/bin/afplay"]
     assert urls == ["https://api.openai.com/v1/audio/speech"]
     assert tts.last_error == "" and tts.last_error_hint == ""
+
+
+@pytest.mark.parametrize("error", ["HELPER_EXITED", "LISTENER_GONE", "PLAYBACK_TIMEOUT",
+                                   "SPEAK_SEND_FAILED", "AUDIO_INPUT_STALLED"])
+def test_auto_never_replays_an_accepted_request(monkeypatch, error):
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(tts, "_run_until_done", lambda *args, **kwargs: True)
+    monkeypatch.setattr(tts.full_duplex, "request_speak", lambda *args, **kwargs: {
+        "ok": False, "error": error, "message": "播放状态未知",
+    })
+    monkeypatch.setattr(tts, "_speak_api", lambda *args, **kwargs: pytest.fail("禁止重复播放"))
+    assert tts.speak("只播放一次", config=TtsConfig(provider="auto")) is False
+    assert tts.last_error == "播放状态未知"
+
+
+def test_auto_can_switch_provider_before_playback(monkeypatch):
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)
+    monkeypatch.setattr(tts, "_run_until_done", lambda *args, **kwargs: False)
+    monkeypatch.setattr(tts, "_speak_api", lambda *args, **kwargs: True)
+    assert tts.speak("尚未播放", config=TtsConfig(provider="auto")) is True
 
 
 def test_auto_uses_system_tts_without_calling_api(isolated_config, monkeypatch):

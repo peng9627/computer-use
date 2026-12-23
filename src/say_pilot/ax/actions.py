@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable
 
+from ..voice import barge_in
 from ..types import (
     Action,
     ActionResult,
@@ -93,6 +94,7 @@ def _err_state(code) -> str:
 def perform(el, action_name: str) -> str:
     """执行一个 AX 动作，返回三态（``OK`` / ``REFUSED`` / ``UNCERTAIN``）。"""
     AS = _AS()
+    barge_in.check()
     try:
         return _err_state(AS.AXUIElementPerformAction(el, action_name))
     except Exception:
@@ -104,6 +106,7 @@ def perform(el, action_name: str) -> str:
 def set_attr(el, attr: str, value) -> str:
     """设置一个 AX 属性，返回三态。语义同 ``perform``。"""
     AS = _AS()
+    barge_in.check()
     try:
         return _err_state(AS.AXUIElementSetAttributeValue(el, attr, value))
     except Exception:

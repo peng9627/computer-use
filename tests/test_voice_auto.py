@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 
-from say_pilot.voice import auto
+from say_pilot.voice import auto, barge_in, full_duplex
 from say_pilot.voice import capture as voice_capture
 from say_pilot.voice import session as voice_session
 from say_pilot.voice import stt as voice_stt
@@ -78,6 +78,19 @@ def test_deliver_queues_message_and_wakes_thread(monkeypatch):
     assert command[4].startswith("--message=请打开浏览器")
     assert "voice_speak" in command[4]
     assert seen["woke"] == "thread-1"
+
+
+def test_deliver_reports_failed_wake_without_requeuing(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(auto.sys, "platform", "darwin")
+    monkeypatch.setattr(auto, "find_codex_cli", lambda: "/usr/bin/codex")
+    run = Mock(side_effect=[Mock(returncode=0), Mock(returncode=1)])
+    monkeypatch.setattr(auto.subprocess, "run", run)
+    result = auto.deliver("先等一下", "thread-1")
+    assert result["ok"] and result["queued"] and not result["woke"]
+    assert "唤醒" in result["hint"]
+    assert [call.args[0][0] for call in run.call_args_list] == ["/usr/bin/codex", "open"]
 
 
 def test_deliver_reports_missing_cli(monkeypatch):
@@ -165,6 +178,60 @@ def test_run_auto_delivers_speech_and_stops_on_voice_command(monkeypatch):
 
     assert state["status"] == "stopped" and state["stop_reason"] == "voice_command"
     assert state["delivered"] == 1 and state["last_transcript"] == "停止监听"
+
+
+@pytest.mark.parametrize("mode", ["empty", "stt_error", "delivery_error", "stop", "new_interrupt"])
+def test_auto_recovers_after_interrupted_utterance(monkeypatch, mode):
+    version = barge_in.arm("alpha")
+    items = iter([b"short", b"stop"])
+
+    def read(listener, timeout):
+        pcm = next(items)
+        if pcm == b"stop":
+            assert barge_in.active("alpha") is (mode == "new_interrupt")
+        return {"pcm": pcm, "generation": barge_in.generation("alpha"), "barge_in": pcm == b"short"}
+
+    def transcribe(self, pcm, *args):
+        if pcm == b"stop" or mode == "stop":
+            return "停止监听"
+        if mode == "stt_error":
+            raise voice_stt.SttError("未识别")
+        if mode == "empty":
+            return ""
+        return "停"
+
+    def deliver(text, tid):
+        if mode == "new_interrupt":
+            assert barge_in.arm("alpha") > version
+            return {"ok": True}
+        return {"ok": False, "error": "DELIVERY_FAILED"}
+
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "start", lambda self: None)
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "next_utterance", read)
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", transcribe)
+    monkeypatch.setattr(auto, "deliver", deliver)
+    auto.run_auto("thread", handle_signals=False, session_key="alpha", full_duplex=True)
+    assert barge_in.active("alpha") is (mode == "new_interrupt")
+
+
+@pytest.mark.parametrize(("status", "alive"), [("stopped", True), ("listening", False), ("error", True)])
+def test_public_state_never_advertises_inactive_duplex(status, alive):
+    result = auto._public_state({"status": status, "full_duplex": True}, alive)
+    assert result["full_duplex"] is False
+
+
+def test_auto_stalled_input_switches_to_legacy_capture(monkeypatch):
+    def stalled(listener, timeout):
+        listener.error = "输入音频中断"
+        return None
+
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "start", lambda self: None)
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "next_utterance", stalled)
+    monkeypatch.setattr(voice_capture, "record_utterance", lambda *args, **kwargs: (b"stop", "silence"))
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", lambda *args: "停止监听")
+    state = auto.run_auto("thread", handle_signals=False, full_duplex=True)
+    assert not state["full_duplex"] and state["stop_reason"] == "voice_command"
+    assert state["full_duplex_error"] == "输入音频中断"
 
 
 def test_run_auto_reports_microphone_error(monkeypatch):

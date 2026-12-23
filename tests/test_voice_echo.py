@@ -43,6 +43,44 @@ def test_speak_marks_echo_window_during_playback_and_tail(monkeypatch):
     assert echo.is_speaking(now=time.time() + 5) is False
 
 
+def test_scoped_interrupt_leaves_concurrent_playback_and_tail_intact():
+    with echo.speaking(owner="alpha") as first:
+        with echo.speaking(owner="beta") as second:
+            assert echo.is_speaking_for("alpha") and echo.is_speaking_for("beta")
+            echo.interrupt("alpha")
+            assert echo.interrupted_since(first, owner="alpha")
+            assert not echo.interrupted_since(second, owner="beta")
+            assert not echo.is_speaking_for("alpha") and echo.is_speaking_for("beta")
+    assert echo.is_speaking_for("beta") and not echo.is_speaking_for("alpha")
+    echo.interrupt()
+    assert echo.interrupted_since(second, owner="beta") and not echo.is_speaking()
+
+
+def test_late_finish_cannot_shorten_another_window():
+    with echo.speaking(owner="alpha"):
+        with echo.speaking(owner="alpha"):
+            pass
+        assert echo.is_speaking(now=time.time() + 2)
+
+
+def test_tts_explicit_session_ignores_other_interrupts(monkeypatch):
+    class Proc:
+        calls = 0
+
+        def poll(self):
+            self.calls += 1
+            if self.calls == 1:
+                assert tts.current_session_key() == "beta"
+                echo.interrupt("alpha")
+                return None
+            return 0
+
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.subprocess, "Popen", lambda *args, **kwargs: Proc())
+    assert tts.speak("继续播报", session_key="beta")
+
+
 def test_interrupt_clears_speaking_window_for_listening():
     with echo.speaking() as started:
         assert echo.is_speaking() is True

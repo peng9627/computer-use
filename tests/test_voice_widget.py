@@ -197,6 +197,36 @@ def test_widget_poll_stops_local_listening_on_global_close_marker():
     assert "其他会话关闭了窗口" in widget.status_var.value
 
 
+def test_panel_interrupt_targets_only_selected_session(monkeypatch):
+    from unittest.mock import Mock
+    from say_pilot.voice import echo, full_duplex
+    from say_pilot.voice.widget import VoicePanel
+
+    panel = VoicePanel.__new__(VoicePanel)
+    panel.header_var = Mock()
+    send = Mock()
+    monkeypatch.setattr(full_duplex, "interrupt_listener", send)
+    with echo.speaking(owner="beta"), echo.speaking(owner="alpha"):
+        panel._interrupt_speak("alpha")
+        assert not echo.is_speaking_for("alpha") and echo.is_speaking_for("beta")
+    send.assert_called_once_with("alpha")
+
+
+def test_panel_still_sends_stop_when_writing_state_fails(monkeypatch):
+    from unittest.mock import Mock
+    from say_pilot.voice import echo, full_duplex
+    from say_pilot.voice.widget import VoicePanel
+
+    panel = VoicePanel.__new__(VoicePanel)
+    panel.header_var = Mock()
+    send = Mock()
+    monkeypatch.setattr(full_duplex, "interrupt_listener", send)
+    monkeypatch.setattr(echo, "interrupt", Mock(side_effect=PermissionError()))
+    panel._interrupt_speak("alpha")
+    send.assert_called_once_with("alpha")
+    assert "状态" in panel.header_var.set.call_args.args[0]
+
+
 def test_interrupt_controls_clear_echo_window_and_resume_listening():
     from say_pilot.voice import echo
     from say_pilot.voice.widget import FloatingVoiceWidget, VoicePanel

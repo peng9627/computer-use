@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..types import SayPilotError, ErrorCode
+from ..voice import barge_in
 from .llm import LLMError, OpenAICompatibleClient
 
 MAX_TOOL_RESULT_CHARS = 12000
@@ -237,13 +238,33 @@ class Agent:
         return out if out.get("matched") else None
 
     def run(self, text: str) -> dict[str, Any]:
+        with barge_in.task(getattr(self.cu, "session_key", None)):
+            return self._run(text)
+
+    def _run(self, text: str) -> dict[str, Any]:
         started = time.perf_counter()
         transcript = (text or "").strip()
         if not transcript:
             return {"ok": False, "error": "EMPTY_TEXT", "message": "任务文本为空",
                     "model_calls": 0, "model_ms": [], "model_usage": [], "elapsed_ms": 0.0}
 
+        tool_log: list[dict[str, Any]] = []
+        model_ms: list[float] = []
+        model_usage: list[dict[str, int]] = []
+
+        def interrupted():
+            return {
+                "ok": False, "interrupted": True, "error": str(ErrorCode.VOICE_INTERRUPTED),
+                "message": "用户已经插话，已停止旧任务", "tool_calls": tool_log,
+                "model_calls": len(model_ms), "model_ms": model_ms, "model_usage": model_usage,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+
+        if barge_in.cancelled():
+            return interrupted()
         quick = self._run_quick(transcript)
+        if barge_in.cancelled():
+            return interrupted()
         if quick is not None:
             out: dict[str, Any] = {
                 "ok": bool(quick.get("ok")),
@@ -262,10 +283,7 @@ class Agent:
             {"role": "system", "content": SYSTEM_PROMPT + (_VISION_PROMPT if self.vision else "")},
             {"role": "user", "content": transcript},
         ]
-        tool_log: list[dict[str, Any]] = []
         last_content = ""
-        model_ms: list[float] = []
-        model_usage: list[dict[str, int]] = []
         images: list[dict[str, Any]] = []
         tools = _VISION_TOOLS if self.vision else TOOLS
 
@@ -274,10 +292,14 @@ class Agent:
             request = messages + [{"role": "user", "content": images}] if images else messages
             images = []
             before = time.perf_counter()
+            if barge_in.cancelled():
+                return interrupted()
             try:
                 message = self.client.chat(request, tools=tools)
             except LLMError as e:
                 model_ms.append(round((time.perf_counter() - before) * 1000, 1))
+                if barge_in.cancelled():
+                    return interrupted()
                 return {
                     "ok": False, "matched": False, "error": "LLM_ERROR",
                     "model_calls": len(model_ms), "model_ms": model_ms, "model_usage": model_usage,
@@ -287,6 +309,8 @@ class Agent:
                 }
             model_ms.append(round((time.perf_counter() - before) * 1000, 1))
             self.round_ms = sum(model_ms) / len(model_ms)
+            if barge_in.cancelled():
+                return interrupted()
             if message.get("usage"):
                 model_usage.append({"round": round_index, **message["usage"]})
             tool_calls = message.get("tool_calls") or []
@@ -327,7 +351,11 @@ class Agent:
                         "message": f"工具 {name or '?'} 的 arguments 不是合法的 JSON 对象",
                     }
                 else:
+                    if barge_in.cancelled():
+                        return interrupted()
                     result = self._call_tool(name, args)
+                    if barge_in.cancelled():
+                        return interrupted()
                 if name == "get_ui_tree" and isinstance(result, dict) and "image_path" in result:
                     result = dict(result)
                     path = result.pop("image_path")

@@ -28,6 +28,7 @@ from .capture import (
     sounddevice_available,
 )
 from .pipeline import VoiceSession, dispatch_transcript, listen_once
+from .session import session_key_for
 from .stt import SttConfig, SttError, TranscriptionClient
 from .tts import TtsConfig, speak
 
@@ -201,6 +202,7 @@ def command_widget(args: argparse.Namespace) -> dict[str, Any]:
 
 def command_auto(args: argparse.Namespace) -> dict[str, Any]:
     from .auto import run_auto
+    from .full_duplex import enabled
 
     return run_auto(
         args.thread,
@@ -208,14 +210,19 @@ def command_auto(args: argparse.Namespace) -> dict[str, Any]:
         max_seconds=float(args.seconds),
         device=_parse_device(args.device),
         parent_pid=args.parent_pid,
-        session_key=getattr(args, "session_key", None),
+        session_key=getattr(args, "session_key", None) or session_key_for(args.thread),
         project=getattr(args, "project", None),
+        full_duplex=enabled(),
     )
 
 
-def command_auto_status(session_key: str | None = None) -> dict[str, Any]:
+def command_auto_status(
+    session_key: str | None = None, *, thread_id: str | None = None,
+) -> dict[str, Any]:
     from .auto import status
 
+    if thread_id:
+        return status(session_key or session_key_for(thread_id), thread_id=thread_id)
     return status(session_key)
 
 
@@ -223,9 +230,12 @@ def command_auto_stop(
     session_key: str | None = None,
     *,
     all_sessions: bool = False,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     from .auto import stop, stop_all
 
+    if thread_id:
+        return stop(session_key or session_key_for(thread_id), thread_id=thread_id)
     return stop_all() if all_sessions else stop(session_key)
 
 
@@ -278,9 +288,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     auto_status = sub.add_parser("auto-status", help="查看后台语音监听状态")
     auto_status.add_argument("--session-key", help="只看指定会话")
+    auto_status.add_argument("--thread", help="查看指定 thread 的监听状态")
     auto_stop = sub.add_parser("auto-stop", help="结束后台语音监听")
-    auto_stop.add_argument("--session-key", help="只停指定会话")
-    auto_stop.add_argument("--all", action="store_true", help="停止所有会话的监听")
+    target = auto_stop.add_mutually_exclusive_group()
+    target.add_argument("--session-key", help="只停指定会话")
+    target.add_argument("--thread", help="结束指定 thread 的监听")
+    target.add_argument("--all", action="store_true", help="停止所有会话的监听")
     return parser
 
 
@@ -303,11 +316,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "auto":
             out = command_auto(args)
         elif args.command == "auto-status":
-            out = command_auto_status(getattr(args, "session_key", None))
+            out = command_auto_status(args.session_key, thread_id=args.thread)
         elif args.command == "auto-stop":
             out = command_auto_stop(
                 getattr(args, "session_key", None),
                 all_sessions=bool(getattr(args, "all", False)),
+                thread_id=args.thread,
             )
         else:
             out = command_listen(args)

@@ -2,7 +2,7 @@
 
 这是 freefall ``audio/early.py`` 的核心思路：用户「说完」比「松开按键 / 端点静音
 到点」早几百毫秒，这段等待不该再叠加一次转写。说话中途停顿触发一次后台转写；
-若之后没人再开口（最终音频长度与停顿那一刻完全一致），直接采用它。
+全双工由采集端把结果绑定到本句，停顿后只有静音才复用。
 """
 
 from __future__ import annotations
@@ -10,7 +10,8 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 
-from .endpoint import EndpointDetector
+from . import barge_in
+from .endpoint import EndpointDetector, EndpointEvent
 from .stt import TranscriptionClient
 
 
@@ -28,36 +29,48 @@ class VoiceSession:
         self.language = language
         self.early = early
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="say-pilot-stt")
-        self._early: Future[str] | None = None
-        self._early_len = -1
+        self._early: tuple[bytes, Future[str]] | None = None
         warm_up = getattr(self.stt, "warm_up", None)
         if callable(warm_up):
             warm_up()
 
     def new_detector(self, *, max_ms: int = 15000) -> EndpointDetector:
-        return EndpointDetector(self.sample_rate, max_ms=max_ms)
+        self._early = None
+        return EndpointDetector(self.sample_rate, max_ms=max_ms, on_end=self._finish_recording)
+
+    def _finish_recording(self, event: EndpointEvent) -> None:
+        # 同步录音返回完整音频。仅在停顿后没有续说时，把缓存绑定到含尾部静音的本句。
+        cached = self._early
+        self._early = None
+        if cached and event.reuse_pause and event.pcm and event.pcm.startswith(cached[0]):
+            self._early = (event.pcm, cached[1])
+
+    def prepare(self, pcm: bytes) -> Future[str] | None:
+        if not self.early or not pcm:
+            return None
+        return self._pool.submit(self.stt.transcribe, pcm, self.sample_rate, self.language)
 
     def on_pause(self, pcm: bytes) -> None:
-        if not self.early or not pcm:
-            return
-        self._early_len = len(pcm)
-        self._early = self._pool.submit(
-            self.stt.transcribe, pcm, self.sample_rate, self.language
-        )
+        """单次同步录音沿用本地缓存，严格比对完整音频。"""
+        if self._early is not None:
+            self._early[1].cancel()
+        future = self.prepare(pcm)
+        self._early = (pcm, future) if future is not None else None
 
-    def transcribe(self, pcm: bytes) -> str:
-        """最终转写：音频没再增长就用停顿时的提前结果，否则完整转一遍。"""
-        future = self._early
+    def transcribe(self, pcm: bytes, *, early: Future[str] | None = None) -> str:
+        cached = self._early
         self._early = None
-        if future is not None and len(pcm) == self._early_len:
+        if early is None and cached is not None and cached[0] == pcm:
+            early = cached[1]
+        if early is not None:
             try:
-                return future.result().strip()
+                return early.result().strip()
             except Exception:  # noqa: BLE001 - 提前转写失败要回退到完整转写
                 pass
         return self.stt.transcribe(pcm, self.sample_rate, self.language).strip()
 
     def close(self) -> None:
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
 
 def dispatch_transcript(cu, text: str, *, allow_risky: bool = False) -> dict:
@@ -80,6 +93,44 @@ def dispatch_transcript(cu, text: str, *, allow_risky: bool = False) -> dict:
     return result
 
 
+def process_pcm(
+    cu,
+    session: VoiceSession,
+    pcm: bytes,
+    *,
+    reason: str = "silence",
+    execute: bool = True,
+    allow_risky: bool = False,
+    session_key: str | None = None,
+    release_barge_in: bool = True,
+    generation: int | None = None,
+) -> dict:
+    """把已经采到的一句话转写并交给本地快命令；全双工与旧录音路径共用。"""
+    version = barge_in.generation(session_key) if generation is None else generation
+    if version != barge_in.generation(session_key):
+        return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
+    text = session.transcribe(pcm)
+    if version != barge_in.generation(session_key):
+        return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
+    if text.strip() and release_barge_in:
+        if not barge_in.release(session_key, generation=version):
+            return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
+    if not execute:
+        return {
+            "ok": True,
+            "transcript": text,
+            "matched": False,
+            "needs_model": True,
+            "capture_reason": reason,
+        }
+    with barge_in.task(session_key, expected=version):
+        if barge_in.cancelled():
+            return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
+        out = dispatch_transcript(cu, text, allow_risky=allow_risky)
+    out.setdefault("capture_reason", reason)
+    return out
+
+
 def listen_once(
     cu,
     *,
@@ -89,12 +140,15 @@ def listen_once(
     execute: bool = True,
     allow_risky: bool = False,
     stop_event: Event | None = None,
+    session_key: str | None = None,
+    release_barge_in: bool = True,
 ) -> dict:
     """录一句话并处理：转写 → 本地快命令（未命中则标记 needs_model）。"""
     from .capture import record_utterance
     from . import echo
 
     own = session is None
+    version = barge_in.generation(session_key)
     session = session or VoiceSession(TranscriptionClient())
     try:
         detector = session.new_detector(max_ms=int(max_seconds * 1000))
@@ -110,16 +164,14 @@ def listen_once(
         if not pcm:
             return {"ok": False, "error": "NO_SPEECH", "reason": reason,
                     "hint": "没有听到有效语音；确认麦克风权限与输入设备"}
-        text = session.transcribe(pcm)
-        if not execute:
-            return {"ok": True, "transcript": text, "matched": False, "needs_model": True,
-                    "capture_reason": reason}
-        out = dispatch_transcript(cu, text, allow_risky=allow_risky)
-        out.setdefault("capture_reason", reason)
-        return out
+        return process_pcm(
+            cu, session, pcm, reason=reason, execute=execute, allow_risky=allow_risky,
+            session_key=session_key, release_barge_in=release_barge_in,
+            generation=version,
+        )
     finally:
         if own:
             session.close()
 
 
-__all__ = ["VoiceSession", "dispatch_transcript", "listen_once"]
+__all__ = ["VoiceSession", "dispatch_transcript", "listen_once", "process_pcm"]

@@ -17,12 +17,26 @@ from typing import Any, Callable
 
 from ..plugin_config import ConfigError, config_path
 from .capture import MicError
-from . import inbox
-from .pipeline import VoiceSession, listen_once
+from . import barge_in, full_duplex, inbox
+from .pipeline import VoiceSession, listen_once, process_pcm
 from .stt import SttConfig, SttError, TranscriptionClient
 
 EventCallback = Callable[[dict[str, Any]], None]
 ListenFn = Callable[..., dict[str, Any]]
+
+
+def _interrupt_playback(key: str | None) -> bool:
+    from . import echo
+
+    if key is None:
+        full_duplex.interrupt_all_listeners()
+    else:
+        full_duplex.interrupt_listener(key)
+    try:
+        echo.interrupt(key)
+    except OSError:
+        return False
+    return True
 
 
 class VoiceLoop:
@@ -38,6 +52,7 @@ class VoiceLoop:
         on_event: EventCallback | None = None,
         listen_fn: ListenFn | None = None,
         session_key: str | None = None,
+        full_duplex: bool = False,
     ) -> None:
         self.cu = cu
         self.max_seconds = max_seconds
@@ -45,6 +60,8 @@ class VoiceLoop:
         self.execute = execute
         self.on_event = on_event
         self.session_key = session_key
+        self.full_duplex = full_duplex
+        self._custom_listen = listen_fn is not None
         self._listen = listen_fn or listen_once
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -90,25 +107,75 @@ class VoiceLoop:
 
     def _run(self, stop_event: threading.Event, session_id: str) -> None:
         session: VoiceSession | None = None
+        listener: Any = None
         inbox.append_session_start(session_id, session_key=self.session_key)
         try:
             config = SttConfig.from_env(language=self.language)
             session = VoiceSession(
                 TranscriptionClient(config), language=self.language, early=False
             )
-            while not stop_event.is_set():
-                result = self._listen(
-                    self.cu, session=session, max_seconds=self.max_seconds,
-                    execute=self.execute, allow_risky=False, stop_event=stop_event,
+            if self.full_duplex and not self._custom_listen:
+                candidate = full_duplex.FullDuplexListener(
+                    session_key=self.session_key,
+                    max_ms=int(self.max_seconds * 1000),
                 )
+                try:
+                    candidate.start()
+                    listener = candidate
+                except full_duplex.FullDuplexError:
+                    try:
+                        candidate.stop()
+                    except Exception:  # noqa: BLE001 - 回退旧链路前尽力清理
+                        pass
+            while not stop_event.is_set():
+                version = barge_in.generation(self.session_key)
+                if listener is not None:
+                    item = listener.next_utterance(timeout=0.25)
+                    if stop_event.is_set():
+                        break
+                    if item is None:
+                        if listener.error or not listener.running:
+                            try:
+                                listener.stop()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            listener = None
+                        continue
+                    pcm = bytes(item.get("pcm") or b"")
+                    version = item.get("generation", version)
+                    if not pcm:
+                        continue
+                    result = process_pcm(
+                        self.cu, session, pcm,
+                        reason=str(item.get("reason") or "silence"),
+                        execute=self.execute, allow_risky=False,
+                        session_key=self.session_key,
+                        release_barge_in=self.execute,
+                        generation=version,
+                    )
+                    if item.get("barge_in") and not str(result.get("transcript") or "").strip():
+                        barge_in.release(self.session_key, generation=version)
+                else:
+                    listen_kwargs = {}
+                    if not self._custom_listen:
+                        listen_kwargs["session_key"] = self.session_key
+                        listen_kwargs["release_barge_in"] = self.execute
+                    result = self._listen(
+                        self.cu, session=session, max_seconds=self.max_seconds,
+                        execute=self.execute, allow_risky=False, stop_event=stop_event,
+                        **listen_kwargs,
+                    )
                 if result.get("cancelled") or stop_event.is_set():
                     break
+                if version != barge_in.generation(self.session_key):
+                    continue
                 if result.get("transcript"):
                     inbox.append_transcript(
                         session_id, str(result.get("transcript") or ""),
                         matched=bool(result.get("matched")),
                         ok=bool(result.get("ok")),
                         session_key=self.session_key,
+                        generation=version,
                     )
                     self._emit({"type": "transcript", "result": result})
                     continue
@@ -125,6 +192,11 @@ class VoiceLoop:
             if not stop_event.is_set():
                 self._emit({"type": "error", "message": f"语音监听异常：{e}", "hint": None})
         finally:
+            if listener is not None:
+                try:
+                    listener.stop()
+                except Exception:  # noqa: BLE001 - 窗口关闭时确保原生进程退出
+                    pass
             if session is not None:
                 session.close()
             inbox.append_session_paused(session_id, session_key=self.session_key)
@@ -164,6 +236,7 @@ class FloatingVoiceWidget:
         self.loop = VoiceLoop(
             cu, max_seconds=max_seconds, language=language, execute=execute,
             on_event=self.events.put, session_key=session_key,
+            full_duplex=full_duplex.enabled(),
         )
         self._listening = False
         self._managed = managed
@@ -467,9 +540,9 @@ class FloatingVoiceWidget:
         self.root.after(50, self._poll)
 
     def _interrupt_speak(self) -> None:
-        from . import echo
-
-        echo.interrupt()
+        key = getattr(self, "session_key", None) or full_duplex.DEFAULT_SESSION_KEY
+        if not _interrupt_playback(key):
+            self.status_var.set("打断状态写入失败，请检查目录权限")
 
     def close(self, *, broadcast: bool = True) -> None:
         if self._closed:
@@ -636,7 +709,7 @@ class VoicePanel:
         toggle.pack(side="left")
         interrupt_btn = tk.Label(buttons, text="打断朗读", bg=row_bg, fg=self.MUTED,
                                  font=(self._family, 11), padx=10, pady=5, cursor="hand2")
-        interrupt_btn.bind("<Button-1>", lambda _e: self._interrupt_speak())
+        interrupt_btn.bind("<Button-1>", lambda _e, k=key: self._interrupt_speak(k))
         interrupt_btn.pack(side="left", padx=(8, 0))
         close_btn = tk.Label(buttons, text="关闭", bg=row_bg, fg=self.MUTED,
                              font=(self._family, 11), padx=10, pady=5, cursor="hand2")
@@ -729,11 +802,11 @@ class VoicePanel:
         registry.mark_closed(key)
         self._refresh()
 
-    def _interrupt_speak(self) -> None:
-        from . import echo
-
-        echo.interrupt()
-        self.header_var.set("已打断朗读 · 继续监听")
+    def _interrupt_speak(self, key: str | None = None) -> None:
+        if _interrupt_playback(key):
+            self.header_var.set("已打断朗读 · 继续监听")
+        else:
+            self.header_var.set("打断状态写入失败，请检查目录权限")
 
     # -- 轮询与生命周期 ---------------------------------------------------
     def _tick(self) -> None:

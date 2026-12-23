@@ -193,6 +193,12 @@ def test_run_times_out_without_events(fake_env):
     assert events == [] and timed_out is True
 
 
+def test_run_aborts_without_waiting_for_timeout(fake_env):
+    ob = Observer(999)
+    events, timed_out = ob.run(30.0, abort_check=lambda: True)
+    assert events == [] and timed_out is False
+
+
 def test_run_returns_preset_events(fake_env):
     ob = Observer(999)
     ob._events.append(Change(notification="AXValueChanged"))

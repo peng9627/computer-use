@@ -1,21 +1,17 @@
-"""TTS 回声抑制：朗读期间记录一个跨进程的“正在出声”窗口。
-
-``tts.speak`` 播放前写入标记，播放结束再留一小段尾音窗口；录音端（``capture``）
-在每帧检查这个标记，命中就暂停采集并丢弃当前这句，避免把自己的朗读录回成新的语音输入。
-悬浮面板点“打断朗读”时调用 interrupt()：写入打断时刻并立即清掉静音窗口，
-朗读进程轮询到打断后终止播放，录音端就能马上继续监听。
-"""
+"""各次朗读独立记录回声窗口，按会话或全局打断，普通录音避开所有外放。"""
 
 from __future__ import annotations
 
 import json
 import os
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from ..plugin_config import config_path
+from ._state import updating, write_atomic
 
 _SPEAK_FILENAME = "voice-speaking.json"
 _INTERRUPT_FILENAME = "voice-interrupt.json"
@@ -31,26 +27,12 @@ def interrupt_path() -> Path:
     return config_path().with_name(_INTERRUPT_FILENAME)
 
 
-def _read_payload() -> dict:
+def _read_payload(path: Path) -> dict:
     try:
-        data = json.loads(speaking_path().read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _write_atomic(path: Path, payload: dict) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
-
-
-def _write_payload(payload: dict) -> None:
-    _write_atomic(speaking_path(), payload)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -67,70 +49,107 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def is_speaking(now: float | None = None) -> bool:
-    payload = _read_payload()
-    if not payload:
+def _active(payload: dict, now: float) -> bool:
+    if not isinstance(payload, dict):
         return False
     try:
         until = float(payload.get("until") or 0.0)
         pid = int(payload.get("pid") or 0)
     except (TypeError, ValueError):
         return False
-    current = time.time() if now is None else now
-    if until <= current:
+    if until <= now:
         return False
     if pid and not _pid_alive(pid):
         return False
     return True
 
 
-def interrupt() -> float:
-    """请求立即停止当前朗读，并解除录音端的静音窗口。"""
-    now = time.time()
-    _write_atomic(interrupt_path(), {"ts": now})
-    _write_payload({})
-    return now
+def _windows(now: float | None = None) -> dict:
+    current = time.time() if now is None else now
+    data = _read_payload(speaking_path())
+    windows = data.get("windows")
+    if not isinstance(windows, dict):
+        windows = {"legacy": data} if data else {}
+    return {key: item for key, item in windows.items() if _active(item, current)}
 
 
-def interrupted_since(started: float) -> bool:
-    """started 之后是否收到过打断请求（更早的打断不影响新的朗读）。"""
+def is_speaking(now: float | None = None) -> bool:
+    return bool(_windows(now))
+
+
+def speaking_owner() -> str | None:
+    """最近一次仍在生效的朗读窗口归属。"""
+    return next(reversed(_windows().values()), {}).get("owner")
+
+
+def is_speaking_for(owner: str | None) -> bool:
+    """当前朗读是否属于指定会话；用于全双工只对自身播放关闭回声保护。"""
+    return any(item.get("owner") == owner for item in _windows().values())
+
+
+def should_suppress(owner: str) -> bool:
+    windows = _windows()
+    return bool(windows) and all(item.get("owner") != owner for item in windows.values())
+
+
+def interrupt(owner: str | None = None) -> float:
+    """指定会话只清自身朗读，省略会话时保留手动全停行为。"""
+    with updating(speaking_path()):
+        now = time.time()
+        state = _read_payload(interrupt_path())
+        if owner is None:
+            state = {"ts": now}
+            windows = {}
+        else:
+            previous = state.get("owners")
+            if not isinstance(previous, dict):
+                previous = {}
+            owners = {key: ts for key, ts in previous.items()
+                      if isinstance(ts, (float, int)) and ts > now - 86400}
+            owners[owner] = now
+            state["owners"] = owners
+            windows = {key: item for key, item in _windows(now).items()
+                       if (item.get("owner") or "default") != owner}
+        state["latest"] = now
+        write_atomic(interrupt_path(), state)
+        write_atomic(speaking_path(), {"windows": windows})
+        return now
+
+
+def interrupted_since(started: float, *, owner: str | None = None) -> bool:
+    """省略会话时查询任意打断，播放端按所属会话和全停时间判断。"""
+    data = _read_payload(interrupt_path())
     try:
-        data = json.loads(interrupt_path().read_text(encoding="utf-8"))
-        ts = float(data.get("ts") or 0.0)
-    except (OSError, ValueError, TypeError, AttributeError):
+        scoped = data.get("latest") if owner is None else data.get("owners", {}).get(owner)
+        return max(float(data.get("ts") or 0), float(scoped or 0)) >= float(started)
+    except (ValueError, TypeError, AttributeError):
         return False
-    return ts >= float(started)
 
 
 @contextmanager
-def speaking(*, max_seconds: float | None = None) -> Iterator[float]:
-    started = time.time()
+def speaking(*, max_seconds: float | None = None, owner: str | None = None) -> Iterator[float]:
     window = MAX_SPEAK_SECONDS if max_seconds is None else float(max_seconds)
-    _write_payload({
-        "pid": os.getpid(),
-        "started_at": started,
-        "until": started + window,
-    })
+    key = uuid.uuid4().hex
+    with updating(speaking_path()):
+        started = time.time()
+        windows = _windows(started)
+        windows[key] = {"pid": os.getpid(), "started_at": started,
+                        "until": started + window, "owner": owner}
+        write_atomic(speaking_path(), {"windows": windows})
     try:
         yield started
     finally:
-        if interrupted_since(started):
-            payload = _read_payload()
-            try:
-                owner = float(payload.get("started_at") or 0.0)
-            except (TypeError, ValueError):
-                owner = 0.0
-            if owner == started:
-                _write_payload({})
-        else:
-            # 尾音窗口不带 pid：播放进程即使马上退出，也要留够回声消散的时间。
-            _write_payload({
-                "started_at": started,
-                "until": time.time() + TAIL_SECONDS,
-            })
+        with updating(speaking_path()):
+            windows = _windows()
+            if key in windows:
+                # 已打断的窗口已被移除。正常完成时仅延长自己的尾音。
+                windows[key] = {"started_at": started, "owner": owner,
+                                "until": time.time() + TAIL_SECONDS}
+                write_atomic(speaking_path(), {"windows": windows})
 
 
 __all__ = [
     "MAX_SPEAK_SECONDS", "TAIL_SECONDS", "interrupt", "interrupt_path",
     "interrupted_since", "is_speaking", "speaking", "speaking_path",
+    "is_speaking_for", "speaking_owner", "should_suppress",
 ]

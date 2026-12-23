@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
 
 from ..types import SayPilotError, ErrorCode, Rect, Role, TreeNode
+from ..voice import barge_in
 
 #: 浏览器常见调试端口。9222 是 Chrome 的默认值，其余为多实例常见取值。
 DEFAULT_PORTS = (9222, 9223, 9224, 9225)
@@ -534,6 +535,8 @@ class Session:
         self._seq = 0
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method == "Runtime.callFunctionOn":
+            barge_in.check()
         self._seq += 1
         mid = self._seq
         self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))

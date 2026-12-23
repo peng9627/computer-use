@@ -131,16 +131,21 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 | `SAY_PILOT_STT_API_KEY` | 空 | 本地不需要；云端或第三方转写接口按需填 |
 | `SAY_PILOT_STT_MODEL` | `whisper-1` | 服务端模型名 |
 | `SAY_PILOT_STT_LANGUAGE` | 空（自动） | `zh` / `en` 等 |
-| `SAY_PILOT_TTS_PROVIDER` | `system` | `system`（本机系统 TTS）、`api`（OpenAI 兼容 `/audio/speech`）或 `auto`（系统优先，失败回退 API；被打断不回退） |
+| `SAY_PILOT_TTS_PROVIDER` | `system` | `system` 使用本机系统 TTS，`api` 调用 OpenAI 兼容 `/audio/speech`，`auto` 优先系统合成，允许在合成失败时改用 API |
 | `SAY_PILOT_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名；`provider = "api"` 且未设 `API_VOICE` 时也作为 API 音色 |
 | `SAY_PILOT_TTS_API_VOICE` | 空（API 默认 `alloy`） | 第三方 TTS 的音色名；`auto` 回退 API 时优先用它 |
 | `SAY_PILOT_TTS_BASE_URL` | `https://api.openai.com/v1` | TTS 服务根地址；请求发往 `{BASE_URL}/audio/speech` |
 | `SAY_PILOT_TTS_MODEL` | `tts-1` | TTS 服务模型名 |
 | `SAY_PILOT_TTS_API_KEY` | 空 | TTS 服务密钥；本地兼容服务可不填 |
+| `SAY_PILOT_VOICE_FULL_DUPLEX` | `auto` | macOS 全双工语音：`auto` / `on` 启用，`off` 回退旧的 `say`、`afplay` 与 `sounddevice` 链路；其他平台始终关闭 |
 
-TTS 默认走系统语音，不经 LLM、不消耗模型 token。设置 `SAY_PILOT_TTS_PROVIDER = "api"` 后改为 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，请求体含 `model`、`input`、`voice`、`response_format = "wav"`，返回的 WAV 用 `afplay`（macOS）或 `SoundPlayer`（Windows）播放；该请求只发送待朗读文本，不携带对话上下文。`auto` 在系统 TTS 失败时改用 API，用户在悬浮面板点「打断朗读」后不会回退重试。
+输入和朗读独立配置，可以配合本地 STT 使用 `SAY_PILOT_TTS_PROVIDER = "api"`。API 合成发送 `model`、`input`、`voice`、`response_format = "wav"`，不带对话历史。macOS 全双工可用时，`say -o` 合成的 AIFF 和 API 返回的 WAV 统一交给原生监听器播放。未连接监听器时，macOS 直接使用 `say` 或 `afplay`，Windows 使用 `System.Speech` 或 `SoundPlayer`。已提交全双工播放请求或用户打断后，`auto` 不会更换提供方重播。
 
 macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。源码（`macos_speech_helper.m` 与 `macos_speech_info.plist`）随 Python 包分发，首次使用会编译并缓存独立 helper 到 `~/.config/say-pilot/macos-speech-helper/say-pilot-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`say-pilot-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
+
+macOS 首次使用全双工时，`clang` 会将辅助程序编译到 `~/.config/say-pilot/macos-audio-helper/say-pilot-audio-helper.app`。请在「系统设置 → 隐私与安全性 → 麦克风」中允许 SayPilot Audio Helper。`AVAudioEngine` 同时采集和播放，`VoiceProcessingIO` 负责回声消除，自动增益关闭，系统音量保持不变。默认由 WebRTC VAD 结合音量变化检测插话，最短需要 4 帧人声，共 80 毫秒。实际停声延迟还包括设备和播放缓冲时间。
+
+`voice_auto_status()` 返回的 `full_duplex` 表示当前是否使用全双工。编译、权限或设备异常、缓冲区溢出以及约 3 秒未收到音频时，查看 `full_duplex_error`。回退后的普通录音在播报时暂停。解决问题后重新启动监听，再分别用系统和 API 朗读检查外放回声和插话。
 
 换机器安装后，可以不等第一句话自动触发，直接预编译并确认授权：
 
@@ -170,8 +175,8 @@ say-pilot-voice listen --execute --speak       # 按 TTS 配置念出结果（�
 say-pilot-voice widget                         # 桌面悬浮按钮：手动开始/暂停，默认识别后复制到剪贴板
 say-pilot-voice widget --execute               # 悬浮按钮命中本地快命令时直接执行
 say-pilot-voice auto --thread <会话id>         # 后台连续监听：每句话作为用户消息送进该 Codex 会话
-say-pilot-voice auto-status [--session-key <key>]  # 查看当前/指定会话的后台监听
-say-pilot-voice auto-stop [--session-key <key>]    # 只停当前/指定会话
+say-pilot-voice auto-status --thread <会话id>  # 查看同一会话的后台监听，也可指定 --session-key
+say-pilot-voice auto-stop --thread <会话id>    # 只停该会话，也可指定 --session-key
 say-pilot-voice auto-stop --all                # 停止所有会话的后台监听
 ```
 

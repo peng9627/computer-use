@@ -184,7 +184,11 @@ class Observer:
 
     # -- 等待 ------------------------------------------------------------
 
-    def run(self, timeout: float = DEFAULT_TIMEOUT) -> tuple[list[Change], bool]:
+    def run(
+        self,
+        timeout: float = DEFAULT_TIMEOUT,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> tuple[list[Change], bool]:
         """跑事件循环，直到收到事件或超时。返回 (事件列表, 是否超时)。"""
         CF = _CF()
         AS = self._AS
@@ -197,6 +201,8 @@ class Observer:
         CF.CFRunLoopAddSource(run_loop, source, CF.kCFRunLoopDefaultMode)
         try:
             while not self._events:
+                if abort_check is not None and abort_check():
+                    return [], False
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return [], True
@@ -295,6 +301,7 @@ def wait_change(
     element: Any = None,
     timeout: float = DEFAULT_TIMEOUT,
     notifications: tuple[str, ...] | None = None,
+    abort_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """便捷入口：订阅 ``element``（不给则订阅整个应用）并等待一次变更。
 
@@ -314,7 +321,7 @@ def wait_change(
                 "没有成功订阅任何通知",
                 "该元素可能不支持这些通知；改用轮询或直接重取树",
             )
-        changes, timed_out = ob.run(timeout)
+        changes, timed_out = ob.run(timeout, abort_check=abort_check)
     return {
         "pid": pid,
         "registered": registered,

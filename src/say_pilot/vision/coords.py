@@ -12,6 +12,7 @@ from ctypes import wintypes
 from typing import Any
 
 from ..types import ActionResult, SayPilotError, ErrorCode, Point, Target
+from ..voice import barge_in
 
 #: 默认点击间隔（下行 → 上行），过短可能被应用忽略
 CLICK_GAP_SEC = 0.03
@@ -123,6 +124,7 @@ def _mac_click(point: Point, button: str = "left", count: int = 1) -> None:
     up = getattr(Q, up_name)
 
     for i in range(count):
+        barge_in.check()
         for evt_type in (down, up):
             evt = Q.CGEventCreateMouseEvent(None, evt_type, (point.x, point.y), btn)
             # clickState 必须从 1 递增到 count：宿主靠它区分单击/双击/三击。
@@ -172,21 +174,25 @@ def _mac_drag(start: Point, end: Point, button: str = "left") -> None:
     move(start)
     time.sleep(PRE_DRAG_SETTLE_SEC)
 
-    evt = Q.CGEventCreateMouseEvent(None, down, (start.x, start.y), btn)
+    barge_in.check()
+    position = (start.x, start.y)
+    evt = Q.CGEventCreateMouseEvent(None, down, position, btn)
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
-    time.sleep(CLICK_GAP_SEC)
-
-    steps = max(2, DRAG_STEPS)
-    for i in range(1, steps + 1):
-        t = i / steps
-        x = start.x + (end.x - start.x) * t
-        y = start.y + (end.y - start.y) * t
-        evt = Q.CGEventCreateMouseEvent(None, dragged, (x, y), btn)
+    try:
+        time.sleep(CLICK_GAP_SEC)
+        steps = max(2, DRAG_STEPS)
+        for i in range(1, steps + 1):
+            barge_in.check()
+            t = i / steps
+            x = start.x + (end.x - start.x) * t
+            y = start.y + (end.y - start.y) * t
+            evt = Q.CGEventCreateMouseEvent(None, dragged, (x, y), btn)
+            Q.CGEventPost(Q.kCGHIDEventTap, evt)
+            position = (x, y)
+            time.sleep(DRAG_STEP_GAP_SEC)
+    finally:
+        evt = Q.CGEventCreateMouseEvent(None, up, position, btn)
         Q.CGEventPost(Q.kCGHIDEventTap, evt)
-        time.sleep(DRAG_STEP_GAP_SEC)
-
-    evt = Q.CGEventCreateMouseEvent(None, up, (end.x, end.y), btn)
-    Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
 def move(point: Point) -> None:
@@ -195,6 +201,7 @@ def move(point: Point) -> None:
         return
     Q = _Quartz()
     evt = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (point.x, point.y), Q.kCGMouseButtonLeft)
+    barge_in.check()
     Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
@@ -758,14 +765,19 @@ def _mac_scroll(point: Point, dy: int = 0, dx: int = 0, lines: int = 1) -> None:
 
     ticks = max(1, lines)
     ndy, ndx = dy * _NATIVE_SIGN, dx * _NATIVE_SIGN
-    for i in range(ticks):
-        phase = "began" if i == 0 else "changed"
-        evt = _make_scroll_event(Q, ndy, ndx, phase)
-        Q.CGEventPost(Q.kCGHIDEventTap, evt)
-        time.sleep(SCROLL_TICK_GAP_SEC)
-    # 结束相位用 delta=0，只负责闭合这次手势
-    evt = _make_scroll_event(Q, 0, 0, "ended")
-    Q.CGEventPost(Q.kCGHIDEventTap, evt)
+    began = False
+    try:
+        for i in range(ticks):
+            barge_in.check()
+            phase = "began" if i == 0 else "changed"
+            evt = _make_scroll_event(Q, ndy, ndx, phase)
+            Q.CGEventPost(Q.kCGHIDEventTap, evt)
+            began = True
+            time.sleep(SCROLL_TICK_GAP_SEC)
+    finally:
+        if began:
+            evt = _make_scroll_event(Q, 0, 0, "ended")
+            Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
 
 def _snapshot_pasteboard():
@@ -853,6 +865,7 @@ def _mac_type_text(text: str) -> None:
 
     Q = _Quartz()
     snapshot = _snapshot_pasteboard()
+    barge_in.check()
 
     try:
         subprocess.run(["/usr/bin/pbcopy"], input=text.encode("utf-8"), check=True)
@@ -896,12 +909,14 @@ def activate_native(target: Target, allow_click: bool = True) -> None:
     native = target.native
     if native is not None:
         AS = _AppServices()
+        barge_in.check()
         try:
             err = AS.AXUIElementPerformAction(native, "AXRaise")
             if int(err) == 0:
                 return
         except Exception:
             pass
+        barge_in.check()
         try:
             # AXRaise 不可用时退到「聚焦属性」，仍不产生输入事件。
             # 必须检查返回码：AX 的失败绝大多数是**返回值**而不是异常，
@@ -1084,15 +1099,19 @@ def _mac_key_combo(Q, keys: list[str], flags: list[str] | str | None = None) -> 
             Q.CGEventSetFlags(evt, mask)
         Q.CGEventPost(Q.kCGHIDEventTap, evt)
 
-    for m in mod_codes:
-        _post(m, True)
+    pressed = []
     try:
+        for m in mod_codes:
+            barge_in.check()
+            _post(m, True)
+            pressed.append(m)
         for c in codes:
+            barge_in.check()
             _post(c, True)
             _post(c, False)
     finally:
         # 即便中途 CGEventPost 抛异常，也要把修饰键放开，否则键盘会卡在组合键状态
-        for m in reversed(mod_codes):
+        for m in reversed(pressed):
             _post(m, False)
     time.sleep(KEY_GAP_SEC)
 

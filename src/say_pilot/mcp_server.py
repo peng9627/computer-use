@@ -30,6 +30,7 @@ from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
 from .vision import multimodal
+from .voice import barge_in
 
 _DEFAULT_OUT_DIR_NAME = "shots"
 
@@ -113,6 +114,15 @@ _WAIT_NOTIFICATIONS = (
 )
 
 
+def _voice_task(fn):
+    """在等待串行锁之前记录代号，排队的旧动作也必须失效。"""
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with barge_in.task(self.session_key):
+            return fn(self, *args, **kwargs)
+    return call
+
+
 def _serialized(fn):
     """保证同一服务内取树、绑定编号、动作及失效不会交错。"""
     @wraps(fn)
@@ -162,8 +172,8 @@ class SayPilot:
         #: 供「再来一次 / 多一点」在 15 秒内复用。
         self._last_quick_scroll: tuple[float, str] | None = None
         #: 悬浮语音窗事件队列的读取位置；每个 MCP server 各自维护游标。
-        self._voice_inbox_session: str | None = None
-        self._voice_inbox_cursor = 0
+        self._voice_inbox_cursors: dict[str | None, tuple[str, int]] = {}
+        self._voice_inbox_lock = threading.Lock()
 
     @property
     def session_key(self) -> str | None:
@@ -251,6 +261,7 @@ class SayPilot:
         self._history.expires = 0.0
         self._captures.clear()
 
+    @_voice_task
     def wait_change(
         self,
         pid: int | None = None,
@@ -267,6 +278,7 @@ class SayPilot:
         只订阅窗口级通知（标题/尺寸/位置/子树增删），不订阅 ``AXValueChanged``：
         后者在滚动、动画、光标闪烁时会疯狂触发，导致"等到第一次变化"提前返回。
         """
+        barge_in.check()
         if pid is None:
             if window_id is None:
                 raise SayPilotError(
@@ -276,7 +288,11 @@ class SayPilot:
                 )
             pid = win_mod.get_window(window_id).pid
         names = tuple(notifications) if notifications else _WAIT_NOTIFICATIONS
-        result = ax_observer.wait_change(pid, timeout=timeout, notifications=names)
+        result = ax_observer.wait_change(
+            pid, timeout=timeout, notifications=names,
+            abort_check=barge_in.cancelled,
+        )
+        barge_in.check()
         if result.get("changes"):
             with self._lock:
                 self._invalidate_observation()
@@ -789,6 +805,7 @@ class SayPilot:
                 "重新 get_ui_tree 后再操作",
             )
         ws = self._cdp_ws(port, ref.get("target_id"))
+        barge_in.check()
         if action in ("press", "click"):
             cdp.click_backend(port, ws, backend)
             detail = "DOM click"
@@ -1203,6 +1220,7 @@ class SayPilot:
             )
         return win
 
+    @_voice_task
     @_serialized
     def quick(
         self,
@@ -1219,6 +1237,7 @@ class SayPilot:
         语义动作照常可用。命中失败（比如「打开设置并关闭深色模式」）不做任何
         猜测，原样返回文本给调用方交给模型。
         """
+        barge_in.check()
         started = time.perf_counter()
         platform = "mac" if plat.MACOS else "win"
         intent = instant.parse_command(text, platform=platform, browser=False)
@@ -1270,6 +1289,7 @@ class SayPilot:
             label=intent.label, bounds=bounds, channel="vision",
         )
         self._invalidate_observation()
+        barge_in.check()
         res = self.dispatcher.dispatch(
             target, win.pid, win.window_id, intent.action, intent.value,
             allow_risky=allow_risky, verify=verify, quiet=quiet,
@@ -1317,6 +1337,7 @@ class SayPilot:
             )
         return targets[0]["id"]
 
+    @_voice_task
     @_serialized
     def act_sequence(
         self,
@@ -1353,8 +1374,13 @@ class SayPilot:
 
         results: list[dict[str, Any]] = []
         stopped_early = False
+        interrupted = False
         for index, step in enumerate(steps):
             step_started = time.perf_counter()
+            if barge_in.cancelled():
+                interrupted = True
+                stopped_early = True
+                break
             try:
                 if not isinstance(step, dict):
                     raise SayPilotError(
@@ -1398,19 +1424,35 @@ class SayPilot:
                 }
             entry["elapsed_ms"] = round((time.perf_counter() - step_started) * 1000, 1)
             results.append(entry)
+            if entry.get("error") == str(ErrorCode.VOICE_INTERRUPTED):
+                results.pop()
+                interrupted = True
+                stopped_early = True
+                break
+            if barge_in.cancelled():
+                interrupted = True
+                stopped_early = index < len(steps) - 1
+                break
             if not entry["ok"] and stop_on_error:
                 stopped_early = index < len(steps) - 1
                 break
 
         out: dict[str, Any] = {
-            "ok": bool(results) and all(r["ok"] for r in results) and not stopped_early,
+            "ok": bool(results) and all(r["ok"] for r in results) and not interrupted and not stopped_early,
             "executed": len(results),
             "total": len(steps),
             "stopped_early": stopped_early,
             "steps": results,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         }
-        if observe_window_id is not None:
+        if interrupted:
+            out.update(
+                interrupted=True,
+                error=str(ErrorCode.VOICE_INTERRUPTED),
+                message="用户已经开口插话，后续步骤没有执行",
+                hint="不要继续旧计划；等待并处理新的语音指令",
+            )
+        if observe_window_id is not None and not interrupted:
             try:
                 snap = self.observe(window_id=observe_window_id, query=observe_query,
                                     strategy="tree", refresh=True)
@@ -1453,6 +1495,7 @@ class SayPilot:
             return listen_once(
                 self, session=session, max_seconds=seconds,
                 execute=execute, allow_risky=allow_risky,
+                session_key=self.session_key,
             )
         except MicError as e:
             raise SayPilotError(
@@ -1473,6 +1516,7 @@ class SayPilot:
             if session is not None:
                 session.close()
 
+    @_voice_task
     def voice_speak(self, text: str) -> dict[str, Any]:
         """按 TTS 配置朗读文本；被用户打断不算失败，返回 interrupted。"""
         from .plugin_config import ConfigError
@@ -1482,6 +1526,7 @@ class SayPilot:
         content = str(text or "").strip()
         if not content:
             raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "朗读文本不能为空")
+        barge_in.check()
         try:
             config = TtsConfig.from_env()
         except ConfigError as e:
@@ -1492,15 +1537,23 @@ class SayPilot:
         started = time.time()
         voice_tts.last_error = ""
         voice_tts.last_error_hint = ""
-        if not voice_tts.speak(content, voice=config.voice):
-            if echo.interrupted_since(started):
-                return {
+        with voice_tts.session_scope(self.session_key):
+            barge_in.check()
+            spoken = voice_tts.speak(content, voice=config.voice)
+        from_voice = barge_in.cancelled()
+        if not spoken or from_voice:
+            if from_voice or echo.interrupted_since(started, owner=self.session_key or barge_in.DEFAULT_SESSION_KEY):
+                out = {
                     "ok": True,
                     "spoken": False,
                     "interrupted": True,
+                    "barge_in": from_voice,
                     "tts": config.public_dict(),
                     "chars": len(content),
                 }
+                if from_voice:
+                    out["hint"] = "用户已语音插话，停止旧任务并等待新的语音指令"
+                return out
             detail = getattr(voice_tts, "last_error", "")
             raise SayPilotError(
                 ErrorCode.PLATFORM_UNSUPPORTED,
@@ -1534,9 +1587,10 @@ class SayPilot:
             wait = 30.0
         wait = max(0.0, min(wait, 60.0))
         deadline = time.monotonic() + wait
+        key = self.session_key
 
         while True:
-            events = read_events(session_key=self.session_key)
+            events = read_events(session_key=key)
             latest_index: int | None = None
             session_id: str | None = None
             for index, event in enumerate(events):
@@ -1553,24 +1607,23 @@ class SayPilot:
                 time.sleep(0.15)
                 continue
 
-            if self._voice_inbox_session != session_id:
-                self._voice_inbox_session = session_id
-                self._voice_inbox_cursor = latest_index + 1
-            if (
-                self._voice_inbox_cursor > len(events)
-                or self._voice_inbox_cursor <= latest_index
-            ):
-                self._voice_inbox_cursor = latest_index + 1
-
-            while self._voice_inbox_cursor < len(events):
-                event = events[self._voice_inbox_cursor]
-                self._voice_inbox_cursor += 1
+            while True:
+                with self._voice_inbox_lock:
+                    previous, cursor = self._voice_inbox_cursors.get(key, ("", 0))
+                    if previous != session_id or cursor <= latest_index:
+                        cursor = latest_index + 1
+                    if cursor >= len(events):
+                        break
+                    event = events[cursor]
+                    self._voice_inbox_cursors[key] = (session_id, cursor + 1)
                 if event.get("session") != session_id:
                     continue
                 kind = event.get("type")
                 if kind == "transcript":
                     text = str(event.get("text") or "").strip()
                     if not text:
+                        continue
+                    if not barge_in.release(key, generation=event.get("generation", 0)):
                         continue
                     matched = bool(event.get("matched"))
                     return {
@@ -1638,6 +1691,7 @@ class SayPilot:
 
         return auto.status(self.session_key, thread_id=self.voice_thread_id())
 
+    @_voice_task
     @_serialized
     def act(
         self,
@@ -1650,6 +1704,7 @@ class SayPilot:
         verify: bool = False,
         quiet: bool = True,
     ) -> dict[str, Any]:
+        barge_in.check()
         # element_id 优先于调用方给出的 pid/window：ID 是采集时分配的，
         # 天然绑定到当时的窗口，跨窗口误用应直接在这里纠正而不是解析到别的元素。
         # CDP 节点不走 dispatcher：DOM 层动作不产生系统级输入，
@@ -1697,6 +1752,7 @@ class SayPilot:
                 )
             pid = win_mod.get_window(window_id).pid
 
+        barge_in.check()
         return self.dispatcher.act(
             pid=pid,
             window_id=window_id,
@@ -1977,11 +2033,13 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
 
         provider 来自用户级 say-pilot.conf 或同名环境变量：system（默认，
         macOS say / Windows System.Speech）、api（POST {SAY_PILOT_TTS_BASE_URL}/audio/speech，
-        WAV 由本机 afplay / SoundPlayer 播放）或 auto（系统优先，失败回退 API）。
+        WAV 优先交给 macOS 全双工监听器播放，否则用 afplay / SoundPlayer）或 auto（系统合成失败时可回退 API）。
         系统音色用 SAY_PILOT_TTS_VOICE；API 音色用 SAY_PILOT_TTS_API_VOICE，
         默认 alloy。该工具不调用 LLM（api 只调用 TTS 语音合成接口），也不操作其它应用。
         用户可在悬浮面板点「打断朗读」中途停止：此时返回 ok=true、spoken=false、
         interrupted=true，直接继续后续流程，不要当作出错重试朗读。
+        若返回 barge_in=true，说明用户已经开口插话：立刻停止旧任务，不要继续调用
+        act / quick / act_sequence，等待并处理用户接下来送达的新指令。
         """
         return wrap(cu.voice_speak)(text)
 

@@ -309,6 +309,8 @@ class ErrorCode(StrEnum):
     #: 调用方会去查权限、改坐标，而真正缺的是实现。
     PLATFORM_UNSUPPORTED = "PLATFORM_UNSUPPORTED"
     TIMEOUT = "TIMEOUT"
+    #: 用户已经用语音插话打断，旧任务不能继续执行桌面动作。
+    VOICE_INTERRUPTED = "VOICE_INTERRUPTED"
     #: 滚动已经到内容边界（顶部/底部）。它不是执行失败，而是「内容就这么多」：
     #: 重试无用，降级成滚轮注入也无用。单列一个码是为了让调用方能把这件事
     #: 当成终态结论，而不是当成一次可重试的失败去反复尝试。

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import config_path
+from . import barge_in
 
 _INBOX_FILENAME = "voice-inbox.jsonl"
 _MAX_INBOX_BYTES = 1_000_000
@@ -63,6 +64,7 @@ def append_transcript(
     matched: bool = False,
     ok: bool = True,
     session_key: str | None = None,
+    generation: int | None = None,
 ) -> None:
     content = str(text or "").strip()
     if not content:
@@ -73,6 +75,7 @@ def append_transcript(
         "text": content,
         "matched": bool(matched),
         "ok": bool(ok),
+        "generation": barge_in.generation(session_key) if generation is None else generation,
     }, session_key)
 
 

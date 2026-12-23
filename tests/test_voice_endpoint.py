@@ -62,6 +62,34 @@ def test_pause_event_carries_partial_audio():
     assert det.active and det.utterance_pcm()
 
 
+def test_recording_reuses_pause_only_when_no_speech_follows():
+    from unittest.mock import Mock
+    from say_pilot.voice.pipeline import VoiceSession
+
+    recognizer = Mock()
+    recognizer.transcribe.return_value = "已识别"
+    session = VoiceSession(recognizer)
+    try:
+        recording = session.new_detector()
+        events = recording.feed(speech(400) + silence(300))
+        pause = events[-1]
+        session.on_pause(pause.pcm)
+        end = recording.feed(silence(500))[-1]
+        assert end.reuse_pause and end.pcm != pause.pcm
+        assert session.transcribe(end.pcm) == "已识别"
+        recognizer.transcribe.assert_called_once_with(pause.pcm, RATE, None)
+
+        recording = session.new_detector()
+        session.on_pause(recording.feed(speech(400) + silence(300))[-1].pcm)
+        recording.feed(speech(120))
+        end = recording.flush()[0]
+        assert not end.reuse_pause
+        session.transcribe(end.pcm)
+        assert any(call.args[0] == end.pcm for call in recognizer.transcribe.call_args_list)
+    finally:
+        session.close()
+
+
 def test_short_click_is_discarded():
     det = EndpointDetector()
     events = feed_all(det, silence(200) + _sine(80, 12000) + silence(1200))
