@@ -24,22 +24,80 @@ def isolated_config(tmp_path, monkeypatch):
 def test_speak_marks_echo_window_during_playback_and_tail(monkeypatch):
     seen = {}
 
-    class Done:
-        returncode = 0
+    class Proc:
+        def poll(self):
+            seen.setdefault("during", echo.is_speaking())
+            return 0
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         seen["cmd"] = cmd
-        seen["during"] = echo.is_speaking()
-        return Done()
+        return Proc()
 
     monkeypatch.setattr(tts.sys, "platform", "darwin")
     monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
-    monkeypatch.setattr(tts.subprocess, "run", fake_run)
+    monkeypatch.setattr(tts.subprocess, "Popen", fake_popen)
 
     assert tts.speak("你好") is True
     assert seen["during"] is True
     assert echo.is_speaking() is True
     assert echo.is_speaking(now=time.time() + 5) is False
+
+
+def test_interrupt_clears_speaking_window_for_listening():
+    with echo.speaking() as started:
+        assert echo.is_speaking() is True
+        echo.interrupt()
+        assert echo.is_speaking() is False
+        assert echo.interrupted_since(started) is True
+    assert echo.is_speaking() is False
+
+
+def test_speak_terminates_playback_when_user_interrupts(monkeypatch):
+    state = {"terminated": False}
+
+    class Proc:
+        returncode = None
+
+        def poll(self):
+            if state["terminated"]:
+                self.returncode = -15
+                return self.returncode
+            echo.interrupt()
+            return None
+
+        def terminate(self):
+            state["terminated"] = True
+
+        def wait(self, timeout=None):
+            self.returncode = -15
+            return -15
+
+        def kill(self):
+            state["terminated"] = True
+
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.subprocess, "Popen", lambda cmd, **kwargs: Proc())
+
+    assert tts.speak("很长的一段回答") is False
+    assert state["terminated"] is True
+    assert echo.is_speaking() is False
+
+
+def test_previous_interrupt_does_not_cancel_later_speak(monkeypatch):
+    echo.interrupt()
+    time.sleep(0.01)
+
+    class Proc:
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(tts.sys, "platform", "darwin")
+    monkeypatch.setattr(tts.shutil, "which", lambda name: "/usr/bin/say")
+    monkeypatch.setattr(tts.subprocess, "Popen", lambda cmd, **kwargs: Proc())
+
+    assert tts.speak("你好") is True
+    assert echo.is_speaking() is True
 
 
 def test_stale_echo_window_from_dead_process_is_ignored(monkeypatch):

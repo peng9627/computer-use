@@ -195,3 +195,29 @@ def test_widget_poll_stops_local_listening_on_global_close_marker():
     assert widget._stop_marker_seen == 2.0
     assert widget.button_var.value == "开始监听"
     assert "其他会话关闭了窗口" in widget.status_var.value
+
+
+def test_interrupt_controls_clear_echo_window_and_resume_listening():
+    from computer_use.voice import echo
+    from computer_use.voice.widget import FloatingVoiceWidget, VoicePanel
+
+    widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
+    with echo.speaking() as started:
+        assert echo.is_speaking() is True
+        widget._interrupt_speak()
+        assert echo.is_speaking() is False
+        assert echo.interrupted_since(started) is True
+
+    class Var:
+        def __init__(self):
+            self.value = ""
+
+        def set(self, value):
+            self.value = value
+
+    panel = VoicePanel.__new__(VoicePanel)
+    panel.header_var = Var()
+    with echo.speaking():
+        panel._interrupt_speak()
+        assert echo.is_speaking() is False
+    assert "打断" in panel.header_var.value

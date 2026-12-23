@@ -231,6 +231,18 @@ class FloatingVoiceWidget:
         self.button.bind("<Enter>", lambda _event: self._style_button(hover=True))
         self.button.bind("<Leave>", lambda _event: self._style_button(hover=False))
         self.button.pack(side="right", padx=(0, 8), pady=18)
+        self.interrupt_button = tk.Label(
+            card, text="打断朗读", bg=self.BG, fg=self.MUTED,
+            font=(family, 11), padx=10, pady=9, cursor="hand2",
+        )
+        self.interrupt_button.bind("<Button-1>", lambda _event: self._interrupt_speak())
+        self.interrupt_button.bind(
+            "<Enter>", lambda _event: self.interrupt_button.configure(fg=self.TEXT)
+        )
+        self.interrupt_button.bind(
+            "<Leave>", lambda _event: self.interrupt_button.configure(fg=self.MUTED)
+        )
+        self.interrupt_button.pack(side="right", padx=(0, 4), pady=18)
 
         self.root.update_idletasks()
         width = max(380, self.root.winfo_reqwidth())
@@ -414,6 +426,15 @@ class FloatingVoiceWidget:
             self.close(broadcast=False)
             return
         self._poll_count += 1
+        if self._poll_count % 10 == 1 and hasattr(self, "interrupt_button"):
+            try:
+                from . import echo
+
+                self.interrupt_button.configure(
+                    fg=self.TEXT if echo.is_speaking() else self.MUTED
+                )
+            except self.tk.TclError:
+                return
         if self._poll_count % 20 == 0:
             marker = self._read_stop_marker()
             if marker > self._stop_marker_seen:
@@ -444,6 +465,11 @@ class FloatingVoiceWidget:
         except self.tk.TclError:
             return
         self.root.after(50, self._poll)
+
+    def _interrupt_speak(self) -> None:
+        from . import echo
+
+        echo.interrupt()
 
     def close(self, *, broadcast: bool = True) -> None:
         if self._closed:
@@ -608,6 +634,10 @@ class VoicePanel:
                           font=(self._family, 11, "bold"), padx=12, pady=5, cursor="hand2")
         toggle.bind("<Button-1>", lambda _e, k=key: self._toggle(k))
         toggle.pack(side="left")
+        interrupt_btn = tk.Label(buttons, text="打断朗读", bg=row_bg, fg=self.MUTED,
+                                 font=(self._family, 11), padx=10, pady=5, cursor="hand2")
+        interrupt_btn.bind("<Button-1>", lambda _e: self._interrupt_speak())
+        interrupt_btn.pack(side="left", padx=(8, 0))
         close_btn = tk.Label(buttons, text="关闭", bg=row_bg, fg=self.MUTED,
                              font=(self._family, 11), padx=10, pady=5, cursor="hand2")
         close_btn.bind("<Button-1>", lambda _e, k=key: self._close_row(k))
@@ -615,7 +645,7 @@ class VoicePanel:
         return {
             "frame": frame, "title": title, "status_var": status_var,
             "first_var": first_var, "toggle": toggle, "toggle_var": toggle_var,
-            "close": close_btn, "running": False,
+            "interrupt": interrupt_btn, "close": close_btn, "running": False,
         }
 
     def _labels(self, rows: list[dict[str, Any]]) -> dict[str, str]:
@@ -634,7 +664,7 @@ class VoicePanel:
         return out
 
     def _refresh(self) -> None:
-        from . import registry
+        from . import echo, registry
 
         rows = registry.visible_sessions()
         labels = self._labels(rows)
@@ -668,6 +698,7 @@ class VoicePanel:
             row["status_var"].set(self._status_text(state))
             first_text = state.get("first_transcript") or state.get("last_transcript") or ""
             row["first_var"].set(self._short(first_text, 48) if first_text else "（还没有语音）")
+            row["interrupt"].configure(fg=self.TEXT if echo.is_speaking() else self.MUTED)
             if running != row["running"]:
                 row["running"] = running
                 row["toggle_var"].set("暂停监听" if running else "开始监听")
@@ -697,6 +728,12 @@ class VoicePanel:
         auto.stop(key)
         registry.mark_closed(key)
         self._refresh()
+
+    def _interrupt_speak(self) -> None:
+        from . import echo
+
+        echo.interrupt()
+        self.header_var.set("已打断朗读 · 继续监听")
 
     # -- 轮询与生命周期 ---------------------------------------------------
     def _tick(self) -> None:

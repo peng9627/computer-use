@@ -2,6 +2,8 @@
 
 ``tts.speak`` 播放前写入标记，播放结束再留一小段尾音窗口；录音端（``capture``）
 在每帧检查这个标记，命中就暂停采集并丢弃当前这句，避免把自己的朗读录回成新的语音输入。
+悬浮面板点“打断朗读”时调用 interrupt()：写入打断时刻并立即清掉静音窗口，
+朗读进程轮询到打断后终止播放，录音端就能马上继续监听。
 """
 
 from __future__ import annotations
@@ -16,12 +18,17 @@ from pathlib import Path
 from ..plugin_config import config_path
 
 _SPEAK_FILENAME = "voice-speaking.json"
+_INTERRUPT_FILENAME = "voice-interrupt.json"
 TAIL_SECONDS = 0.4
 MAX_SPEAK_SECONDS = 65.0
 
 
 def speaking_path() -> Path:
     return config_path().with_name(_SPEAK_FILENAME)
+
+
+def interrupt_path() -> Path:
+    return config_path().with_name(_INTERRUPT_FILENAME)
 
 
 def _read_payload() -> dict:
@@ -32,8 +39,7 @@ def _read_payload() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_payload(payload: dict) -> None:
-    path = speaking_path()
+def _write_atomic(path: Path, payload: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -41,6 +47,10 @@ def _write_payload(payload: dict) -> None:
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def _write_payload(payload: dict) -> None:
+    _write_atomic(speaking_path(), payload)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -74,8 +84,26 @@ def is_speaking(now: float | None = None) -> bool:
     return True
 
 
+def interrupt() -> float:
+    """请求立即停止当前朗读，并解除录音端的静音窗口。"""
+    now = time.time()
+    _write_atomic(interrupt_path(), {"ts": now})
+    _write_payload({})
+    return now
+
+
+def interrupted_since(started: float) -> bool:
+    """started 之后是否收到过打断请求（更早的打断不影响新的朗读）。"""
+    try:
+        data = json.loads(interrupt_path().read_text(encoding="utf-8"))
+        ts = float(data.get("ts") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return ts >= float(started)
+
+
 @contextmanager
-def speaking() -> Iterator[None]:
+def speaking() -> Iterator[float]:
     started = time.time()
     _write_payload({
         "pid": os.getpid(),
@@ -83,13 +111,25 @@ def speaking() -> Iterator[None]:
         "until": started + MAX_SPEAK_SECONDS,
     })
     try:
-        yield
+        yield started
     finally:
-        # 尾音窗口不带 pid：播放进程即使马上退出，也要留够回声消散的时间。
-        _write_payload({
-            "started_at": started,
-            "until": time.time() + TAIL_SECONDS,
-        })
+        if interrupted_since(started):
+            payload = _read_payload()
+            try:
+                owner = float(payload.get("started_at") or 0.0)
+            except (TypeError, ValueError):
+                owner = 0.0
+            if owner == started:
+                _write_payload({})
+        else:
+            # 尾音窗口不带 pid：播放进程即使马上退出，也要留够回声消散的时间。
+            _write_payload({
+                "started_at": started,
+                "until": time.time() + TAIL_SECONDS,
+            })
 
 
-__all__ = ["MAX_SPEAK_SECONDS", "TAIL_SECONDS", "is_speaking", "speaking", "speaking_path"]
+__all__ = [
+    "MAX_SPEAK_SECONDS", "TAIL_SECONDS", "interrupt", "interrupt_path",
+    "interrupted_since", "is_speaking", "speaking", "speaking_path",
+]

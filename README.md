@@ -130,7 +130,7 @@ computer-use-voice widget --execute
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 使用 macOS `say` 或 Windows `System.Speech` 朗读答案。
 
-MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」及「关闭」按钮。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
+MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」「打断朗读」及「关闭」按钮。朗读中点击「打断朗读」会立刻终止 `say` / PowerShell 朗读进程并清掉回声静音窗口，监听马上恢复，可以继续说话；被打断的 `voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`，不是错误。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
 
 悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。每个会话的转写队列相互隔离；在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
 

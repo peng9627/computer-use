@@ -162,11 +162,15 @@ def test_macos_tts_uses_voice_from_plugin_config(monkeypatch, tmp_path):
     monkeypatch.setattr(tts_mod.shutil, "which", lambda name: "/usr/bin/say")
     seen = {}
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        return SimpleNamespace(returncode=0)
+    class Proc:
+        def poll(self):
+            return 0
 
-    monkeypatch.setattr(tts_mod.subprocess, "run", fake_run)
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return Proc()
+
+    monkeypatch.setattr(tts_mod.subprocess, "Popen", fake_popen)
     assert tts_mod.speak("你好") is True
     assert seen["cmd"] == ["/usr/bin/say", "-v", "Tingting", "你好"]
 
@@ -181,12 +185,16 @@ def test_windows_tts_selects_voice_from_plugin_config(monkeypatch, tmp_path):
     )
     seen = {}
 
-    def fake_run(cmd, **kwargs):
+    class Proc:
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
         seen["cmd"] = cmd
         seen["env"] = kwargs["env"]
-        return SimpleNamespace(returncode=0)
+        return Proc()
 
-    monkeypatch.setattr(tts_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(tts_mod.subprocess, "Popen", fake_popen)
     assert tts_mod.speak("你好") is True
     assert "SelectVoice" in seen["cmd"][-1]
     assert seen["env"]["COMPUTER_USE_SAY_VOICE"] == "Microsoft Huihui Desktop"

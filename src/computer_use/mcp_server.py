@@ -1474,8 +1474,9 @@ class ComputerUse:
                 session.close()
 
     def voice_speak(self, text: str) -> dict[str, Any]:
-        """用本机系统 TTS 朗读文本；失败时映射成统一的 ComputerUseError。"""
+        """用本机系统 TTS 朗读文本；被用户打断不算失败，返回 interrupted。"""
         from .plugin_config import ConfigError
+        from .voice import echo
         from .voice.tts import TtsConfig, speak
 
         content = str(text or "").strip()
@@ -1488,7 +1489,16 @@ class ComputerUse:
                 ErrorCode.INTERNAL, str(e),
                 e.hint or "检查 computer-use-mcp.conf 的 TTS 配置",
             ) from e
+        started = time.time()
         if not speak(content, voice=config.voice):
+            if echo.interrupted_since(started):
+                return {
+                    "ok": True,
+                    "spoken": False,
+                    "interrupted": True,
+                    "tts": config.public_dict(),
+                    "chars": len(content),
+                }
             raise ComputerUseError(
                 ErrorCode.PLATFORM_UNSUPPORTED,
                 "本地 TTS 朗读失败",
@@ -1959,6 +1969,8 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
 
         音色来自用户级 computer-use-mcp.conf 的 COMPUTER_USE_TTS_VOICE；留空使用系统
         默认音色。该工具只输出本机声音，不调用 LLM，也不操作其它应用。
+        用户可在悬浮面板点「打断朗读」中途停止：此时返回 ok=true、spoken=false、
+        interrupted=true，直接继续后续流程，不要当作出错重试朗读。
         """
         return wrap(cu.voice_speak)(text)
 

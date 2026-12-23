@@ -145,6 +145,20 @@ def test_voice_speak_failure_has_actionable_hint(monkeypatch):
     assert "COMPUTER_USE_TTS_VOICE" in (exc_info.value.hint or "")
 
 
+def test_voice_speak_reports_user_interrupt_as_ok(monkeypatch):
+    from computer_use.voice import echo
+
+    def fake_speak(text, *, voice=None):
+        echo.interrupt()
+        return False
+
+    monkeypatch.setattr(voice_tts, "speak", fake_speak)
+    out = ComputerUse().voice_speak("很长的一段回答")
+    assert out["ok"] is True
+    assert out["spoken"] is False
+    assert out["interrupted"] is True
+
+
 def test_voice_speak_bad_plugin_config_is_structured(monkeypatch, tmp_path):
     path = tmp_path / "computer-use-mcp.conf"
     path.write_text("not valid toml ===", encoding="utf-8")

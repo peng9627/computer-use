@@ -89,6 +89,9 @@
 - macOS 调 `say`，Windows 调 PowerShell 的 `System.Speech`；不调用任何 LLM，也不操作其它应用。
 - 成功返回 `{ok: true, spoken: true, tts: {engine, voice}, chars}`；系统 TTS 不可用时返回
   `PLATFORM_UNSUPPORTED`，配置错误返回 `INTERNAL`。
+ - 用户在悬浮面板点「打断朗读」时播放进程被终止，返回
+   `{ok: true, spoken: false, interrupted: true, tts: {engine, voice}, chars}`，属于正常打断，
+   不要当作出错重试；静音窗口立即清除，监听继续。
 
 ## voice_next
 
