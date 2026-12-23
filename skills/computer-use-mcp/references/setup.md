@@ -111,7 +111,12 @@ COMPUTER_USE_STT_MODEL = "whisper-1"
 COMPUTER_USE_STT_LANGUAGE = "zh"
 COMPUTER_USE_STT_API_KEY = ""
 
+COMPUTER_USE_TTS_PROVIDER = "system"
 COMPUTER_USE_TTS_VOICE = ""
+COMPUTER_USE_TTS_API_VOICE = ""
+COMPUTER_USE_TTS_BASE_URL = "https://api.openai.com/v1"
+COMPUTER_USE_TTS_MODEL = "tts-1"
+COMPUTER_USE_TTS_API_KEY = ""
 ```
 
 优先级是：命令行/调用参数 → 同名环境变量 → 配置文件 → 默认值。macOS / Linux 若在文件里写
@@ -126,7 +131,14 @@ API Key，建议执行 `chmod 600` 只允许当前用户读取。
 | `COMPUTER_USE_STT_API_KEY` | 空 | 本地不需要；云端或第三方转写接口按需填 |
 | `COMPUTER_USE_STT_MODEL` | `whisper-1` | 服务端模型名 |
 | `COMPUTER_USE_STT_LANGUAGE` | 空（自动） | `zh` / `en` 等 |
-| `COMPUTER_USE_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名 |
+| `COMPUTER_USE_TTS_PROVIDER` | `system` | `system`（本机系统 TTS）、`api`（OpenAI 兼容 `/audio/speech`）或 `auto`（系统优先，失败回退 API；被打断不回退） |
+| `COMPUTER_USE_TTS_VOICE` | 空（系统默认音色） | macOS `say` / Windows `System.Speech` 的音色名；`provider = "api"` 且未设 `API_VOICE` 时也作为 API 音色 |
+| `COMPUTER_USE_TTS_API_VOICE` | 空（API 默认 `alloy`） | 第三方 TTS 的音色名；`auto` 回退 API 时优先用它 |
+| `COMPUTER_USE_TTS_BASE_URL` | `https://api.openai.com/v1` | TTS 服务根地址；请求发往 `{BASE_URL}/audio/speech` |
+| `COMPUTER_USE_TTS_MODEL` | `tts-1` | TTS 服务模型名 |
+| `COMPUTER_USE_TTS_API_KEY` | 空 | TTS 服务密钥；本地兼容服务可不填 |
+
+TTS 默认走系统语音，不经 LLM、不消耗模型 token。设置 `COMPUTER_USE_TTS_PROVIDER = "api"` 后改为 `POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech`，请求体含 `model`、`input`、`voice`、`response_format = "wav"`，返回的 WAV 用 `afplay`（macOS）或 `SoundPlayer`（Windows）播放；该请求只发送待朗读文本，不携带对话上下文。`auto` 在系统 TTS 失败时改用 API，用户在悬浮面板点「打断朗读」后不会回退重试。
 
 macOS 原生识别通过系统 `Speech.framework` 完成，不依赖 ChatGPT 账号或第三方 API Key。源码（`macos_speech_helper.m` 与 `macos_speech_info.plist`）随 Python 包分发，首次使用会编译并缓存独立 helper 到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 `clang`，即 Xcode Command Line Tools），随后弹出一次“语音识别”授权；授权后复用同一 bundle identifier。是否完全离线取决于本机语言资源，原生识别失败、语言不支持或未授权时会自动回退到上面的 OpenAI 兼容转写接口。Windows 不编译或加载 macOS helper，继续使用 `api`。`computer-use-voice check` 的 `stt_native` 字段显示 helper 路径、授权状态和语言支持。
 
@@ -154,7 +166,7 @@ computer-use-voice devices                        # 列出输入设备
 computer-use-voice listen --execute               # 录一句 → 快命令命中就执行
 computer-use-voice listen --agent                 # 未命中交给任意 OpenAI 兼容模型继续
 computer-use-voice listen --file speech.wav       # 离线 WAV 转写（16k 单声道 16-bit 最稳）
-computer-use-voice listen --execute --speak       # 用系统 TTS 念出结果（macOS say / Windows SAPI）
+computer-use-voice listen --execute --speak       # 按 TTS 配置念出结果（默认系统 say / SAPI，可配兼容 API）
 computer-use-voice widget                         # 桌面悬浮按钮：手动开始/暂停，默认识别后复制到剪贴板
 computer-use-voice widget --execute               # 悬浮按钮命中本地快命令时直接执行
 computer-use-voice auto --thread <会话id>         # 后台连续监听：每句话作为用户消息送进该 Codex 会话

@@ -98,7 +98,7 @@ macOS 上语音转写默认走系统 `Speech.framework`（`COMPUTER_USE_STT_PROV
   返回 `needs_model: true` 表示这句话不是快命令，**由你**照常规划（不要再调 `voice_listen`）。
   只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。
 - **语音输出**：用户要求把回答读出来、或收到语音转写消息时，先形成简短口头版，再调用
-  `voice_speak(text="...")`。它只调用本机系统 TTS，不调用 LLM；长回答先提炼成两三句。
+  `voice_speak(text="...")`。它按 TTS 配置朗读（默认本机系统 TTS，也可走 OpenAI 兼容语音接口），不调用 LLM；长回答先提炼成两三句。
   用户可在朗读中通过悬浮面板「打断朗读」中止；返回 `interrupted: true` 时不要重试朗读。
 - **悬浮语音面板（多会话）**：所有 MCP 会话共用一个悬浮面板，列表显示项目名、首次语音文字和监听状态，
   每行都有「开始监听 / 暂停监听」「打断朗读」和「关闭」按钮。用户点「打断朗读」会立刻停止当前 TTS

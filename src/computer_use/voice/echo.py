@@ -103,12 +103,13 @@ def interrupted_since(started: float) -> bool:
 
 
 @contextmanager
-def speaking() -> Iterator[float]:
+def speaking(*, max_seconds: float | None = None) -> Iterator[float]:
     started = time.time()
+    window = MAX_SPEAK_SECONDS if max_seconds is None else float(max_seconds)
     _write_payload({
         "pid": os.getpid(),
         "started_at": started,
-        "until": started + MAX_SPEAK_SECONDS,
+        "until": started + window,
     })
     try:
         yield started

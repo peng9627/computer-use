@@ -128,9 +128,9 @@ computer-use-voice widget
 computer-use-voice widget --execute
 ```
 
-`--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 使用 macOS `say` 或 Windows `System.Speech` 朗读答案。
+`--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 按 TTS 配置朗读答案（默认 macOS `say` / Windows `System.Speech`，也可走 OpenAI 兼容语音接口）。
 
-MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；它只调用本地系统 TTS，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」「打断朗读」及「关闭」按钮。朗读中点击「打断朗读」会立刻终止 `say` / PowerShell 朗读进程并清掉回声静音窗口，监听马上恢复，可以继续说话；被打断的 `voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`，不是错误。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
+MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；默认调用本地系统 TTS，也可配置为 OpenAI 兼容语音接口，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」「打断朗读」及「关闭」按钮。朗读中点击「打断朗读」会立刻终止 `say` / PowerShell 朗读进程并清掉回声静音窗口，监听马上恢复，可以继续说话；被打断的 `voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`，不是错误。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
 
 悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。每个会话的转写队列相互隔离；在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
 
@@ -151,7 +151,12 @@ COMPUTER_USE_STT_MODEL = "whisper-1"
 COMPUTER_USE_STT_LANGUAGE = "zh"
 COMPUTER_USE_STT_API_KEY = ""
 
+COMPUTER_USE_TTS_PROVIDER = "system"
 COMPUTER_USE_TTS_VOICE = ""
+COMPUTER_USE_TTS_API_VOICE = ""
+COMPUTER_USE_TTS_BASE_URL = "https://api.openai.com/v1"
+COMPUTER_USE_TTS_MODEL = "tts-1"
+COMPUTER_USE_TTS_API_KEY = ""
 COMPUTER_USE_VOICE_REPLY_HINT = "off"
 ```
 
@@ -164,8 +169,15 @@ COMPUTER_USE_VOICE_REPLY_HINT = "off"
 | `COMPUTER_USE_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
 | `COMPUTER_USE_STT_MODEL` | 转写模型名，默认 `whisper-1` |
 | `COMPUTER_USE_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
-| `COMPUTER_USE_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。macOS 调 `say`，Windows 调 `System.Speech` |
+| `COMPUTER_USE_TTS_PROVIDER` | `system`（默认，本机 `say` / `System.Speech`）、`api`（OpenAI 兼容 `POST {BASE_URL}/audio/speech`）或 `auto`（系统优先，失败时回退 API；用户点「打断朗读」后不回退） |
+| `COMPUTER_USE_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。`provider = "api"` 且未设置 `COMPUTER_USE_TTS_API_VOICE` 时，也作为 API 音色 |
+| `COMPUTER_USE_TTS_API_VOICE` | API 音色名，默认 `alloy`；`auto` 回退到 API 时优先用它，避免把系统音色名（如 `Tingting`）发给第三方接口 |
+| `COMPUTER_USE_TTS_BASE_URL` | API TTS 服务根地址，默认 `https://api.openai.com/v1`，通常带 `/v1`；请求发往 `{BASE_URL}/audio/speech` |
+| `COMPUTER_USE_TTS_MODEL` | API 语音模型名，默认 `tts-1` |
+| `COMPUTER_USE_TTS_API_KEY` | API TTS 密钥；本地兼容服务可不填，云端按需填写。只以 `Bearer` 头发送，不会出现在日志与检查输出中 |
 | `COMPUTER_USE_VOICE_REPLY_HINT` | 是否在语音转写末尾附加“先调用 `voice_speak`”提示；`on` 开启，`off` 关闭。关闭后仍可直接调用 `voice_speak` |
+
+系统 TTS 在本机合成，不经过 LLM、不消耗模型 token。`api` 只把待朗读文本作为 `input` 发给 OpenAI 兼容的 `POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech`（`response_format = "wav"`），返回的 WAV 用 `afplay`（macOS）或 `SoundPlayer`（Windows）播放；不携带对话上下文，额度消耗取决于所选 TTS 服务的计费方式。需要第三方语音时设 `COMPUTER_USE_TTS_PROVIDER = "api"` 以及 `BASE_URL`、`API_KEY`、`MODEL`、`API_VOICE`；想保留系统音色并在系统 TTS 不可用时自动改用第三方接口，设 `COMPUTER_USE_TTS_PROVIDER = "auto"`。
 
 macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `COMPUTER_USE_STT_BASE_URL` 配置的 OpenAI 兼容接口。`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 

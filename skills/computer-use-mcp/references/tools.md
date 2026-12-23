@@ -15,7 +15,7 @@
 | `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`capture_id`、`max_dimension` |
 | `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
 | `voice_next` | 等当前会话悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
-| `voice_speak` | 用本机系统 TTS 朗读一段文字 | `text` |
+| `voice_speak` | 按 TTS 配置朗读一段文字（系统 TTS 或 OpenAI 兼容接口） | `text` |
 | `voice_auto_start` | 后台连续监听：每句话经 `codex queue` 作为用户消息送进当前会话 | `thread_id`、`language` |
 | `voice_auto_stop` | 结束当前会话的后台连续语音监听（等价于说“停止监听”） | 无 |
 | `voice_auto_status` | 查看当前会话后台监听是否在跑、送出几句、最近一句 | 无 |
@@ -85,10 +85,10 @@
 
 ## voice_speak
 
-- `text` 不能为空；使用 `computer-use-mcp.conf` 中的 `COMPUTER_USE_TTS_VOICE`，留空使用系统默认音色。
-- macOS 调 `say`，Windows 调 PowerShell 的 `System.Speech`；不调用任何 LLM，也不操作其它应用。
-- 成功返回 `{ok: true, spoken: true, tts: {engine, voice}, chars}`；系统 TTS 不可用时返回
-  `PLATFORM_UNSUPPORTED`，配置错误返回 `INTERNAL`。
+- `text` 不能为空；`COMPUTER_USE_TTS_PROVIDER` 默认 `system`（macOS `say` / Windows `System.Speech`，音色 `COMPUTER_USE_TTS_VOICE`，留空用系统默认）。设为 `api` 时调用 OpenAI 兼容 `POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech`，模型 `COMPUTER_USE_TTS_MODEL`（默认 `tts-1`），音色 `COMPUTER_USE_TTS_API_VOICE`（默认 `alloy`；未设置且 `provider=api` 时沿用 `COMPUTER_USE_TTS_VOICE`），密钥 `COMPUTER_USE_TTS_API_KEY`。`auto` 先试系统 TTS，失败再回退 API，用户打断后不回退。
+- 该工具不调用 LLM（`api` 只调用 TTS 语音合成接口），也不操作其它应用；成功返回
+  `{ok: true, spoken: true, tts: {engine, provider, voice, api_voice, base_url, model, api_key_set}, chars}`；
+  朗读失败返回 `PLATFORM_UNSUPPORTED`，`message` 含 HTTP 状态或连接错误摘要，`hint` 指出要检查的配置项，配置错误返回 `INTERNAL`。
  - 用户在悬浮面板点「打断朗读」时播放进程被终止，返回
    `{ok: true, spoken: false, interrupted: true, tts: {engine, voice}, chars}`，属于正常打断，
    不要当作出错重试；静音窗口立即清除，监听继续。

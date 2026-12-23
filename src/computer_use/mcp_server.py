@@ -1474,10 +1474,10 @@ class ComputerUse:
                 session.close()
 
     def voice_speak(self, text: str) -> dict[str, Any]:
-        """用本机系统 TTS 朗读文本；被用户打断不算失败，返回 interrupted。"""
+        """按 TTS 配置朗读文本；被用户打断不算失败，返回 interrupted。"""
         from .plugin_config import ConfigError
-        from .voice import echo
-        from .voice.tts import TtsConfig, speak
+        from .voice import echo, tts as voice_tts
+        from .voice.tts import TtsConfig
 
         content = str(text or "").strip()
         if not content:
@@ -1490,7 +1490,9 @@ class ComputerUse:
                 e.hint or "检查 computer-use-mcp.conf 的 TTS 配置",
             ) from e
         started = time.time()
-        if not speak(content, voice=config.voice):
+        voice_tts.last_error = ""
+        voice_tts.last_error_hint = ""
+        if not voice_tts.speak(content, voice=config.voice):
             if echo.interrupted_since(started):
                 return {
                     "ok": True,
@@ -1499,11 +1501,17 @@ class ComputerUse:
                     "tts": config.public_dict(),
                     "chars": len(content),
                 }
+            detail = getattr(voice_tts, "last_error", "")
             raise ComputerUseError(
                 ErrorCode.PLATFORM_UNSUPPORTED,
-                "本地 TTS 朗读失败",
-                "确认系统具备 say（macOS）或 System.Speech（Windows），"
-                "并检查 COMPUTER_USE_TTS_VOICE",
+                "TTS 朗读失败" + (f"：{detail}" if detail else ""),
+                getattr(voice_tts, "last_error_hint", "")
+                or (
+                    "确认系统具备 say（macOS）或 System.Speech（Windows）；"
+                    "云端或第三方接口设置 COMPUTER_USE_TTS_PROVIDER = \"api\"，"
+                    "并检查 COMPUTER_USE_TTS_BASE_URL、COMPUTER_USE_TTS_API_KEY、"
+                    "COMPUTER_USE_TTS_MODEL 与 COMPUTER_USE_TTS_VOICE"
+                ),
             )
         return {
             "ok": True,
@@ -1965,10 +1973,13 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         idempotent_hint=False, open_world_hint=False,
     ))
     def voice_speak(text: str) -> dict:
-        """用本机系统 TTS 朗读一段文字（macOS say / Windows System.Speech）。
+        """按 TTS 配置朗读一段文字：本机系统 TTS 或 OpenAI 兼容语音接口。
 
-        音色来自用户级 computer-use-mcp.conf 的 COMPUTER_USE_TTS_VOICE；留空使用系统
-        默认音色。该工具只输出本机声音，不调用 LLM，也不操作其它应用。
+        provider 来自用户级 computer-use-mcp.conf 或同名环境变量：system（默认，
+        macOS say / Windows System.Speech）、api（POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech，
+        WAV 由本机 afplay / SoundPlayer 播放）或 auto（系统优先，失败回退 API）。
+        系统音色用 COMPUTER_USE_TTS_VOICE；API 音色用 COMPUTER_USE_TTS_API_VOICE，
+        默认 alloy。该工具不调用 LLM（api 只调用 TTS 语音合成接口），也不操作其它应用。
         用户可在悬浮面板点「打断朗读」中途停止：此时返回 ok=true、spoken=false、
         interrupted=true，直接继续后续流程，不要当作出错重试朗读。
         """

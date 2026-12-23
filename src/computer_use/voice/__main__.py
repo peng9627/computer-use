@@ -244,7 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
     listen.add_argument("--stt-model", help="覆盖 COMPUTER_USE_STT_MODEL")
     listen.add_argument("--execute", action="store_true", help="命中本地快命令时真的执行")
     listen.add_argument("--agent", action="store_true", help="未命中快命令时交给模型 agent 继续")
-    listen.add_argument("--speak", action="store_true", help="用系统 TTS 念出结果 / 转写")
+    listen.add_argument("--speak", action="store_true", help="按 TTS 配置朗读结果 / 转写")
     listen.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
     listen.add_argument("--max-rounds", type=int, default=12, help="--agent 的模型轮数上限")
 
