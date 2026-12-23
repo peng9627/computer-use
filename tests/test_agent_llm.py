@@ -35,7 +35,7 @@ class FakeResponse:
 def _clean_env(monkeypatch):
     for name in (
         "COMPUTER_USE_LLM_BASE_URL", "COMPUTER_USE_LLM_API_KEY", "COMPUTER_USE_LLM_MODEL",
-        "COMPUTER_USE_LLM_TIMEOUT_S", "OPENAI_API_KEY",
+        "COMPUTER_USE_LLM_TIMEOUT_S", "COMPUTER_USE_LLM_VISION", "OPENAI_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -74,6 +74,13 @@ def test_env_api_key_beats_openai_api_key(monkeypatch):
     assert LLMConfig.from_env().api_key == "from-computer-use"
     monkeypatch.delenv("COMPUTER_USE_LLM_API_KEY")
     assert LLMConfig.from_env().api_key == "from-openai"
+
+
+def test_vision_defaults_on_and_env_can_disable(monkeypatch):
+    assert LLMConfig().vision is True
+    assert LLMConfig.from_env().vision is True
+    monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "0")
+    assert LLMConfig.from_env().vision is False
 
 
 def test_chat_posts_openai_compatible_request(monkeypatch):

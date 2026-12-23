@@ -212,7 +212,7 @@ computer-use-agent --text "在浏览器里打开搜索并查找今天北京的�
 | `COMPUTER_USE_LLM_API_KEY` | 第三方 API Key；不设置时回退读取 `OPENAI_API_KEY` |
 | `COMPUTER_USE_LLM_MODEL` | `gpt-4o-mini`；第三方服务通常要改成其模型名 |
 | `COMPUTER_USE_LLM_TIMEOUT_S` | `120` 秒 |
-| `COMPUTER_USE_LLM_VISION` | 独立 Agent 默认仅发文本。设为 `1` 才允许把截图发给配置的模型，需支持 Chat Completions 的 `image_url` |
+| `COMPUTER_USE_LLM_VISION` | 独立 Agent 默认允许把截图发给配置的模型；设为 `0` 可关闭。模型需支持 Chat Completions 的 `image_url` |
 | `COMPUTER_USE_MODEL_ROUND_MS` | 可选，覆盖单次模型请求预计总耗时。独立 Agent 使用本次任务已完成请求的平均耗时，MCP 无宿主计时时默认估算 700 毫秒 |
 | `COMPUTER_USE_IMAGE_TOKENS` | 可选，用实际供应商的单图 Token 预算覆盖分块估算。另计图片坐标说明 |
 

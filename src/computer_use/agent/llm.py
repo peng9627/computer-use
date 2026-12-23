@@ -10,7 +10,7 @@ SiliconFlow、Gemini 的 OpenAI 兼容端点、Ollama、vLLM、LM Studio 等都�
 * ``COMPUTER_USE_LLM_BASE_URL`` —— 默认 ``https://api.openai.com/v1``
 * ``COMPUTER_USE_LLM_API_KEY``  —— 可选；本地模型（Ollama 等）不填
 * ``COMPUTER_USE_LLM_MODEL``    —— 默认 ``gpt-4o-mini``
-* ``COMPUTER_USE_LLM_VISION``   —— 设为 1 才允许给该模型发送窗口图片
+* ``COMPUTER_USE_LLM_VISION``   —— 默认开启；设为 0 才关闭窗口图片
 * ``COMPUTER_USE_LLM_TIMEOUT_S``—— 默认 120 秒
 
 没有 key 时使用 ``OPENAI_API_KEY`` 作为回退（标准的 API Key 用法，不是账号登录）。
@@ -53,7 +53,7 @@ class LLMConfig:
     api_key: str = ""
     model: str = DEFAULT_MODEL
     timeout_s: float = 120.0
-    vision: bool = False
+    vision: bool = True
 
     @classmethod
     def from_env(
@@ -78,12 +78,15 @@ class LLMConfig:
                 resolved_timeout = float(raw) if raw else 120.0
             except ValueError:
                 resolved_timeout = 120.0
+        resolved_vision = vision
+        if resolved_vision is None:
+            resolved_vision = env.get("COMPUTER_USE_LLM_VISION", "").strip() != "0"
         return cls(
             base_url=resolved_base.rstrip("/") or DEFAULT_BASE_URL,
             api_key=resolved_key.strip(),
             model=resolved_model or DEFAULT_MODEL,
             timeout_s=resolved_timeout,
-            vision=env.get("COMPUTER_USE_LLM_VISION", "").strip() == "1" if vision is None else vision,
+            vision=resolved_vision,
         )
 
     def is_local(self) -> bool:

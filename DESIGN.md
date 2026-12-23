@@ -1063,7 +1063,7 @@ computer-use/
 
 默认最多 12 轮，单条工具结果超过 12000 字符就截断并提示用 `query` / `max_nodes` 收窄。工具返回的 `ComputerUseError` 变成结构化结果供模型改路，`LLMError` 则终止并给出服务地址、API Key、模型名或 `/v1` 后缀的可执行提示。`computer-use-agent --text` 和 `voice listen --agent` 都只是这个循环的入口，不另写一套工具逻辑。
 
-默认只有文本工具。显式设置 `COMPUTER_USE_LLM_VISION=1` 后，独立 Agent 增加 `register_points` 和图片参数。同一批工具全部回填后，按 `image_url` 发送一次图片。下一轮起只保留文字。选择图片时，坐标登记可能增加一轮请求。选择节点时，若精简正文已经超过工具返回上限，也为重新查询预留一轮。`model_calls` 统计请求次数，`model_ms` 记录完整请求耗时。
+独立 Agent 默认启用图片工具，增加 `register_points` 和图片参数；设置 `COMPUTER_USE_LLM_VISION=0` 可关闭。同一批工具全部回填后，按 `image_url` 发送一次图片。下一轮起只保留文字。选择图片时，坐标登记可能增加一轮请求。选择节点时，若精简正文已经超过工具返回上限，也为重新查询预留一轮。`model_calls` 统计请求次数，`model_ms` 记录完整请求耗时。
 
 ### 16.5 技能与插件打包
 

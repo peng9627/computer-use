@@ -353,7 +353,7 @@ def test_pure_text_agent_rejects_image_arguments(desktop, monkeypatch):
     from computer_use.agent.llm import LLMConfig
     from computer_use.agent.loop import Agent
 
-    monkeypatch.delenv("COMPUTER_USE_LLM_VISION", raising=False)
+    monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "0")
     cfg = LLMConfig.from_env()
     assert not cfg.vision
     monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "1")
