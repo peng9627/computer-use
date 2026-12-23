@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import mcp_server
-from computer_use.mcp_server import ComputerUse
-from computer_use.types import (
+from say_pilot import mcp_server
+from say_pilot.mcp_server import SayPilot
+from say_pilot.types import (
     ActionResult,
-    ComputerUseError,
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -23,7 +23,7 @@ def _action_result(target, action):
 
 @pytest.fixture
 def cu(monkeypatch):
-    instance = ComputerUse()
+    instance = SayPilot()
     win = WindowInfo(window_id=101, pid=42, app="Notes", title="T",
                      bounds=Rect(0, 0, 800, 600))
     monkeypatch.setattr(mcp_server.win_mod, "frontmost_window", lambda: win)
@@ -98,7 +98,7 @@ def test_quick_click_targets_pointer_not_window_center(cu, monkeypatch):
 
 def test_quick_click_without_pointer_is_refused(cu, monkeypatch):
     monkeypatch.setattr(mcp_server.coords, "pointer_position", lambda: None)
-    with pytest.raises(ComputerUseError) as e:
+    with pytest.raises(SayPilotError) as e:
         cu.quick("click")
     assert e.value.code is ErrorCode.PLATFORM_UNSUPPORTED
     assert cu.calls == []
@@ -107,10 +107,10 @@ def test_quick_click_without_pointer_is_refused(cu, monkeypatch):
 def test_quick_passes_safety_flags_and_propagates_blocks(cu, monkeypatch):
     def blocked(*a, **kw):
         assert kw["allow_risky"] is False
-        raise ComputerUseError(ErrorCode.RISKY_BLOCKED, "命中危险语义")
+        raise SayPilotError(ErrorCode.RISKY_BLOCKED, "命中危险语义")
 
     monkeypatch.setattr(cu.dispatcher, "dispatch", blocked)
-    with pytest.raises(ComputerUseError) as e:
+    with pytest.raises(SayPilotError) as e:
         cu.quick("type hello")
     assert e.value.code is ErrorCode.RISKY_BLOCKED
 
@@ -145,7 +145,7 @@ def test_sequence_stops_on_first_failure(cu, monkeypatch):
 
 def test_sequence_catches_blocked_error_and_continues_if_asked(cu, monkeypatch):
     def blocked(eid, act, **kw):
-        raise ComputerUseError(ErrorCode.RISKY_BLOCKED, "危险")
+        raise SayPilotError(ErrorCode.RISKY_BLOCKED, "危险")
 
     monkeypatch.setattr(cu, "act", blocked)
     out = cu.act_sequence([{"element_id": "e1", "action": "press"}],
@@ -156,9 +156,9 @@ def test_sequence_catches_blocked_error_and_continues_if_asked(cu, monkeypatch):
 
 
 def test_sequence_rejects_empty_and_oversized(cu):
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         cu.act_sequence([])
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         cu.act_sequence([{"text": "scroll down"}] * (mcp_server.MAX_SEQUENCE_STEPS + 1))
 
 

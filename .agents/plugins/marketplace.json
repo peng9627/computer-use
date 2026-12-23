@@ -1,11 +1,11 @@
 {
-  "name": "computer-use-mcp",
+  "name": "say-pilot",
   "interface": {
-    "displayName": "Computer Use MCP"
+    "displayName": "Say Pilot"
   },
   "plugins": [
     {
-      "name": "computer-use-mcp",
+      "name": "say-pilot",
       "source": {
         "source": "local",
         "path": "./"

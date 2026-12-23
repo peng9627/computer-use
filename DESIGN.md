@@ -1,4 +1,4 @@
-# computer-use 设计文档
+# say-pilot 设计文档
 
 macOS 与 Windows 桌面自动化 MCP Server。核心思路：**以语义树为主路径（macOS 走 Accessibility，Windows 走 UI Automation），视觉截图 + 坐标注入为兜底路径，两者共用同一套 `element_id → action` 抽象。**
 
@@ -87,7 +87,7 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 |---|---|---|---|
 | `e*` | AX 树 | `Resolver._by_scope[scope]` | `Resolver.resolve` 惰性判定 |
 | `v*` | `register_points` | 同上（`register_coord`） | 同上 |
-| `c*` | CDP DOM | `ComputerUse._cdp_refs` | `_cdp_act` 显式判定（不走 resolver） |
+| `c*` | CDP DOM | `SayPilot._cdp_refs` | `_cdp_act` 显式判定（不走 resolver） |
 
 `c*` 必须单独判：DOM 动作不需要 pid/window，但 `backendNodeId` 属于某个旧快照，
 页面重渲染后可能已指向别的节点——拿旧句柄去点会命中错误元素且**不报错**。
@@ -356,7 +356,7 @@ flowchart LR
 
 坐标注入是系统级输入，必须比主路径更保守：
 
-1. **危险语义拦截**：label 命中 `policy.DEFAULT_RULES`（delete/submit/pay/删除/提交/支付…）时默认抛 `RISKY_BLOCKED`，需 `allow_risky=true`。规则可由 `~/.config/computer-use/risky.json` 增量叠加，详见 6.5
+1. **危险语义拦截**：label 命中 `policy.DEFAULT_RULES`（delete/submit/pay/删除/提交/支付…）时默认抛 `RISKY_BLOCKED`，需 `allow_risky=true`。规则可由 `~/.config/say-pilot/risky.json` 增量叠加，详见 6.5
 2. **边界校验**：注入前**重新读取**窗口 bounds（不信任截图时的缓存），点必须落在窗口矩形内（含 2pt 内缩）；再检查该点落在某块**真实显示器**上（副屏斜挂时屏幕间有空隙，落进去的事件会被系统静默丢弃）。
    `drag` 需对**终点做同样的两道校验**：只校验起点时，「从窗口内拖到屏外空隙」会静默丢掉后半段轨迹，
    结果是元素被拖到半路就松开，而且不报错
@@ -412,7 +412,7 @@ flowchart LR
 
 **危险清单**（`policy.py`）。基线静态、不可关闭，用户只能叠加：
 
-- 合并顺序：builtin → `~/.config/computer-use/risky.json` → `$COMPUTER_USE_RISKY_FILE` → 显式传入
+- 合并顺序：builtin → `~/.config/say-pilot/risky.json` → `$SAY_PILOT_RISKY_FILE` → 显式传入
 - 文件不存在就跳过；**存在但 JSON / 正则非法必须报错**（静默失败最危险）
 - 英文词走词边界（`send` 不命中 `sender`），中文走子串（无词边界可用）
 - `allow` 白名单精确匹配、优先级最高；`取消删除` 这类需要显式列入
@@ -429,17 +429,17 @@ flowchart LR
 **审计日志**（`audit.py`）。桌面上没有 shell history：注入的 CGEvent 不留任何痕迹。
 一旦出现「谁把订单提交了」，没有持久记录就只能靠猜。因此每个写操作都落一行 JSONL：
 
-- macOS：`~/Library/Caches/computer-use/audit.jsonl`
-- Windows：`%LOCALAPPDATA%\computer-use\audit.jsonl`
-- 任何平台都可用 `COMPUTER_USE_HOME` 整体改写缓存根目录（审计、截图、规则副本都在它下面）
+- macOS：`~/Library/Caches/say-pilot/audit.jsonl`
+- Windows：`%LOCALAPPDATA%\say-pilot\audit.jsonl`
+- 任何平台都可用 `SAY_PILOT_HOME` 整体改写缓存根目录（审计、截图、规则副本都在它下面）
 
 - `attempt` 在分发**前**写入：被安全闸门拒绝的动作同样要留痕，「尝试过但被拦下」在合规审计里与「执行成功」同等重要
-- 结果补记为 `done` / `blocked`（`ComputerUseError`）/ `error`（未预期异常）
+- 结果补记为 `done` / `blocked`（`SayPilotError`）/ `error`（未预期异常）
 - `set_value` / `type_text` 的 `value` 一律写 `<redacted>`：审计要记「做了什么、对哪个元素」，不记「输入了什么」
 - **记账不能影响动作**：任何写入异常都被吞掉（目录只读、磁盘满、编码错误）；
   8MB 轮转为 `.1` 只保留一代，不做归档压缩
 
-早期版本写死在 `~/.cache/computer-use/`（XDG 惯例）：它在 macOS 上违反平台惯例，
+早期版本写死在 `~/.cache/say-pilot/`（XDG 惯例）：它在 macOS 上违反平台惯例，
 在 Windows 上更会在用户目录里硬造一个隐藏的 `.cache` 文件夹。迁移后旧目录里的历史
 记录不会自动搬过来，需要时手动合并。
 
@@ -754,16 +754,16 @@ Windows 没有 TCC：`accessibility` 恒为 false 表示**系统没有这套接�
 ## 11. 模块划分
 
 ```
-computer-use/
+say-pilot/
 ├── DESIGN.md
 ├── README.md
 ├── pyproject.toml
 ├── .mcp.json                  # 插件/客户端的 MCP 启动清单
 ├── .claude-plugin/            # Claude Code 插件与本地市场清单
-├── skills/computer-use-mcp/   # Agent Skill（SKILL.md + references）
+├── skills/say-pilot/   # Agent Skill（SKILL.md + references）
 ├── scripts/probe_ax.py        # 独立探测脚本，无第三方依赖
 ├── scripts/install_skill.py   # 复制技能、可选注册 Claude/Codex MCP
-├── src/computer_use/
+├── src/say_pilot/
 │   ├── types.py               # Rect / Target / TreeNode / 错误码 / 执行器协议
 │   ├── permissions.py         # TCC 探测
 │   ├── windows.py             # 窗口枚举、前台判定、边界校验
@@ -853,7 +853,7 @@ computer-use/
       `wait_change` 的 timeout 约束不了它
     - 清理死导入（`dispatcher` 的 `INJECTION_ACTIONS`、`provider` 的 `Channel`、`mcp_server` 的 `json`）
     - 临时截图目录不再泄漏：`capture_window(out_dir=None)` 每次都 `mkdtemp` 一个
-      `computer-use-*`，而清理只 `unlink` 图片、从不 `rmdir` —— 真机 `$TMPDIR`
+      `say-pilot-*`，而清理只 `unlink` 图片、从不 `rmdir` —— 真机 `$TMPDIR`
       实测堆了 69 个空目录（764K，只增不减）。新增 `capture.drop_shot()`：
       「父目录 = 系统临时目录 + 带我们前缀 + 已空」三条全满足才 `rmdir`，
       调用方指定的 `out_dir` 永不会被删；失败路径也一并收敛（不留空目录）
@@ -990,17 +990,17 @@ computer-use/
 
 替代手段：资源释放已有 30s 句柄 TTL 兜底；`prune_shots` 处理截图缓存。不需要额外协议。
 
-**5. 统一配置文件（`~/.config/computer-use/config.json`）**
+**5. 统一配置文件（`~/.config/say-pilot/config.json`）**
 
-为什么不做：已有三套 env 机制（`COMPUTER_USE_HOME` / `COMPUTER_USE_RISKY_FILE` /
-`COMPUTER_USE_AUDIT_*`）够用。更重要的是，现有常量（48×48 校验粒度、停爬角色集、
+为什么不做：已有三套 env 机制（`SAY_PILOT_HOME` / `SAY_PILOT_RISKY_FILE` /
+`SAY_PILOT_AUDIT_*`）够用。更重要的是，现有常量（48×48 校验粒度、停爬角色集、
 注入相位序列）全部是真机实测收敛出来的；过早把它们变成可配项，只会抬高「点偏」的归因成本——
 出事时先要排除「是不是有人改过配置」。
 
 替代手段：要改行为就改代码并在测试里留下依据。真正需要用户自定义的只有危险词清单，
 那已经有 `policy` 文件了。
 
-后续补充了范围更窄的 `computer-use-mcp.conf`：它只管理跨客户端共用的 STT/TTS
+后续补充了范围更窄的 `say-pilot.conf`：它只管理跨客户端共用的 STT/TTS
 设置，避免把语音服务地址与密钥绑在 Codex 的配置里；采集、安全和执行常量仍不做
 统一配置。它不是这里否决的「所有行为都能改」的配置文件。
 
@@ -1035,7 +1035,7 @@ computer-use/
 
 支持滚动、按键和弦、文本输入、指针处点击、通用快捷键、仅浏览器可用的查找/刷新/标签页快捷键，以及 15 秒内的滚动续作。`click` 取 `coords.pointer_position()` 形成 2×2 逻辑矩形，最终仍投影成坐标目标；指针不在目标窗口内时由原有边界检查拒绝。
 
-`ComputerUse.quick` 只有命中才构造 `Target` 并交给 `Dispatcher.dispatch`，所以危险词、`quiet` 前台约束、坐标边界、Windows 键盘落点与审计一个不少。未命中直接返回 `matched=false`，不移动鼠标也不发键盘事件。重复滚动只在前一次滚动成功后写入 `_last_quick_scroll`，15 秒过期；`again` 原样重复步长，`a little more` 取一半且至少 1 格。
+`SayPilot.quick` 只有命中才构造 `Target` 并交给 `Dispatcher.dispatch`，所以危险词、`quiet` 前台约束、坐标边界、Windows 键盘落点与审计一个不少。未命中直接返回 `matched=false`，不移动鼠标也不发键盘事件。重复滚动只在前一次滚动成功后写入 `_last_quick_scroll`，15 秒过期；`again` 原样重复步长，`a little more` 取一半且至少 1 格。
 
 这是有意的能力边界：语法只覆盖高频、低歧义的短动作。复杂目标仍交给模型与语义树，不把一句自然语言偷偷解释成一串动作。
 
@@ -1051,29 +1051,29 @@ computer-use/
 
 `VoiceSession` 在收到 `pause` 时把当前 PCM 交给单线程后台任务提前转写。最终音频若与那次停顿长度完全一致，直接取结果；如果用户又说了话（长度变化），或提前转写失败，就对完整音频重转。长度比较是廉价的保守条件，不需要比较音频哈希，也不会错用不完整文本去执行。
 
-转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`computer-use-mcp.conf` 可改到任意兼容服务。macOS/Linux 的默认位置是 `~/.config/computer-use/computer-use-mcp.conf`（Linux 遵循 `XDG_CONFIG_HOME`），Windows 位于 `%APPDATA%\computer-use\computer-use-mcp.conf`，`COMPUTER_USE_CONFIG` 可覆盖路径。文件用 TOML 顶层键值语法，只接受 `COMPUTER_USE_STT_*`、`COMPUTER_USE_TTS_PROVIDER`、`COMPUTER_USE_TTS_VOICE`、`COMPUTER_USE_TTS_API_VOICE`、`COMPUTER_USE_TTS_BASE_URL`、`COMPUTER_USE_TTS_API_KEY`、`COMPUTER_USE_TTS_MODEL` 与 `COMPUTER_USE_VOICE_REPLY_HINT`；解析失败时报告路径和位置，不回显可能包含密钥的内容。优先级为显式参数 → 同名环境变量 → 配置文件 → 默认值。`SttConfig.public_dict()` 只暴露是否设置了 key，`describe_config()` 只返回路径和存在状态。麦克风采集用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 的 `COMPUTER_USE_TTS_PROVIDER` 支持 `system`（默认：macOS `say`、Windows `System.Speech`）、`api`（OpenAI 兼容 `POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech`，返回的 WAV 由 `afplay` / `SoundPlayer` 播放，只把待朗读文本发给 TTS 接口，不调用 LLM）与 `auto`（系统优先，失败回退 API；用户打断后不回退）。系统音色 `COMPUTER_USE_TTS_VOICE` 留空时用系统默认音色，Windows 音色名经环境变量传给 PowerShell，避免命令行转义注入；API 音色由 `COMPUTER_USE_TTS_API_VOICE` 指定（默认 `alloy`，`provider=api` 且未设时沿用 `COMPUTER_USE_TTS_VOICE`），密钥只以 Bearer 头发送，`public_dict()` 只暴露 `api_key_set`。
+转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`say-pilot.conf` 可改到任意兼容服务。macOS/Linux 的默认位置是 `~/.config/say-pilot/say-pilot.conf`（Linux 遵循 `XDG_CONFIG_HOME`），Windows 位于 `%APPDATA%\say-pilot\say-pilot.conf`，`SAY_PILOT_CONFIG` 可覆盖路径。文件用 TOML 顶层键值语法，只接受 `SAY_PILOT_STT_*`、`SAY_PILOT_TTS_PROVIDER`、`SAY_PILOT_TTS_VOICE`、`SAY_PILOT_TTS_API_VOICE`、`SAY_PILOT_TTS_BASE_URL`、`SAY_PILOT_TTS_API_KEY`、`SAY_PILOT_TTS_MODEL` 与 `SAY_PILOT_VOICE_REPLY_HINT`；解析失败时报告路径和位置，不回显可能包含密钥的内容。优先级为显式参数 → 同名环境变量 → 配置文件 → 默认值。`SttConfig.public_dict()` 只暴露是否设置了 key，`describe_config()` 只返回路径和存在状态。麦克风采集用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 的 `SAY_PILOT_TTS_PROVIDER` 支持 `system`（默认：macOS `say`、Windows `System.Speech`）、`api`（OpenAI 兼容 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，返回的 WAV 由 `afplay` / `SoundPlayer` 播放，只把待朗读文本发给 TTS 接口，不调用 LLM）与 `auto`（系统优先，失败回退 API；用户打断后不回退）。系统音色 `SAY_PILOT_TTS_VOICE` 留空时用系统默认音色，Windows 音色名经环境变量传给 PowerShell，避免命令行转义注入；API 音色由 `SAY_PILOT_TTS_API_VOICE` 指定（默认 `alloy`，`provider=api` 且未设时沿用 `SAY_PILOT_TTS_VOICE`），密钥只以 Bearer 头发送，`public_dict()` 只暴露 `api_key_set`。
 
-`voice_listen` 只做录音、转写和 `quick`。命中就按快命令执行；未命中设置 `needs_model=true` 返回文本，让当前宿主 agent 用自己的模型规划。`execute=false` 仅转写，不触碰桌面。`MicError` 映射为 `PLATFORM_UNSUPPORTED`，`SttError` 映射为 `INTERNAL`，两者保留可执行的 `hint`。`computer-use-voice` 是同一链路的 CLI，并可用 `--agent` 接上下一节的模型循环。
+`voice_listen` 只做录音、转写和 `quick`。命中就按快命令执行；未命中设置 `needs_model=true` 返回文本，让当前宿主 agent 用自己的模型规划。`execute=false` 仅转写，不触碰桌面。`MicError` 映射为 `PLATFORM_UNSUPPORTED`，`SttError` 映射为 `INTERNAL`，两者保留可执行的 `hint`。`say-pilot-voice` 是同一链路的 CLI，并可用 `--agent` 接上下一节的模型循环。
 
 ### 16.4 OpenAI 兼容模型循环
 
-宿主 agent 中运行时，规划与推理使用宿主自己的模型：`voice_listen` 未命中快命令时返回 `transcript` 与 `needs_model`，不加载本项目的 LLM 客户端。`OpenAICompatibleClient` 只服务于可选的终端 `computer-use-agent` / `voice listen --agent` 路径，发送 `POST {base_url}/chat/completions`。请求体仅含 `model`、`messages`、可选 `tools` / `tool_choice=auto` 与 `temperature`，不附加某家专属字段；有 key 时加 Bearer 头，本地地址允许无 key。`LLMConfig.from_env` 读取 `COMPUTER_USE_LLM_*`，API key 可从 `OPENAI_API_KEY` 回退；它不读取 `computer-use-mcp.conf`，插件配置也拒绝 `COMPUTER_USE_LLM_*` 键。这里用的是 API Key，不涉及 ChatGPT 账号登录或 OAuth 会话；401/403 的提示也直接指向 API Key。
+宿主 agent 中运行时，规划与推理使用宿主自己的模型：`voice_listen` 未命中快命令时返回 `transcript` 与 `needs_model`，不加载本项目的 LLM 客户端。`OpenAICompatibleClient` 只服务于可选的终端 `say-pilot-agent` / `voice listen --agent` 路径，发送 `POST {base_url}/chat/completions`。请求体仅含 `model`、`messages`、可选 `tools` / `tool_choice=auto` 与 `temperature`，不附加某家专属字段；有 key 时加 Bearer 头，本地地址允许无 key。`LLMConfig.from_env` 读取 `SAY_PILOT_LLM_*`，API key 可从 `OPENAI_API_KEY` 回退；它不读取 `say-pilot.conf`，插件配置也拒绝 `SAY_PILOT_LLM_*` 键。这里用的是 API Key，不涉及 ChatGPT 账号登录或 OAuth 会话；401/403 的提示也直接指向 API Key。
 
 `Agent.run(text)` 先尝试一次 `quick`。命中或安全层拒绝都立即结束，不再请求模型；只有未命中（或没有前台窗口导致 `WINDOW_NOT_FOUND`）才进入模型循环。循环给模型六个工具：`list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`wait_change`。工具名、参数都过白名单；`allow_risky` 不在白名单且永远不会传给执行层，模型传了返回 `ARGUMENT_NOT_ALLOWED`。这是“模型可决定做什么、不能替用户放行危险动作”的边界。
 
-默认最多 12 轮，单条工具结果超过 12000 字符就截断并提示用 `query` / `max_nodes` 收窄。工具返回的 `ComputerUseError` 变成结构化结果供模型改路，`LLMError` 则终止并给出服务地址、API Key、模型名或 `/v1` 后缀的可执行提示。`computer-use-agent --text` 和 `voice listen --agent` 都只是这个循环的入口，不另写一套工具逻辑。
+默认最多 12 轮，单条工具结果超过 12000 字符就截断并提示用 `query` / `max_nodes` 收窄。工具返回的 `SayPilotError` 变成结构化结果供模型改路，`LLMError` 则终止并给出服务地址、API Key、模型名或 `/v1` 后缀的可执行提示。`say-pilot-agent --text` 和 `voice listen --agent` 都只是这个循环的入口，不另写一套工具逻辑。
 
-独立 Agent 默认启用图片工具，增加 `register_points` 和图片参数；设置 `COMPUTER_USE_LLM_VISION=0` 可关闭。同一批工具全部回填后，按 `image_url` 发送一次图片。下一轮起只保留文字。选择图片时，坐标登记可能增加一轮请求。选择节点时，若精简正文已经超过工具返回上限，也为重新查询预留一轮。`model_calls` 统计请求次数，`model_ms` 记录完整请求耗时。
+独立 Agent 默认启用图片工具，增加 `register_points` 和图片参数；设置 `SAY_PILOT_LLM_VISION=0` 可关闭。同一批工具全部回填后，按 `image_url` 发送一次图片。下一轮起只保留文字。选择图片时，坐标登记可能增加一轮请求。选择节点时，若精简正文已经超过工具返回上限，也为重新查询预留一轮。`model_calls` 统计请求次数，`model_ms` 记录完整请求耗时。
 
 ### 16.5 技能与插件打包
 
-技能遵循 Agent Skills 的目录约定：`skills/computer-use-mcp/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
+技能遵循 Agent Skills 的目录约定：`skills/say-pilot/SKILL.md` 带 `name`、`description`、`license`、`compatibility` 与版本元数据，`references/` 放工具速查和环境配置。正文把调用顺序、快命令句式、何时转向视觉、语音返回语义、`needs_model` 交接、安全红线和错误恢复写清；宿主里工具带前缀也能按可见名称找到。
 
-技能通过 MCP 驱动桌面操作，规划交给宿主 agent 自己的模型。无 MCP 的宿主应先注册 MCP；`computer-use-agent --text` 只保留为独立的终端入口，不作为技能绕过宿主模型的回退路径。这样模型凭据与对话上下文都留在宿主里，插件只负责语音、桌面工具和安全执行。
+技能通过 MCP 驱动桌面操作，规划交给宿主 agent 自己的模型。无 MCP 的宿主应先注册 MCP；`say-pilot-agent --text` 只保留为独立的终端入口，不作为技能绕过宿主模型的回退路径。这样模型凭据与对话上下文都留在宿主里，插件只负责语音、桌面工具和安全执行。
 
-Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 以服务名 `computer-use-mcp` 启动 `computer-use`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
+Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插件，`.claude-plugin/marketplace.json` 指向仓库根，`.mcp.json` 以服务名 `say-pilot` 启动 `say-pilot`，根 `skills/` 自动作为插件技能。`scripts/install_skill.py` 负责另外两种常见用法：复制到 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等目录；或调用本机存在的 `claude` / `codex` CLI 注册用户级 MCP。脚本只声明动作，`--dry-run` 不写文件也不改配置。
 
-插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `computer-use*` 命令进入宿主可见的 `PATH`；模型由宿主 agent 自己管理，STT/TTS 设置放在用户级 `computer-use-mcp.conf` 或同名环境变量中。
+插件与技能不捆绑 Python 运行时，也不携带密钥。使用前仍需把本包装进目标 Python 环境，让 `say-pilot*` 命令进入宿主可见的 `PATH`；模型由宿主 agent 自己管理，STT/TTS 设置放在用户级 `say-pilot.conf` 或同名环境变量中。
 
 ### 16.6 验证边界
 

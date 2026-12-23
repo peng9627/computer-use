@@ -21,13 +21,13 @@ import time
 
 import pytest
 
-from computer_use import platform as plat_mod
-from computer_use.dispatcher import Dispatcher
-from computer_use.mcp_server import ComputerUse
-from computer_use.resolver import Resolver, refresh_uia
-from computer_use.types import (
+from say_pilot import platform as plat_mod
+from say_pilot.dispatcher import Dispatcher
+from say_pilot.mcp_server import SayPilot
+from say_pilot.resolver import Resolver, refresh_uia
+from say_pilot.types import (
     ActionResult,
-    ComputerUseError,
+    SayPilotError,
     ErrorCode,
     Rect,
     Role,
@@ -35,9 +35,9 @@ from computer_use.types import (
     TreeSnapshot,
     TreeNode,
 )
-from computer_use.uia import actions as uia_actions
-from computer_use.uia import tree as uia_tree
-from computer_use.uia import win as uia_win
+from say_pilot.uia import actions as uia_actions
+from say_pilot.uia import tree as uia_tree
+from say_pilot.uia import win as uia_win
 
 
 # ---------------------------------------------------------------------------
@@ -252,13 +252,13 @@ def test_execute_falls_back_to_name_when_no_automation_id(monkeypatch):
 
 
 def test_execute_rejects_missing_locator():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_actions.execute(_target({}), "press", None, 42)
     assert ei.value.code is ErrorCode.STALE_ELEMENT
 
 
 def test_execute_requires_value_for_set_value():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_actions.execute(_target({"automation_id": "edit1"}), "set_value", None, 42)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
@@ -274,7 +274,7 @@ def test_execute_passes_value_through(monkeypatch):
 
 
 def test_execute_rejects_non_semantic_action():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_actions.execute(_target({"automation_id": "x"}), "click", None, 1)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
@@ -287,7 +287,7 @@ def test_execute_timeout_is_uncertain_not_failure(monkeypatch):
     """
 
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.TIMEOUT, "UIA press 超时（20s）")
+        raise SayPilotError(ErrorCode.TIMEOUT, "UIA press 超时（20s）")
 
     monkeypatch.setattr(uia_actions.uia_win, "press", boom)
     res = uia_actions.execute(_target({"automation_id": "ok"}), "press", None, 42)
@@ -303,10 +303,10 @@ def test_execute_non_timeout_error_still_raises(monkeypatch):
     """只有超时才算「不确定」；明确的「找不到元素」必须照常抛。"""
 
     def missing(*a, **kw):
-        raise ComputerUseError(ErrorCode.UNRESOLVABLE, "找不到元素")
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "找不到元素")
 
     monkeypatch.setattr(uia_actions.uia_win, "press", missing)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_actions.execute(_target({"automation_id": "ok"}), "press", None, 42)
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -336,7 +336,7 @@ def test_password_field_write_is_risky_blocked(monkeypatch):
     而这里的问题是「故意不做」，必须指向 type_text。
     """
     _bridge(monkeypatch, {"ok": False, "error": "PASSWORD_FIELD", "message": "密码框"})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.set_value(42, "pwdBox", "hunter2")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert "type_text" in (ei.value.hint or "")
@@ -349,7 +349,7 @@ def test_value_not_applied_is_not_reported_as_success(monkeypatch):
         {"ok": False, "error": "VALUE_NOT_APPLIED", "applied": False,
          "value": "", "expected": "你好"},
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.set_value(42, "readonlyBox", "你好")
     assert ei.value.code is ErrorCode.INTERNAL
     assert "你好" in ei.value.message
@@ -370,7 +370,7 @@ def test_read_only_value_write_is_risky_blocked_not_internal(monkeypatch):
         {"ok": False, "error": "VALUE_NOT_APPLIED", "applied": False,
          "value": "locked", "expected": "nope", "reason": "read_only"},
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.set_value(42, "txtReadOnly", "nope")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert "只读" in ei.value.message
@@ -385,7 +385,7 @@ def test_read_only_range_step_is_risky_blocked_not_internal(monkeypatch):
         {"ok": False, "error": "RANGE_NOT_APPLIED", "applied": False,
          "value": 30, "reason": "read_only"},
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.increment(42, "sldLocked")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert "只读" in ei.value.message
@@ -409,7 +409,7 @@ def test_range_at_edge_is_terminal_not_internal(monkeypatch):
     """
     _bridge(monkeypatch, {"ok": False, "error": "RANGE_AT_EDGE", "edge": "max",
                           "value": 10.0, "maximum": 10.0, "step": 1.0})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.increment(42, "sldMax")
     assert ei.value.code is ErrorCode.AT_EDGE
     assert "最大" in ei.value.message
@@ -420,7 +420,7 @@ def test_range_not_applied_is_not_reported_as_success(monkeypatch):
     """RangeValue 上的「收下了但没改值」与 VALUE_NOT_APPLIED 同源，不能静默成功。"""
     _bridge(monkeypatch, {"ok": False, "error": "RANGE_NOT_APPLIED", "applied": False,
                           "before": 5.0, "value": 5.0, "expected": 6.0, "step": 1.0})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.increment(42, "sldLocked")
     assert ei.value.code is ErrorCode.INTERNAL
     assert "6.0" in ei.value.message and "5.0" in ei.value.message
@@ -436,7 +436,7 @@ def test_desktop_mismatch_names_both_desktops(monkeypatch):
     _bridge(monkeypatch, {"ok": False, "error": "DESKTOP_MISMATCH",
                           "desktop": "Default", "actual_desktop": "exebox-ABC",
                           "window_desktop": "exebox-ABC", "thread_desktop": "exebox-ABC"})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.snapshot(42)
     assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
     assert "Default" in ei.value.message and "exebox-ABC" in ei.value.message
@@ -447,7 +447,7 @@ def test_desktop_unavailable_is_not_window_not_found(monkeypatch):
     """拿不到桌面访问权是环境/权限问题，让调用方去查窗口是徒劳的。"""
     _bridge(monkeypatch, {"ok": False, "error": "DESKTOP_UNAVAILABLE",
                           "desktop": "NoSuchDesktop", "code": 2, "home_desktop": ""})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.snapshot(42)
     assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
     assert "NoSuchDesktop" in ei.value.message
@@ -457,7 +457,7 @@ def test_desktop_unavailable_is_not_window_not_found(monkeypatch):
 def test_window_not_found_is_not_desktop_error(monkeypatch):
     """反查桌面为空才说明窗口真的不存在。三者必须可区分。"""
     _bridge(monkeypatch, {"ok": False, "error": "WINDOW_NOT_FOUND", "home_desktop": ""})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.snapshot(42)
     assert ei.value.code is ErrorCode.WINDOW_NOT_FOUND
 
@@ -562,7 +562,7 @@ def test_scroll_is_semantic_on_uia_but_not_on_ax():
     一旦进了 ``SEMANTIC_ACTIONS``，macOS 的滚动就会先走一条必然失败的语义路径，
     而 AX 侧又没有坐标等价原语可降级——一次本来能工作的滚动会变成报错。
     """
-    from computer_use.types import SEMANTIC_ACTIONS, UIA_SEMANTIC_ACTIONS
+    from say_pilot.types import SEMANTIC_ACTIONS, UIA_SEMANTIC_ACTIONS
 
     assert "scroll" in UIA_SEMANTIC_ACTIONS
     assert "scroll" not in SEMANTIC_ACTIONS
@@ -639,7 +639,7 @@ def test_scroll_at_edge_is_a_terminal_conclusion(monkeypatch):
         {"ok": False, "error": "AT_EDGE", "before_v": 100.0, "after_v": 100.0,
          "automation_id": "scrollHost", "control_type": "ControlType.Pane"},
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.scroll(42, "scrollHost", dy=3)
     assert ei.value.code is ErrorCode.AT_EDGE
     assert "不需要重试" in (ei.value.hint or "")
@@ -653,7 +653,7 @@ def test_scroll_not_scrollable_points_at_another_target(monkeypatch):
          "vertically_scrollable": False, "horizontally_scrollable": False,
          "automation_id": "staticPanel", "control_type": "ControlType.Pane"},
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.scroll(42, "staticPanel", dy=1)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "staticPanel" in ei.value.message
@@ -696,8 +696,8 @@ def test_uia_scroll_does_not_require_foreground(monkeypatch):
     这正是补 ScrollPattern 的全部意义：坐标通道的滚轮注入由前台应用接收，
     所以「往下看一屏」过去必须抢前台。
     """
-    from computer_use import windows as win_mod
-    from computer_use.types import Rect, WindowInfo
+    from say_pilot import windows as win_mod
+    from say_pilot.types import Rect, WindowInfo
 
     monkeypatch.setattr(
         uia_actions, "execute",
@@ -730,7 +730,7 @@ def test_uia_scroll_at_edge_does_not_degrade_to_wheel(monkeypatch):
     """边界是终态结论：降级成滚轮注入只会再撞一次边界，还顺手抢了前台。"""
 
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.AT_EDGE, "已经滚到底部")
+        raise SayPilotError(ErrorCode.AT_EDGE, "已经滚到底部")
 
     monkeypatch.setattr(uia_actions, "execute", boom)
     r = Resolver()
@@ -739,7 +739,7 @@ def test_uia_scroll_at_edge_does_not_degrade_to_wheel(monkeypatch):
     snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
     r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "scrollHost"}])
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(pid=1, window_id=2, element_id="e0",
                           action="scroll", value="down", quiet=True)
     assert ei.value.code is ErrorCode.AT_EDGE
@@ -752,7 +752,7 @@ def test_uia_scroll_failure_in_quiet_mode_names_both_paths(monkeypatch):
     """
 
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.ACTION_UNSUPPORTED, "控件接受了调用但没有位移")
+        raise SayPilotError(ErrorCode.ACTION_UNSUPPORTED, "控件接受了调用但没有位移")
 
     monkeypatch.setattr(uia_actions, "execute", boom)
     r = Resolver()
@@ -761,7 +761,7 @@ def test_uia_scroll_failure_in_quiet_mode_names_both_paths(monkeypatch):
     snap = TreeSnapshot(channel="uia", roots=[node], node_count=1)
     r.load_ax(pid=1, window_id=2, snap=snap, elements=[{"automation_id": "scrollHost"}])
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(pid=1, window_id=2, element_id="e0",
                           action="scroll", value="down", quiet=True)
     assert "没有位移" in ei.value.message
@@ -854,7 +854,7 @@ def test_dispatcher_routes_uia_target_to_uia_actions(monkeypatch):
 
     monkeypatch.setattr(uia_actions, "execute", fake_execute)
     ax_stub = _NoAx()
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     monkeypatch.setattr(ax_actions, "execute", ax_stub.execute)
     d, _ = _dispatch(monkeypatch, "uia")
@@ -873,7 +873,7 @@ def test_dispatcher_requires_window_id_for_uia(monkeypatch):
     会在进入通道分流前就报 ``STALE_ELEMENT``，这条用例就验不到了。
     """
     d, target = _dispatch(monkeypatch, "uia")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         d.dispatch(target, pid=1, window_id=None, action="press")
     assert ei.value.code is ErrorCode.UNRESOLVABLE
     assert "window_id" in ei.value.message
@@ -886,7 +886,7 @@ def test_dispatcher_keeps_ax_target_on_ax(monkeypatch):
         calls.append(action)
         return ActionResult(ok=True, element_id=target.element_id, action=action, channel="ax")
 
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     monkeypatch.setattr(ax_actions, "execute", fake_ax)
     d, _ = _dispatch(monkeypatch, "ax")
@@ -901,7 +901,7 @@ def test_uia_fallback_labels_itself_as_uia_source():
     标成 ``ax`` 会把调用方推向「去查辅助功能权限」，而那条路在 Windows 上
     根本不存在（``can_accessibility()`` 恒假），排查方向完全反了。
     """
-    cu = ComputerUse()
+    cu = SayPilot()
     cu._vision_tree = lambda *a, **kw: {"channel": "vision"}
 
     out = cu._vision_fallback(1, 2, reason="UIA_FAILED", ax_hint="x", degraded_from="uia")
@@ -914,13 +914,13 @@ def test_uia_fallback_labels_itself_as_uia_source():
 
 def test_uia_fallback_error_names_uia_not_ax():
     """连截图都不行时，错误消息必须写 UIA 侧的原因。"""
-    cu = ComputerUse()
+    cu = SayPilot()
 
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "no screen")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "no screen")
 
     cu._vision_tree = boom
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         cu._vision_fallback(1, 2, reason="UIA_FAILED", ax_hint="桥接超时", degraded_from="uia")
     assert "UIA 与视觉通道都不可用" in ei.value.message
     assert "UIA 侧原因" in (ei.value.hint or "")
@@ -928,8 +928,8 @@ def test_uia_fallback_error_names_uia_not_ax():
 
 def test_uia_degrade_to_click_still_requires_front(monkeypatch):
     """UIA 语义动作失败后的降级链与 AX 完全一致：press→click 要过前台闸门。"""
-    from computer_use import windows as win_mod
-    from computer_use.types import Rect, WindowInfo
+    from say_pilot import windows as win_mod
+    from say_pilot.types import Rect, WindowInfo
 
     monkeypatch.setattr(
         uia_actions, "execute",
@@ -949,7 +949,7 @@ def test_uia_degrade_to_click_still_requires_front(monkeypatch):
     monkeypatch.setattr(win_mod, "is_front_window", lambda wid: False)
 
     d = Dispatcher(r)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         d.act(pid=1, window_id=2, element_id="e0", action="press", quiet=True)
     assert ei.value.code is ErrorCode.NOT_QUIET_CAPABLE
     # 消息必须保留原动作名 press，否则调用方以为自己误发了 click
@@ -1200,7 +1200,7 @@ def test_scroll_back_to_edge_is_reported_as_at_edge(wpf_fixture):
     up = uia_win.scroll(hwnd, "scrollHost", dy=-1)
     assert up["before_v"] > up["after_v"] or up["after_v"] == 0.0
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.scroll(hwnd, "scrollHost", dy=-1)
     assert ei.value.code is ErrorCode.AT_EDGE
 
@@ -1220,7 +1220,7 @@ def test_snapshot_reports_depth_and_automation_ids(wpf_fixture):
 @requires_wpf
 def test_missing_element_raises_unresolvable(wpf_fixture):
     hwnd = int(wpf_fixture["hwnd"])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.read(hwnd, "noSuchControl")
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -1247,7 +1247,7 @@ def test_increment_at_max_is_at_edge(wpf_fixture):
     """
     hwnd = int(wpf_fixture["hwnd"])
     assert uia_win.read(hwnd, "sldMax")["value"] == 10
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.increment(hwnd, "sldMax")
     assert ei.value.code is ErrorCode.AT_EDGE
 
@@ -1271,6 +1271,6 @@ def test_focus_state_reports_its_source(wpf_fixture):
 @requires_wpf
 def test_closed_window_raises_window_not_found(tmp_path):
     """句柄有效但从没对应过窗口：必须报 WINDOW_NOT_FOUND，而不是模糊错误。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.snapshot(0x0FFFFFFF)
     assert ei.value.code in (ErrorCode.WINDOW_NOT_FOUND, ErrorCode.PLATFORM_UNSUPPORTED)

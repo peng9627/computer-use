@@ -8,8 +8,8 @@ import urllib.error
 
 import pytest
 
-from computer_use.agent import llm as llm_mod
-from computer_use.agent.llm import (
+from say_pilot.agent import llm as llm_mod
+from say_pilot.agent.llm import (
     DEFAULT_BASE_URL,
     LLMConfig,
     LLMError,
@@ -34,16 +34,16 @@ class FakeResponse:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     for name in (
-        "COMPUTER_USE_LLM_BASE_URL", "COMPUTER_USE_LLM_API_KEY", "COMPUTER_USE_LLM_MODEL",
-        "COMPUTER_USE_LLM_TIMEOUT_S", "COMPUTER_USE_LLM_VISION", "OPENAI_API_KEY",
+        "SAY_PILOT_LLM_BASE_URL", "SAY_PILOT_LLM_API_KEY", "SAY_PILOT_LLM_MODEL",
+        "SAY_PILOT_LLM_TIMEOUT_S", "SAY_PILOT_LLM_VISION", "OPENAI_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
 
 
 def test_from_env_reads_third_party_endpoint(monkeypatch):
-    monkeypatch.setenv("COMPUTER_USE_LLM_BASE_URL", "https://api.deepseek.com/v1/")
-    monkeypatch.setenv("COMPUTER_USE_LLM_API_KEY", "sk-test-not-real")
-    monkeypatch.setenv("COMPUTER_USE_LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("SAY_PILOT_LLM_BASE_URL", "https://api.deepseek.com/v1/")
+    monkeypatch.setenv("SAY_PILOT_LLM_API_KEY", "sk-test-not-real")
+    monkeypatch.setenv("SAY_PILOT_LLM_MODEL", "deepseek-chat")
     cfg = LLMConfig.from_env()
     assert cfg.base_url == "https://api.deepseek.com/v1"
     assert cfg.model == "deepseek-chat"
@@ -60,8 +60,8 @@ def test_openai_api_key_is_a_fallback_and_default_base_url():
 
 
 def test_local_model_needs_no_api_key(monkeypatch):
-    monkeypatch.setenv("COMPUTER_USE_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
-    monkeypatch.setenv("COMPUTER_USE_LLM_MODEL", "qwen2.5:7b")
+    monkeypatch.setenv("SAY_PILOT_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("SAY_PILOT_LLM_MODEL", "qwen2.5:7b")
     cfg = LLMConfig.from_env()
     assert cfg.is_local() is True
     assert cfg.configured() is True
@@ -70,16 +70,16 @@ def test_local_model_needs_no_api_key(monkeypatch):
 
 def test_env_api_key_beats_openai_api_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "from-openai")
-    monkeypatch.setenv("COMPUTER_USE_LLM_API_KEY", "from-computer-use")
-    assert LLMConfig.from_env().api_key == "from-computer-use"
-    monkeypatch.delenv("COMPUTER_USE_LLM_API_KEY")
+    monkeypatch.setenv("SAY_PILOT_LLM_API_KEY", "from-say-pilot")
+    assert LLMConfig.from_env().api_key == "from-say-pilot"
+    monkeypatch.delenv("SAY_PILOT_LLM_API_KEY")
     assert LLMConfig.from_env().api_key == "from-openai"
 
 
 def test_vision_defaults_on_and_env_can_disable(monkeypatch):
     assert LLMConfig().vision is True
     assert LLMConfig.from_env().vision is True
-    monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "0")
+    monkeypatch.setenv("SAY_PILOT_LLM_VISION", "0")
     assert LLMConfig.from_env().vision is False
 
 
@@ -142,7 +142,7 @@ def test_http_401_mentions_api_key_not_login(monkeypatch):
     with pytest.raises(LLMError) as e:
         OpenAICompatibleClient(LLMConfig(api_key="sk-test")).chat([])
     assert "401" in str(e.value)
-    assert "COMPUTER_USE_LLM_API_KEY" in (e.value.hint or "")
+    assert "SAY_PILOT_LLM_API_KEY" in (e.value.hint or "")
 
 
 def test_http_404_points_at_base_url_and_model(monkeypatch):
@@ -173,4 +173,4 @@ def test_connection_error_has_actionable_hint(monkeypatch):
     monkeypatch.setattr(llm_mod.urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(LLMError) as e:
         OpenAICompatibleClient(LLMConfig(api_key="k")).chat([])
-    assert "COMPUTER_USE_LLM_BASE_URL" in (e.value.hint or "")
+    assert "SAY_PILOT_LLM_BASE_URL" in (e.value.hint or "")

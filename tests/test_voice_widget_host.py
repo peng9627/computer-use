@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 
-from computer_use.voice.widget_host import VoiceWidgetHost, widget_activity_middleware
+from say_pilot.voice.widget_host import VoiceWidgetHost, widget_activity_middleware
 
 
 class FakeStdin:
@@ -54,7 +54,7 @@ def test_host_starts_widget_once_and_stops_it_with_stdin():
     assert first["running"] is True and second["pid"] == 1234
     assert len(calls) == 1
     command, kwargs = calls[0]
-    assert command == [sys.executable, "-m", "computer_use.voice", "widget", "--managed"]
+    assert command == [sys.executable, "-m", "say_pilot.voice", "widget", "--managed"]
     assert kwargs["stdin"] == subprocess.PIPE
     assert kwargs["stdout"] == subprocess.DEVNULL
     assert kwargs["stderr"] == subprocess.DEVNULL
@@ -188,11 +188,11 @@ def test_host_passes_session_identity_to_widget_command():
         return FakeProc()
 
     host = VoiceWidgetHost(
-        popen=fake_popen, session_key="alpha123", session_label="computer-use",
+        popen=fake_popen, session_key="alpha123", session_label="say-pilot",
     )
     host.ensure_started()
 
     command = calls[0]
     assert "--session-key" in command
     assert command[command.index("--session-key") + 1] == "alpha123"
-    assert command[command.index("--session-label") + 1] == "computer-use"
+    assert command[command.index("--session-label") + 1] == "say-pilot"

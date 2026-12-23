@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from computer_use.vision import capture
-from computer_use.types import ComputerUseError, Rect, WindowInfo
+from say_pilot.vision import capture
+from say_pilot.types import SayPilotError, Rect, WindowInfo
 
 
 def _has_quartz() -> bool:
@@ -76,7 +76,7 @@ def test_png_size_reads_ihdr(tmp_path):
 def test_png_size_rejects_non_png(tmp_path):
     p = tmp_path / "a.bin"
     p.write_bytes(b"not a png at all, but long enough to be 33 bytes....")
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         capture._png_size(p)
 
 
@@ -92,7 +92,7 @@ def test_image_size_falls_back_for_non_png(tmp_path, uti, ext):
 def test_image_size_rejects_garbage(tmp_path):
     p = tmp_path / "broken.png"
     p.write_bytes(b"\x00" * 64)
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         capture._image_size(p)
 
 
@@ -126,7 +126,7 @@ def test_normalize_format_accepts_supported_values():
 @pytest.mark.parametrize("bad", ["png/../../x", "gif", "webp", ".png", "p ng", ".."])
 def test_normalize_format_rejects_unknown(bad):
     """fmt 会被拼进文件名。不校验就能把截图写到目标目录之外。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         capture.normalize_format(bad)
     assert "不支持的截图格式" in ei.value.message
 
@@ -137,12 +137,12 @@ def test_capture_window_validates_fmt_before_touching_disk(tmp_path, monkeypatch
     否则 screencapture 对非法 ``-t`` 只返回 exit=1 且不落盘，
     调用方会看到「截图输出为空」并被误导去查屏幕录制权限。
     """
-    import computer_use.vision.capture as cap_mod
+    import say_pilot.vision.capture as cap_mod
 
     touched = []
     monkeypatch.setattr(cap_mod, "get_window", lambda wid: touched.append("win"))
 
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         capture.capture_window(1, out_dir=tmp_path, fmt="png/../../evil")
     assert touched == []
     assert list(tmp_path.iterdir()) == []
@@ -309,7 +309,7 @@ def test_normalize_max_dimension_off_and_passthrough():
 @pytest.mark.parametrize("bad", [True, False, 1, -1280, capture.MIN_MAX_DIMENSION - 1, "abc"])
 def test_normalize_max_dimension_rejects(bad):
     """拒绝而不是钳位：静默改参数会让调用方以为降采样生效了。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         capture.normalize_max_dimension(bad)
     assert "max_dimension" in ei.value.message
 
@@ -352,13 +352,13 @@ def test_default_capture_dict_is_byte_identical_to_old_shape():
 
 def test_capture_window_validates_max_dimension_before_touching_disk(tmp_path, monkeypatch):
     """非法上限必须在截大图之前报错，否则白付一次全尺寸编码。"""
-    import computer_use.vision.capture as cap_mod
+    import say_pilot.vision.capture as cap_mod
 
     touched = []
     monkeypatch.setattr(cap_mod, "get_window", lambda wid: touched.append("win"))
     monkeypatch.setattr(cap_mod, "_shoot", lambda *a: touched.append("shoot"))
 
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         capture.capture_window(1, out_dir=tmp_path, max_dimension=8)
     assert touched == []
 

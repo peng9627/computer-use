@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from computer_use import audit
+from say_pilot import audit
 
 
 @pytest.fixture

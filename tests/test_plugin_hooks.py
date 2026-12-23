@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from computer_use.mcp_server import VOICE_MENTION_INSTRUCTIONS
+from say_pilot.mcp_server import VOICE_MENTION_INSTRUCTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "voice_mention.py"
@@ -31,9 +31,9 @@ def test_hooks_manifest_registers_user_prompt_submit():
 
 
 @pytest.mark.parametrize("prompt", [
-    "[@Computer Use MCP](plugin://computer-use-mcp@personal)",
-    "@Computer Use MCP",
-    "@computer-use-mcp 用语音帮我操作桌面",
+    "[@Say Pilot](plugin://say-pilot@personal)",
+    "@Say Pilot",
+    "@say-pilot 用语音帮我操作桌面",
 ])
 def test_plugin_mention_injects_auto_start_instruction(prompt):
     out = _run(prompt)
@@ -45,7 +45,7 @@ def test_plugin_mention_injects_auto_start_instruction(prompt):
 
 
 @pytest.mark.parametrize("prompt", [
-    "帮我看下 computer-use-mcp 仓库的测试",
+    "帮我看下 say-pilot 仓库的测试",
     "今天天气怎么样",
     "",
 ])
@@ -57,5 +57,5 @@ def test_plain_prompt_stays_silent(prompt):
 def test_mcp_instructions_require_auto_start_on_plugin_mention():
     assert "voice_auto_start" in VOICE_MENTION_INSTRUCTIONS
     assert "不要先读技能文件" in VOICE_MENTION_INSTRUCTIONS
-    skill = (ROOT / "skills" / "computer-use-mcp" / "SKILL.md").read_text(encoding="utf-8")
+    skill = (ROOT / "skills" / "say-pilot" / "SKILL.md").read_text(encoding="utf-8")
     assert "不要先去读技能文件" in skill

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from computer_use.agent.llm import LLMConfig, LLMError, OpenAICompatibleClient
-from computer_use.voice.stt import SttConfig, TranscriptionClient
+from say_pilot.agent.llm import LLMConfig, LLMError, OpenAICompatibleClient
+from say_pilot.voice.stt import SttConfig, TranscriptionClient
 
 
 def _make_handler(requests: list[dict[str, object]], replies=None):
@@ -126,8 +126,8 @@ def test_chat_sends_json_and_parses_tool_calls_over_real_http():
 
 
 def test_agent_posts_synthetic_image_in_only_one_http_request(tmp_path):
-    from computer_use.agent.loop import Agent
-    from computer_use.vision.capture import _pixel_bgra_to_png
+    from say_pilot.agent.loop import Agent
+    from say_pilot.vision.capture import _pixel_bgra_to_png
 
     png = tmp_path / "synthetic.png"
     _pixel_bgra_to_png(12, 12, bytes(range(48)) * 12, png)
@@ -171,4 +171,4 @@ def test_real_http_401_maps_to_actionable_api_key_error():
             client.chat([{"role": "user", "content": "hi"}])
 
     assert "401" in str(exc_info.value)
-    assert "COMPUTER_USE_LLM_API_KEY" in (exc_info.value.hint or "")
+    assert "SAY_PILOT_LLM_API_KEY" in (exc_info.value.hint or "")

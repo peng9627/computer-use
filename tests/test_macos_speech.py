@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from computer_use.voice import macos_speech
-from computer_use.voice.stt import SttConfig, SttError, TranscriptionClient
+from say_pilot.voice import macos_speech
+from say_pilot.voice.stt import SttConfig, SttError, TranscriptionClient
 
 
 def test_native_unavailable_on_windows(monkeypatch):
@@ -145,9 +145,9 @@ def test_warm_up_does_not_block_and_runs_in_background(monkeypatch):
 
 
 def test_native_build_command_compiles_and_reports_status(monkeypatch, capsys):
-    from computer_use.voice import __main__ as voice_cli
+    from say_pilot.voice import __main__ as voice_cli
 
-    compiled = Path("/tmp/helper/computer-use-speech-helper.app")
+    compiled = Path("/tmp/helper/say-pilot-speech-helper.app")
     monkeypatch.setattr(macos_speech, "ensure_helper", lambda: compiled)
     monkeypatch.setattr(
         macos_speech, "native_status",

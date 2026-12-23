@@ -11,11 +11,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use.ax import provider  # noqa: E402
-from computer_use.ax.provider import _Builder  # noqa: E402
-from computer_use.resolver import Resolver, refresh_ax  # noqa: E402
-from computer_use.types import Role, TreeSnapshot, TreeNode  # noqa: E402
-from computer_use.uia import win as uia_win  # noqa: E402
+from say_pilot.ax import provider  # noqa: E402
+from say_pilot.ax.provider import _Builder  # noqa: E402
+from say_pilot.resolver import Resolver, refresh_ax  # noqa: E402
+from say_pilot.types import Role, TreeSnapshot, TreeNode  # noqa: E402
+from say_pilot.uia import win as uia_win  # noqa: E402
 
 
 def _full(role: Role, real: str, label: str = "", value=None, children=()) -> TreeNode:

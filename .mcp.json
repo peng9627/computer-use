@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "computer-use-mcp": {
-      "command": "computer-use",
+    "say-pilot": {
+      "command": "say-pilot",
       "args": []
     }
   }

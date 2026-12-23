@@ -14,8 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use.ax import provider  # noqa: E402
-from computer_use.types import ComputerUseError, ErrorCode  # noqa: E402
+from say_pilot.ax import provider  # noqa: E402
+from say_pilot.types import SayPilotError, ErrorCode  # noqa: E402
 
 
 class _FakeAXValue:
@@ -200,7 +200,7 @@ def test_actions_of_degrades_when_ax_unavailable(monkeypatch):
     """
 
     def no_framework():
-        raise ComputerUseError(ErrorCode.PLATFORM_UNSUPPORTED, "没有 AX")
+        raise SayPilotError(ErrorCode.PLATFORM_UNSUPPORTED, "没有 AX")
 
     monkeypatch.setattr(provider, "_AS", no_framework)
     assert provider.actions_of(object()) == ()

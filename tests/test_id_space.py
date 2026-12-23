@@ -16,9 +16,9 @@ import time
 
 import pytest
 
-from computer_use.resolver import Resolver
-from computer_use.types import (
-    ComputerUseError,
+from say_pilot.resolver import Resolver
+from say_pilot.types import (
+    SayPilotError,
     ErrorCode,
     Rect,
     Role,
@@ -81,7 +81,7 @@ def test_old_ax_id_is_stale_after_reload():
     # 界面变了：第 0 位换成了完全不同的元素
     r.load_ax(7, 9, _snap(["删除全部"]), [])
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         r.resolve(7, 9, "e0")
     assert ei.value.code == ErrorCode.STALE_ELEMENT
 
@@ -148,7 +148,7 @@ def test_same_id_resolves_per_scope():
 
     assert r.resolve(7, 9, "e0").label == "窗口9的按钮"
     assert r.resolve(7, 10, "e0").label == "窗口10的按钮"
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         r.resolve(7, 11, "e0")  # 没采集过的窗口
 
 

@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import dispatcher as disp_mod
-from computer_use.policy import RiskyRules, load_rules
-from computer_use.types import ActionResult, ComputerUseError, ErrorCode, Point, Rect, Role, Target, WindowInfo
+from say_pilot import dispatcher as disp_mod
+from say_pilot.policy import RiskyRules, load_rules
+from say_pilot.types import ActionResult, SayPilotError, ErrorCode, Point, Rect, Role, Target, WindowInfo
 
 
 class _Resolver:
@@ -36,9 +36,9 @@ WIN = WindowInfo(7, 42, "App", "t", Rect(0, 0, 800, 600))
 @pytest.fixture
 def patched(monkeypatch):
     """替换窗口查询、显示器查询、坐标执行与校验，全部可控。"""
-    import computer_use.vision.coords as coords
-    import computer_use.vision.diff as diff
-    import computer_use.screens as screens
+    import say_pilot.vision.coords as coords
+    import say_pilot.vision.diff as diff
+    import say_pilot.screens as screens
 
     monkeypatch.setattr(disp_mod.win_mod, "get_window", lambda wid: WIN)
     # 前台校验直接放行：这里测的是策略与校验接线，前台判定在 test_dispatcher 里已覆盖
@@ -46,7 +46,7 @@ def patched(monkeypatch):
     calls = {"exec": [], "diff": []}
 
     # AX 侧：不给真元素，直接固定返回成功/失败，避免碰到真 AX IPC
-    import computer_use.ax.actions as ax_actions
+    import say_pilot.ax.actions as ax_actions
 
     def fake_ax_execute(target, action, value):
         return ActionResult(ok=True, element_id=target.element_id, action=action, channel="ax")
@@ -102,7 +102,7 @@ def _dispatch(target, action="click", value=None, allow_risky=False, verify=Fals
 
 def test_custom_rule_blocks_label(patched):
     rules = load_rules(paths=[], explicit={"words": ["send-email-now"]})
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target("Send-Email-Now"), rules=rules)
     assert ei.value.code == ErrorCode.RISKY_BLOCKED
     # 错误里必须指出命中的是哪条规则，否则用户无法判断是配置问题还是真危险
@@ -152,7 +152,7 @@ def test_verify_takes_baseline_before_action(patched):
 
 
 def test_verify_marks_suspect_when_no_change(patched, monkeypatch):
-    import computer_use.vision.diff as diff
+    import say_pilot.vision.diff as diff
 
     class _D:
         changed = False
@@ -171,7 +171,7 @@ def test_verify_marks_suspect_when_no_change(patched, monkeypatch):
 
 def test_verify_does_not_mark_suspect_when_unknown(patched, monkeypatch):
     """截图失败 ≠ 没变化，不能提示调用方重试。"""
-    import computer_use.vision.diff as diff
+    import say_pilot.vision.diff as diff
 
     class _D:
         changed = False
@@ -228,13 +228,13 @@ def test_keyboard_actions_do_not_inject_at_element_center(patched):
 
 def test_point_outside_all_displays_is_rejected(patched, monkeypatch):
     """副屏斜挂时屏幕间有空隙，点进去必须报错而不是被事件系统静默丢弃。"""
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     def boom(p, ds=None):
-        raise ComputerUseError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内", "布局：...")
+        raise SayPilotError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内", "布局：...")
 
     monkeypatch.setattr(screens, "display_at", boom)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target())
     assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
     assert "显示器" in ei.value.message
@@ -245,7 +245,7 @@ def test_semantic_action_does_not_check_displays(patched, monkeypatch):
 
     即使显示器枚举直接抛错，AX 语义动作也必须正常返回。
     """
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     def boom(p, ds=None):
         raise AssertionError("语义动作不应检查显示器")

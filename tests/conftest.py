@@ -3,7 +3,7 @@
 最重要的一条：**测试绝不许写用户的真实审计日志**。
 
 `dispatcher.dispatch` 现在每次动作都会落一行审计记录，而审计默认路径是平台缓存目录
-（macOS `~/Library/Caches/computer-use/audit.jsonl`，Windows `%LOCALAPPDATA%`）。不加隔离的话，
+（macOS `~/Library/Caches/say-pilot/audit.jsonl`，Windows `%LOCALAPPDATA%`）。不加隔离的话，
 跑一次测试就往用户的
 取证文件里塞几百行假记录，真实的操作痕迹被淹没，等于把审计做废了。
 """
@@ -14,8 +14,8 @@ import os
 
 import pytest
 
-from computer_use import audit
-from computer_use import platform as plat_mod
+from say_pilot import audit
+from say_pilot import platform as plat_mod
 
 
 @pytest.fixture(autouse=True)
@@ -37,8 +37,8 @@ def _fake_macos_capabilities(monkeypatch):
     for cap in ("accessibility", "screenshot", "input", "observer", "window_enum"):
         monkeypatch.setattr(plat_mod, f"can_{cap}", lambda: True)
 
-    from computer_use import windows
-    from computer_use.vision import capture, coords
+    from say_pilot import windows
+    from say_pilot.vision import capture, coords
 
     monkeypatch.setattr(coords, "_PLATFORM_OVERRIDE", "mac", raising=False)
     monkeypatch.setattr(capture, "_PLATFORM_OVERRIDE", "mac", raising=False)
@@ -65,5 +65,5 @@ def _isolate_audit_file(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _isolate_plugin_config(monkeypatch, tmp_path):
-    """测试不读取用户真实的 ``computer-use-mcp.conf``。"""
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "missing-computer-use.conf"))
+    """测试不读取用户真实的 ``say-pilot.conf``。"""
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "missing-say-pilot.conf"))

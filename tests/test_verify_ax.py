@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import dispatcher as disp_mod
-from computer_use.dispatcher import Dispatcher
-from computer_use.types import ActionResult, Rect, Role, Target, WindowInfo
+from say_pilot import dispatcher as disp_mod
+from say_pilot.dispatcher import Dispatcher
+from say_pilot.types import ActionResult, Rect, Role, Target, WindowInfo
 
 WIN = WindowInfo(7, 42, "App", "t", Rect(0, 0, 800, 600))
 
@@ -37,10 +37,10 @@ def _coord_target() -> Target:
 @pytest.fixture
 def world(monkeypatch):
     """全部外部依赖替换掉；diff 用一个可观测的假结果。"""
-    import computer_use.ax.actions as ax_actions
-    import computer_use.screens as screens
-    import computer_use.vision.coords as coords
-    import computer_use.vision.diff as diff
+    import say_pilot.ax.actions as ax_actions
+    import say_pilot.screens as screens
+    import say_pilot.vision.coords as coords
+    import say_pilot.vision.diff as diff
 
     class _Diff:
         def __init__(self, changed, unknown=False):
@@ -114,7 +114,7 @@ def test_verify_false_does_not_touch_screenshots(world):
 
 def test_ax_result_reports_no_change_suspect(world, monkeypatch):
     """AX 写入后界面没动，要标注 suspect，而不是让调用方以为成功。"""
-    import computer_use.vision.diff as diff
+    import say_pilot.vision.diff as diff
 
     class _D:
         changed = False
@@ -131,7 +131,7 @@ def test_ax_result_reports_no_change_suspect(world, monkeypatch):
 
 def test_ax_screenshot_failure_is_unknown_not_no_change(world, monkeypatch):
     """截图失败必须标 unknown，不能伪装成「界面没变」。"""
-    import computer_use.vision.diff as diff
+    import say_pilot.vision.diff as diff
 
     class _D:
         changed = False
@@ -154,7 +154,7 @@ def test_ax_screenshot_failure_is_unknown_not_no_change(world, monkeypatch):
 
 def test_ax_failure_discards_baseline(world, monkeypatch):
     """AX 失败转坐标降级时，先前拍的基准图要清掉，不能留在 tmp 里。"""
-    import computer_use.ax.actions as ax_actions
+    import say_pilot.ax.actions as ax_actions
 
     monkeypatch.setattr(ax_actions, "execute",
                         lambda t, a, v: ActionResult(ok=False, element_id=t.element_id,

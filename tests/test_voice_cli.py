@@ -6,9 +6,9 @@ import json
 
 import pytest
 
-from computer_use import mcp_server
-from computer_use.voice import __main__ as voice_cli
-from computer_use.voice import stt as voice_stt
+from say_pilot import mcp_server
+from say_pilot.voice import __main__ as voice_cli
+from say_pilot.voice import stt as voice_stt
 
 
 def _run(capsys, argv):
@@ -24,8 +24,8 @@ def fake_wav(tmp_path):
 
 
 def test_check_reports_components_without_leaking_keys(monkeypatch, capsys):
-    monkeypatch.setenv("COMPUTER_USE_STT_API_KEY", "stt-secret-456")
-    monkeypatch.setenv("COMPUTER_USE_TTS_VOICE", "Tingting")
+    monkeypatch.setenv("SAY_PILOT_STT_API_KEY", "stt-secret-456")
+    monkeypatch.setenv("SAY_PILOT_TTS_VOICE", "Tingting")
     code, out = _run(capsys, ["check"])
     assert code == 0
     assert {"config", "stt", "tts", "microphone"} <= set(out)
@@ -78,7 +78,7 @@ def test_listen_file_execute_dispatches_quick(monkeypatch, capsys, fake_wav):
             seen.append((text, kw))
             return {"matched": True, "ok": True, "action": "scroll", "value": "down:3"}
 
-    monkeypatch.setattr(mcp_server, "ComputerUse", FakeCu)
+    monkeypatch.setattr(mcp_server, "SayPilot", FakeCu)
     code, out = _run(capsys, ["listen", "--file", str(fake_wav), "--execute"])
     assert code == 0 and out["matched"] is True and out["ok"] is True
     assert seen[0][0] == "向下滚动三行" and seen[0][1]["allow_risky"] is False
@@ -90,11 +90,11 @@ def test_listen_file_agent_handoff_when_quick_misses(monkeypatch, capsys, fake_w
         voice_stt.TranscriptionClient, "transcribe",
         lambda self, pcm, sample_rate=16000, language=None: "帮我总结这个页面",
     )
-    monkeypatch.setattr(mcp_server, "ComputerUse", lambda: type("Cu", (), {
+    monkeypatch.setattr(mcp_server, "SayPilot", lambda: type("Cu", (), {
         "quick": lambda self, text, **kw: {"matched": False, "text": text},
     })())
-    from computer_use.agent import llm as llm_mod
-    from computer_use.agent import loop as loop_mod
+    from say_pilot.agent import llm as llm_mod
+    from say_pilot.agent import loop as loop_mod
 
     monkeypatch.setattr(llm_mod.LLMConfig, "configured", lambda self: True)
 
@@ -117,10 +117,10 @@ def test_listen_file_agent_without_llm_config_reports_error(monkeypatch, capsys,
         voice_stt.TranscriptionClient, "transcribe",
         lambda self, pcm, sample_rate=16000, language=None: "帮我总结这个页面",
     )
-    monkeypatch.setattr(mcp_server, "ComputerUse", lambda: type("Cu", (), {
+    monkeypatch.setattr(mcp_server, "SayPilot", lambda: type("Cu", (), {
         "quick": lambda self, text, **kw: {"matched": False, "text": text},
     })())
-    from computer_use.agent import llm as llm_mod
+    from say_pilot.agent import llm as llm_mod
 
     monkeypatch.setattr(llm_mod.LLMConfig, "configured", lambda self: False)
     code, out = _run(capsys, ["listen", "--file", str(fake_wav), "--agent"])
@@ -134,7 +134,7 @@ def test_missing_wav_is_reported_as_json(capsys, tmp_path):
 
 
 def test_widget_command_defaults_to_clipboard_only(monkeypatch, capsys):
-    from computer_use.voice import widget as widget_mod
+    from say_pilot.voice import widget as widget_mod
 
     seen = {}
 
@@ -155,7 +155,7 @@ def test_widget_command_defaults_to_clipboard_only(monkeypatch, capsys):
 
 
 def test_widget_command_can_be_managed_by_mcp(monkeypatch, capsys):
-    from computer_use.voice import widget as widget_mod
+    from say_pilot.voice import widget as widget_mod
 
     seen = {}
 

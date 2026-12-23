@@ -22,9 +22,9 @@ from pathlib import Path
 
 import pytest
 
-from computer_use import screens
-from computer_use.types import ComputerUseError, ErrorCode, Rect, WindowInfo
-from computer_use.vision import capture
+from say_pilot import screens
+from say_pilot.types import SayPilotError, ErrorCode, Rect, WindowInfo
+from say_pilot.vision import capture
 
 
 def _png(width: int = 32, height: int = 32) -> bytes:
@@ -100,7 +100,7 @@ def test_fit_rect_skips_check_when_display_enumeration_fails(monkeypatch):
     """枚举失败是「本机缺能力」，不是「几何异常」：不能因此把截图路径整条堵死。"""
 
     def boom():
-        raise ComputerUseError(ErrorCode.INTERNAL, "no quartz")
+        raise SayPilotError(ErrorCode.INTERNAL, "no quartz")
 
     monkeypatch.setattr(screens, "list_displays", boom)
     ok, note, d = screens.fit_rect(Rect(0, 0, 100, 100))
@@ -181,7 +181,7 @@ def test_verify_scale_large_window_needs_pixel_level_check():
 
 @pytest.fixture()
 def patched(monkeypatch, tmp_path):
-    import computer_use.permissions as perm_mod
+    import say_pilot.permissions as perm_mod
 
     monkeypatch.setattr(perm_mod, "require_screen_recording", lambda: None)
     monkeypatch.setattr(capture, "prune_shots", lambda *a, **k: 0)

@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import pytest
 
-from computer_use.voice import auto
-from computer_use.voice import capture as voice_capture
-from computer_use.voice import session as voice_session
-from computer_use.voice import stt as voice_stt
+from say_pilot.voice import auto
+from say_pilot.voice import capture as voice_capture
+from say_pilot.voice import session as voice_session
+from say_pilot.voice import stt as voice_stt
 
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
     return tmp_path
 
 
@@ -39,7 +39,7 @@ def test_format_voice_message_marks_voice_and_asks_for_spoken_reply():
 
 def test_format_voice_message_can_disable_reply_hint(monkeypatch):
     config = auto.config_path()
-    config.write_text('COMPUTER_USE_VOICE_REPLY_HINT = "off"\n', encoding="utf-8")
+    config.write_text('SAY_PILOT_VOICE_REPLY_HINT = "off"\n', encoding="utf-8")
     assert auto.format_voice_message("请打开浏览器") == "请打开浏览器"
 
 
@@ -115,7 +115,7 @@ def test_start_spawns_detached_daemon_and_reports_listening(monkeypatch):
 
     assert out["ok"] is True and out["running"] is True and out["pid"] == 4321
     command = calls["command"]
-    assert command[:5] == [auto.sys.executable, "-m", "computer_use.voice", "auto", "--thread"]
+    assert command[:5] == [auto.sys.executable, "-m", "say_pilot.voice", "auto", "--thread"]
     assert command[5] == "thread-1"
     assert calls["kwargs"].get("start_new_session") is True or auto.sys.platform == "win32"
     assert calls["kwargs"]["stdin"] is auto.subprocess.DEVNULL
@@ -252,7 +252,7 @@ def test_stop_all_stops_every_session_and_broadcasts_marker(monkeypatch):
 
 
 def test_session_key_reuses_codex_thread_id(monkeypatch):
-    monkeypatch.delenv("COMPUTER_USE_SESSION_KEY", raising=False)
+    monkeypatch.delenv("SAY_PILOT_SESSION_KEY", raising=False)
     monkeypatch.setenv("CODEX_THREAD_ID", "thread-alpha")
     alpha = voice_session.session_key()
     assert alpha == voice_session.session_key()
@@ -288,7 +288,7 @@ def test_auto_tools_are_registered_and_not_destructive():
     pytest.importorskip("mcp.server.mcpserver")
     import asyncio
 
-    from computer_use.mcp_server import build_server
+    from say_pilot.mcp_server import build_server
 
     tools = {t.name: t for t in asyncio.run(build_server().list_tools())}
     for name in ("voice_auto_start", "voice_auto_stop", "voice_auto_status"):
@@ -357,7 +357,7 @@ def test_run_auto_does_not_deliver_when_stopped_during_transcription(monkeypatch
 
 
 def test_run_auto_skips_muted_audio_and_passes_echo_guard(monkeypatch):
-    from computer_use.voice import echo
+    from say_pilot.voice import echo
 
     auto.write_state({})
     delivered = []

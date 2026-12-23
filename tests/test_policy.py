@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from computer_use import policy
-from computer_use.types import ComputerUseError, ErrorCode
+from say_pilot import policy
+from say_pilot.types import SayPilotError, ErrorCode
 
 
 def _rules(explicit=None, paths=None):
@@ -119,7 +119,7 @@ def test_custom_regex_is_compiled_and_used():
 
 def test_bad_regex_fails_loudly():
     """正则写错必须报错。静默退化成「只有内置表」是最危险的失败模式。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _rules({"patterns": ["([unclosed"]})
     assert ei.value.code == ErrorCode.INTERNAL
     assert "正则" in ei.value.message
@@ -153,7 +153,7 @@ def test_missing_config_file_is_tolerated(tmp_path):
 def test_malformed_json_fails_loudly(tmp_path):
     f = tmp_path / "risky.json"
     f.write_text("{not json", encoding="utf-8")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _rules(paths=[f])
     assert ei.value.code == ErrorCode.INTERNAL
     assert "JSON" in ei.value.message
@@ -162,7 +162,7 @@ def test_malformed_json_fails_loudly(tmp_path):
 def test_non_object_json_fails_loudly(tmp_path):
     f = tmp_path / "risky.json"
     f.write_text("[]", encoding="utf-8")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _rules(paths=[f])
     assert "顶层必须是对象" in ei.value.message
 

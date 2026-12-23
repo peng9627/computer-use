@@ -14,8 +14,8 @@ import struct
 
 import pytest
 
-from computer_use.types import ComputerUseError, ErrorCode
-from computer_use.vision import diff
+from say_pilot.types import SayPilotError, ErrorCode
+from say_pilot.vision import diff
 
 
 def _tiff(
@@ -105,18 +105,18 @@ def test_sampling_more_pixels_than_available_decimates():
 def test_missing_strip_tag_raises_instead_of_returning_empty():
     """解析失败绝不能返回空列表——空列表会被比较逻辑当成「没变化」。"""
     raw = b"MM\x00*" + struct.pack(">I", 8) + struct.pack(">H", 0) + struct.pack(">I", 0)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         diff._tiff_luma(raw, 16)
     assert ei.value.code == ErrorCode.INTERNAL
 
 
 def test_truncated_strip_raises():
     raw = _tiff(_gray(8, 8, 5))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         diff._tiff_luma(raw[: len(raw) // 2], 64)
     assert ei.value.code == ErrorCode.INTERNAL
 
 
 def test_garbage_input_raises():
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         diff._tiff_luma(b"xx", 4)

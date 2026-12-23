@@ -14,8 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use.ax import provider  # noqa: E402
-from computer_use.types import Role  # noqa: E402
+from say_pilot.ax import provider  # noqa: E402
+from say_pilot.types import Role  # noqa: E402
 
 
 class _FakeEl:

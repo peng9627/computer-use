@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from computer_use.types import ComputerUseError, ErrorCode
-from computer_use.vision import diff
+from say_pilot.types import SayPilotError, ErrorCode
+from say_pilot.vision import diff
 
 
 # --------------------------------------------------------------------------
@@ -81,13 +81,13 @@ def test_partial_change_ratio_is_proportional():
 
 def test_length_mismatch_raises():
     """两次截图尺寸不同说明窗口在动作期间变了，必须报错而不是给出假结论。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         diff.compare_samples([1, 2, 3], [1, 2])
     assert ei.value.code == ErrorCode.INTERNAL
 
 
 def test_empty_samples_raise():
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         diff.compare_samples([], [])
 
 
@@ -112,7 +112,7 @@ def fake_sampler(monkeypatch, tmp_path):
 
 def test_snapshot_returns_path_and_samples(fake_sampler, monkeypatch, tmp_path):
     monkeypatch.setattr(
-        "computer_use.vision.capture.capture_window",
+        "say_pilot.vision.capture.capture_window",
         lambda wid, out_dir=None: type("C", (), {"path": _write_png(tmp_path / "a.png", (9, 9, 9))})(),
     )
     path, px = diff.snapshot(7, size=4)
@@ -124,9 +124,9 @@ def test_snapshot_returns_path_and_samples(fake_sampler, monkeypatch, tmp_path):
 def test_take_before_returns_none_when_capture_fails(monkeypatch):
     """截图失败不能让动作失败：校验只是附加信息。"""
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "no permission")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "no permission")
 
-    monkeypatch.setattr("computer_use.vision.capture.capture_window", boom)
+    monkeypatch.setattr("say_pilot.vision.capture.capture_window", boom)
     assert diff.take_before(7) is None
 
 
@@ -152,7 +152,7 @@ def _patch_capture(monkeypatch, colors, root: Path):
         n += 1
         return type("C", (), {"path": _write_png(p, c)})()
 
-    monkeypatch.setattr("computer_use.vision.capture.capture_window", fake)
+    monkeypatch.setattr("say_pilot.vision.capture.capture_window", fake)
 
 
 def test_diff_window_detects_change(monkeypatch, tmp_path):
@@ -182,9 +182,9 @@ def test_diff_window_reports_no_change(monkeypatch, tmp_path):
 
 def test_diff_window_marks_unknown_on_capture_failure(monkeypatch):
     def boom(*a, **kw):
-        raise ComputerUseError(ErrorCode.TIMEOUT, "截图超时")
+        raise SayPilotError(ErrorCode.TIMEOUT, "截图超时")
 
-    monkeypatch.setattr("computer_use.vision.capture.capture_window", boom)
+    monkeypatch.setattr("say_pilot.vision.capture.capture_window", boom)
     res = diff.diff_window(7, settle_sec=0, size=4)
     assert res.unknown is True
     assert res.changed is False

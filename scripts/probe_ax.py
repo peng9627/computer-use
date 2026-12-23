@@ -18,9 +18,9 @@ import time
 
 sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "src"))
 
-from computer_use import Role, TreeSnapshot, WindowInfo  # noqa: E402
-from computer_use import permissions, windows  # noqa: E402
-from computer_use.ax import provider as ax  # noqa: E402
+from say_pilot import Role, TreeSnapshot, WindowInfo  # noqa: E402
+from say_pilot import permissions, windows  # noqa: E402
+from say_pilot.ax import provider as ax  # noqa: E402
 
 
 def print_permissions() -> None:

@@ -1,4 +1,4 @@
-# computer-use
+# say-pilot
 
 桌面自动化的 MCP Server，支持 **macOS 与 Windows**。语义树为主路径（macOS 走 Accessibility / AX，Windows 走 UI Automation / UIA），视觉截图 + 坐标注入为兜底，三条通道共用同一套 `element_id → action` 抽象。
 
@@ -40,13 +40,13 @@
 | Windows `drag` 中间帧坐标 | ✅ **走查发现 + 单测锁定**：拖拽中间帧原先把像素值直接塞进 `MOUSEEVENTF_ABSOLUTE` 的 `dx`/`dy`，而该字段空间是 0..65535——15 帧轨迹全部塌到屏幕左上角，按下/抬起各自带坐标不受影响，宿主侧表现是「按下了、抬起了、什么都没拖到」且不报错。另 `ABSOLUTE` 单独使用时只映射主屏，与 `SetCursorPos` 的虚拟桌面坐标混用会把副屏起点搬到主屏边缘。现改为统一走 `_move_input()`（`ABSOLUTE | VIRTUALDESK` + 按虚拟桌面换算）；用例逐帧断言范围与首/末帧位置，并覆盖负 origin 副屏 |
 | UIA 语义滚动（`scroll` → `ScrollPattern`） | ✅ **真机验证**（WPF 夹具，可滚 `ScrollViewer` 内 60 行文本）：`down:1` 0%→1.10%、`down:3` 1.10%→10.68%、`up:1` 10.68%→9.59%，全程前台窗口未变；滚到边界报 `AT_EDGE`。`actions` 只在控件**自报可滚**时才给 `scroll`——静态容器同样暴露 `ScrollPattern` 但 `VerticallyScrollable=false` |
 | 动作后界面变化校验（`verify=true`） | ✅ **真机验证**：打字 `0.00477`、放大一档 `0.01302`、静帧 `0.0`、点偏 `0.0`；AX 语义动作同样生效 |
-| 危险动作清单可配置 | ✅ 真机验证：`~/.config/computer-use/risky.json` 的 `words` / `allow` 均生效，`sender` 不误伤 |
+| 危险动作清单可配置 | ✅ 真机验证：`~/.config/say-pilot/risky.json` 的 `words` / `allow` 均生效，`sender` 不误伤 |
 | 多屏混合 DPI | ⚠️ 单屏真机验证（1680×1050 逻辑 / 3360×2100 像素 / scale 2.0）；负 origin 与混合 scale 仅单测覆盖 |
 | 截图几何自检 | ✅ **真机发现 + 修复**：`screencapture -l` 在窗口刚改过尺寸时会把边缘一起拍进来（文本编辑 523pt：CG 直取 1046px，子进程 1106px），`scale` 被算成 2.115。原 `verify_scale` 只有 5% 相对阈值，在 1680pt 窗口上 60px 补边只造成 1.8% 偏差、会被当「非整数缩放」放行。现补一道**按像素**判据（`|像素宽 − 高向 scale × 逻辑宽| ≤ max(2px, 0.05%)`），两条一起报 |
 | 安静模式（`quiet` 默认开启） | ✅ **真机验证**：后台窗口 click / type_text / key_press 均拒，且前后 `frontmost_window()` 全程未变 |
 | 元素句柄生命周期 | ✅ 单测覆盖：`e*` / `v*` / `c*` 三种前缀同为 30s TTL，过期报 `STALE_ELEMENT`，句柄表按 TTL 清理 |
-| 动作审计日志 | ✅ 默认落在平台缓存目录：macOS `~/Library/Caches/computer-use/audit.jsonl`、Windows `%LOCALAPPDATA%\computer-use\audit.jsonl`（`COMPUTER_USE_HOME` 可整体覆盖）；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
-| 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件；`fmt` 走白名单（`png/jpeg/jpg/tiff`）；自建的 `computer-use-*` 临时目录用后即删（三条判据同时成立才 `rmdir`，调用方给的目录不碰） |
+| 动作审计日志 | ✅ 默认落在平台缓存目录：macOS `~/Library/Caches/say-pilot/audit.jsonl`、Windows `%LOCALAPPDATA%\say-pilot\audit.jsonl`（`SAY_PILOT_HOME` 可整体覆盖）；写入前记 `attempt`，结果补记 `done`/`blocked`/`error`；`set_value`/`type_text` 的值脱敏；8MB 轮转；写入失败不影响动作；覆盖 dispatcher 与 CDP 两条通道 |
+| 截图缓存清理 | ✅ TTL 600s、单次上限 20 个，只删自己产生的 `win*` 文件；`fmt` 走白名单（`png/jpeg/jpg/tiff`）；自建的 `say-pilot-*` 临时目录用后即删（三条判据同时成立才 `rmdir`，调用方给的目录不碰） |
 
 ## 快速开始
 
@@ -60,7 +60,7 @@
 > MCP SDK 是 **2.x**：`FastMCP` 已更名为 `mcp.server.mcpserver.MCPServer`，代码已适配。
 
 ```bash
-cd /Users/yi/IdeaProjects/computer-use
+cd /Users/yi/IdeaProjects/say-pilot
 /Library/Frameworks/Python.framework/Versions/3.14/bin/python3 -m venv .venv
 
 # 内网 TLS 会中断，必须走阿里云镜像，且 cryptography 需锁版本
@@ -80,7 +80,7 @@ cd /Users/yi/IdeaProjects/computer-use
 .venv/bin/python scripts/probe_ax.py --tree <pid>
 
 # 启动 MCP Server
-.venv/bin/python -m computer_use.mcp_server
+.venv/bin/python -m say_pilot.mcp_server
 ```
 
 ## 语音、快命令、第三方模型与技能/插件
@@ -119,102 +119,102 @@ MCP 工具 `voice_listen(max_seconds=15, language=None, execute=True)` 完成「
 
 ```bash
 python -m pip install '.[voice]'
-computer-use-voice check
-computer-use-voice devices
-computer-use-voice listen --execute --language zh
-computer-use-voice listen --agent --speak
-computer-use-voice listen --file speech.wav
-computer-use-voice widget
-computer-use-voice widget --execute
+say-pilot-voice check
+say-pilot-voice devices
+say-pilot-voice listen --execute --language zh
+say-pilot-voice listen --agent --speak
+say-pilot-voice listen --file speech.wav
+say-pilot-voice widget
+say-pilot-voice widget --execute
 ```
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 按 TTS 配置朗读答案（默认 macOS `say` / Windows `System.Speech`，也可走 OpenAI 兼容语音接口）。
 
-MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；默认调用本地系统 TTS，也可配置为 OpenAI 兼容语音接口，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」「打断朗读」及「关闭」按钮。朗读中点击「打断朗读」会立刻终止 `say` / PowerShell 朗读进程并清掉回声静音窗口，监听马上恢复，可以继续说话；被打断的 `voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`，不是错误。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`computer-use-voice widget` 仅用于脱离 MCP 的手动启动。
+MCP 工具 `voice_speak(text=...)` 使用同一份 TTS 配置朗读宿主 agent 准备好的最终回答；默认调用本地系统 TTS，也可配置为 OpenAI 兼容语音接口，不调用 LLM。悬浮语音面板跟随 MCP 会话：所有会话共用一个窗口，列表显示项目名、首次语音文字和状态，每行有「开始监听 / 暂停监听」「打断朗读」及「关闭」按钮。朗读中点击「打断朗读」会立刻终止 `say` / PowerShell 朗读进程并清掉回声静音窗口，监听马上恢复，可以继续说话；被打断的 `voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`，不是错误。会话按 MCP 请求的 `threadId` 隔离，同一项目的多个会话不会串用。关闭某行只停止该会话，关闭面板窗口会停止全部会话。`say-pilot-voice widget` 仅用于脱离 MCP 的手动启动。
 
 悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。每个会话的转写队列相互隔离；在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
 
-在 Codex 里用 `@computer-use-mcp` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`computer-use-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息，再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附加语音回复提示，要求宿主先调用 `voice_speak` 朗读简短口头回答。设置 `COMPUTER_USE_VOICE_REPLY_HINT = "off"` 可去掉该提示。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态文件为 `~/.config/computer-use/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
+在 Codex 里用 `@say-pilot` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`say-pilot-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息，再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附加语音回复提示，要求宿主先调用 `voice_speak` 朗读简短口头回答。设置 `SAY_PILOT_VOICE_REPLY_HINT = "off"` 可去掉该提示。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态文件为 `~/.config/say-pilot/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
 
 转写端点和朗读音色放在插件自己的用户级配置文件里，不绑定 Codex，也不依赖某个 agent 的私有配置。默认路径是：
 
-- macOS / Linux：`~/.config/computer-use/computer-use-mcp.conf`（Linux 设置了 `XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/computer-use/computer-use-mcp.conf`）
-- Windows：`%APPDATA%\computer-use\computer-use-mcp.conf`
-- 临时或用其他位置：用 `COMPUTER_USE_CONFIG=/绝对路径/your.conf` 覆盖文件位置
+- macOS / Linux：`~/.config/say-pilot/say-pilot.conf`（Linux 设置了 `XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/say-pilot/say-pilot.conf`）
+- Windows：`%APPDATA%\say-pilot\say-pilot.conf`
+- 临时或用其他位置：用 `SAY_PILOT_CONFIG=/绝对路径/your.conf` 覆盖文件位置
 
 文件扩展名是 `.conf`，内容使用标准 TOML 的顶层键值语法；字符串要加引号，空字符串表示使用默认值：
 
 ```toml
-COMPUTER_USE_STT_PROVIDER = "auto"
-COMPUTER_USE_STT_BASE_URL = "http://127.0.0.1:8178/v1"
-COMPUTER_USE_STT_MODEL = "whisper-1"
-COMPUTER_USE_STT_LANGUAGE = "zh"
-COMPUTER_USE_STT_API_KEY = ""
+SAY_PILOT_STT_PROVIDER = "auto"
+SAY_PILOT_STT_BASE_URL = "http://127.0.0.1:8178/v1"
+SAY_PILOT_STT_MODEL = "whisper-1"
+SAY_PILOT_STT_LANGUAGE = "zh"
+SAY_PILOT_STT_API_KEY = ""
 
-COMPUTER_USE_TTS_PROVIDER = "system"
-COMPUTER_USE_TTS_VOICE = ""
-COMPUTER_USE_TTS_API_VOICE = ""
-COMPUTER_USE_TTS_BASE_URL = "https://api.openai.com/v1"
-COMPUTER_USE_TTS_MODEL = "tts-1"
-COMPUTER_USE_TTS_API_KEY = ""
-COMPUTER_USE_VOICE_REPLY_HINT = "off"
+SAY_PILOT_TTS_PROVIDER = "system"
+SAY_PILOT_TTS_VOICE = ""
+SAY_PILOT_TTS_API_VOICE = ""
+SAY_PILOT_TTS_BASE_URL = "https://api.openai.com/v1"
+SAY_PILOT_TTS_MODEL = "tts-1"
+SAY_PILOT_TTS_API_KEY = ""
+SAY_PILOT_VOICE_REPLY_HINT = "off"
 ```
 
-优先级从高到低是：命令行或调用参数 → 同名环境变量 → 配置文件 → 默认值。把密钥写在用户文件里时，macOS / Linux 可执行 `chmod 600 ~/.config/computer-use/computer-use-mcp.conf`。
+优先级从高到低是：命令行或调用参数 → 同名环境变量 → 配置文件 → 默认值。把密钥写在用户文件里时，macOS / Linux 可执行 `chmod 600 ~/.config/say-pilot/say-pilot.conf`。
 
 | 配置项（也可作为同名环境变量） | 作用 |
 |---|---|
-| `COMPUTER_USE_STT_PROVIDER` | `api`（默认）、`macos_native` 或 `auto`。macOS 推荐 `auto`：优先使用系统 Speech 框架，失败时回退到下面的 OpenAI 兼容 API；Windows 使用 `api` |
-| `COMPUTER_USE_STT_BASE_URL` | 转写服务根地址，通常带 `/v1` |
-| `COMPUTER_USE_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
-| `COMPUTER_USE_STT_MODEL` | 转写模型名，默认 `whisper-1` |
-| `COMPUTER_USE_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
-| `COMPUTER_USE_TTS_PROVIDER` | `system`（默认，本机 `say` / `System.Speech`）、`api`（OpenAI 兼容 `POST {BASE_URL}/audio/speech`）或 `auto`（系统优先，失败时回退 API；用户点「打断朗读」后不回退） |
-| `COMPUTER_USE_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。`provider = "api"` 且未设置 `COMPUTER_USE_TTS_API_VOICE` 时，也作为 API 音色 |
-| `COMPUTER_USE_TTS_API_VOICE` | API 音色名，默认 `alloy`；`auto` 回退到 API 时优先用它，避免把系统音色名（如 `Tingting`）发给第三方接口 |
-| `COMPUTER_USE_TTS_BASE_URL` | API TTS 服务根地址，默认 `https://api.openai.com/v1`，通常带 `/v1`；请求发往 `{BASE_URL}/audio/speech` |
-| `COMPUTER_USE_TTS_MODEL` | API 语音模型名，默认 `tts-1` |
-| `COMPUTER_USE_TTS_API_KEY` | API TTS 密钥；本地兼容服务可不填，云端按需填写。只以 `Bearer` 头发送，不会出现在日志与检查输出中 |
-| `COMPUTER_USE_VOICE_REPLY_HINT` | 是否在语音转写末尾附加“先调用 `voice_speak`”提示；`on` 开启，`off` 关闭。关闭后仍可直接调用 `voice_speak` |
+| `SAY_PILOT_STT_PROVIDER` | `api`（默认）、`macos_native` 或 `auto`。macOS 推荐 `auto`：优先使用系统 Speech 框架，失败时回退到下面的 OpenAI 兼容 API；Windows 使用 `api` |
+| `SAY_PILOT_STT_BASE_URL` | 转写服务根地址，通常带 `/v1` |
+| `SAY_PILOT_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
+| `SAY_PILOT_STT_MODEL` | 转写模型名，默认 `whisper-1` |
+| `SAY_PILOT_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
+| `SAY_PILOT_TTS_PROVIDER` | `system`（默认，本机 `say` / `System.Speech`）、`api`（OpenAI 兼容 `POST {BASE_URL}/audio/speech`）或 `auto`（系统优先，失败时回退 API；用户点「打断朗读」后不回退） |
+| `SAY_PILOT_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。`provider = "api"` 且未设置 `SAY_PILOT_TTS_API_VOICE` 时，也作为 API 音色 |
+| `SAY_PILOT_TTS_API_VOICE` | API 音色名，默认 `alloy`；`auto` 回退到 API 时优先用它，避免把系统音色名（如 `Tingting`）发给第三方接口 |
+| `SAY_PILOT_TTS_BASE_URL` | API TTS 服务根地址，默认 `https://api.openai.com/v1`，通常带 `/v1`；请求发往 `{BASE_URL}/audio/speech` |
+| `SAY_PILOT_TTS_MODEL` | API 语音模型名，默认 `tts-1` |
+| `SAY_PILOT_TTS_API_KEY` | API TTS 密钥；本地兼容服务可不填，云端按需填写。只以 `Bearer` 头发送，不会出现在日志与检查输出中 |
+| `SAY_PILOT_VOICE_REPLY_HINT` | 是否在语音转写末尾附加“先调用 `voice_speak`”提示；`on` 开启，`off` 关闭。关闭后仍可直接调用 `voice_speak` |
 
-系统 TTS 在本机合成，不经过 LLM、不消耗模型 token。`api` 只把待朗读文本作为 `input` 发给 OpenAI 兼容的 `POST {COMPUTER_USE_TTS_BASE_URL}/audio/speech`（`response_format = "wav"`），返回的 WAV 用 `afplay`（macOS）或 `SoundPlayer`（Windows）播放；不携带对话上下文，额度消耗取决于所选 TTS 服务的计费方式。需要第三方语音时设 `COMPUTER_USE_TTS_PROVIDER = "api"` 以及 `BASE_URL`、`API_KEY`、`MODEL`、`API_VOICE`；想保留系统音色并在系统 TTS 不可用时自动改用第三方接口，设 `COMPUTER_USE_TTS_PROVIDER = "auto"`。
+系统 TTS 在本机合成，不经过 LLM、不消耗模型 token。`api` 只把待朗读文本作为 `input` 发给 OpenAI 兼容的 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`（`response_format = "wav"`），返回的 WAV 用 `afplay`（macOS）或 `SoundPlayer`（Windows）播放；不携带对话上下文，额度消耗取决于所选 TTS 服务的计费方式。需要第三方语音时设 `SAY_PILOT_TTS_PROVIDER = "api"` 以及 `BASE_URL`、`API_KEY`、`MODEL`、`API_VOICE`；想保留系统音色并在系统 TTS 不可用时自动改用第三方接口，设 `SAY_PILOT_TTS_PROVIDER = "auto"`。
 
-macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/computer-use/macos-speech-helper/computer-use-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `COMPUTER_USE_STT_BASE_URL` 配置的 OpenAI 兼容接口。`computer-use-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
+macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/say-pilot/macos-speech-helper/say-pilot-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `SAY_PILOT_STT_BASE_URL` 配置的 OpenAI 兼容接口。`say-pilot-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 
 换机器或想提前确认时，可以直接预编译 helper 并查看授权，不用等第一句话触发：
 
 ```bash
-computer-use-voice native-build --language zh
+say-pilot-voice native-build --language zh
 ```
 
-它把辅助程序编译到上述缓存目录并输出 `ok`、`helper`、`authorization`、`language_supported`；编译失败时按提示装好 Xcode Command Line Tools，或把 `COMPUTER_USE_STT_PROVIDER` 设为 `api` 走兼容接口。
+它把辅助程序编译到上述缓存目录并输出 `ok`、`helper`、`authorization`、`language_supported`；编译失败时按提示装好 Xcode Command Line Tools，或把 `SAY_PILOT_STT_PROVIDER` 设为 `api` 走兼容接口。
 
 这份配置只负责 STT 与 TTS。模型推理使用宿主 agent 自己的模型：`voice_listen` 没命中快命令时返回 `transcript` 和 `needs_model: true`，由宿主继续规划，不需要给插件再配置一套 LLM。
 
 ### 独立命令行模型循环（可选）
 
-在宿主 agent 中运行技能时不需要本节配置。`computer-use-agent` 与 `voice listen --agent` 是脱离宿主 agent、直接在终端运行的可选循环，只要求模型服务实现 `POST {base_url}/chat/completions` 并支持 function calling。OpenAI、DeepSeek、通义千问 DashScope 兼容模式、Moonshot/Kimi、OpenRouter、SiliconFlow、本地 Ollama、LM Studio 或 vLLM 都使用同一套环境变量，**不读取 `computer-use-mcp.conf`**。
+在宿主 agent 中运行技能时不需要本节配置。`say-pilot-agent` 与 `voice listen --agent` 是脱离宿主 agent、直接在终端运行的可选循环，只要求模型服务实现 `POST {base_url}/chat/completions` 并支持 function calling。OpenAI、DeepSeek、通义千问 DashScope 兼容模式、Moonshot/Kimi、OpenRouter、SiliconFlow、本地 Ollama、LM Studio 或 vLLM 都使用同一套环境变量，**不读取 `say-pilot.conf`**。
 
 ```bash
-export COMPUTER_USE_LLM_BASE_URL="https://api.deepseek.com/v1"
-export COMPUTER_USE_LLM_API_KEY="sk-..."
-export COMPUTER_USE_LLM_MODEL="deepseek-chat"
+export SAY_PILOT_LLM_BASE_URL="https://api.deepseek.com/v1"
+export SAY_PILOT_LLM_API_KEY="sk-..."
+export SAY_PILOT_LLM_MODEL="deepseek-chat"
 
-computer-use-agent --check
-computer-use-agent --text "在浏览器里打开搜索并查找今天北京的天气"
+say-pilot-agent --check
+say-pilot-agent --text "在浏览器里打开搜索并查找今天北京的天气"
 ```
 
-也可以直接使用本地模型，例如把 `COMPUTER_USE_LLM_BASE_URL` 设为 `http://127.0.0.1:11434/v1`，此时不填 key 也能发请求。其余常用地址包括 DashScope 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1`、Moonshot `https://api.moonshot.cn/v1`、OpenRouter `https://openrouter.ai/api/v1`；具体模型名和可用性以服务商当前文档为准。这里的模型密钥只从环境变量读取，属于终端 CLI 自己的配置，不写进插件配置文件；`--check` 只报告 `api_key_set`，不会打印值。
+也可以直接使用本地模型，例如把 `SAY_PILOT_LLM_BASE_URL` 设为 `http://127.0.0.1:11434/v1`，此时不填 key 也能发请求。其余常用地址包括 DashScope 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1`、Moonshot `https://api.moonshot.cn/v1`、OpenRouter `https://openrouter.ai/api/v1`；具体模型名和可用性以服务商当前文档为准。这里的模型密钥只从环境变量读取，属于终端 CLI 自己的配置，不写进插件配置文件；`--check` 只报告 `api_key_set`，不会打印值。
 
 | 环境变量 | 默认值 / 说明 |
 |---|---|
-| `COMPUTER_USE_LLM_BASE_URL` | `https://api.openai.com/v1`；指向其他服务时改成其 OpenAI 兼容地址 |
-| `COMPUTER_USE_LLM_API_KEY` | 第三方 API Key；不设置时回退读取 `OPENAI_API_KEY` |
-| `COMPUTER_USE_LLM_MODEL` | `gpt-4o-mini`；第三方服务通常要改成其模型名 |
-| `COMPUTER_USE_LLM_TIMEOUT_S` | `120` 秒 |
-| `COMPUTER_USE_LLM_VISION` | 独立 Agent 默认允许把截图发给配置的模型；设为 `0` 可关闭。模型需支持 Chat Completions 的 `image_url` |
-| `COMPUTER_USE_MODEL_ROUND_MS` | 可选，覆盖单次模型请求预计总耗时。独立 Agent 使用本次任务已完成请求的平均耗时，MCP 无宿主计时时默认估算 700 毫秒 |
-| `COMPUTER_USE_IMAGE_TOKENS` | 可选，用实际供应商的单图 Token 预算覆盖分块估算。另计图片坐标说明 |
+| `SAY_PILOT_LLM_BASE_URL` | `https://api.openai.com/v1`；指向其他服务时改成其 OpenAI 兼容地址 |
+| `SAY_PILOT_LLM_API_KEY` | 第三方 API Key；不设置时回退读取 `OPENAI_API_KEY` |
+| `SAY_PILOT_LLM_MODEL` | `gpt-4o-mini`；第三方服务通常要改成其模型名 |
+| `SAY_PILOT_LLM_TIMEOUT_S` | `120` 秒 |
+| `SAY_PILOT_LLM_VISION` | 独立 Agent 默认允许把截图发给配置的模型；设为 `0` 可关闭。模型需支持 Chat Completions 的 `image_url` |
+| `SAY_PILOT_MODEL_ROUND_MS` | 可选，覆盖单次模型请求预计总耗时。独立 Agent 使用本次任务已完成请求的平均耗时，MCP 无宿主计时时默认估算 700 毫秒 |
+| `SAY_PILOT_IMAGE_TOKENS` | 可选，用实际供应商的单图 Token 预算覆盖分块估算。另计图片坐标说明 |
 
 Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最多 12 轮的模型循环。模型可调用 `list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence` 与 `wait_change`。`allow_risky` 不在工具参数白名单里，即使模型传了也会被拒绝，执行层固定为不自动放行危险动作；单次工具结果超过 12000 字符会截断并提示收窄查询。
 
@@ -224,9 +224,9 @@ Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最
 
 ### 技能与插件：任意 agent 装上就能用
 
-`skills/computer-use-mcp/SKILL.md` 是标准 Agent Skills 包，告诉宿主「先快后慢」的调用顺序、何时用视觉兜底、语音如何进行、错误如何恢复。它驱动 MCP 工具，任务规划使用宿主 agent 自己的模型；`computer-use-agent` 只是可选的独立终端入口，不作为技能绕过宿主模型的回退路径。
+`skills/say-pilot/SKILL.md` 是标准 Agent Skills 包，告诉宿主「先快后慢」的调用顺序、何时用视觉兜底、语音如何进行、错误如何恢复。它驱动 MCP 工具，任务规划使用宿主 agent 自己的模型；`say-pilot-agent` 只是可选的独立终端入口，不作为技能绕过宿主模型的回退路径。
 
-仓库还提供 Claude Code 插件布局：`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.mcp.json` 与根目录 `skills/`。先把 Python 包装好并确保 `computer-use`、`computer-use-agent`、`computer-use-voice` 在 `PATH` 中：
+仓库还提供 Claude Code 插件布局：`.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.mcp.json` 与根目录 `skills/`。先把 Python 包装好并确保 `say-pilot`、`say-pilot-agent`、`say-pilot-voice` 在 `PATH` 中：
 
 ```bash
 python -m pip install .
@@ -236,26 +236,26 @@ python scripts/install_skill.py --print-mcp
 python scripts/install_skill.py --register-mcp
 ```
 
-`install_skill.py` 默认探测已有的 `~/.claude`、`~/.codex`、`~/.agents`，把技能复制到对应 `skills/computer-use-mcp`；`--register-mcp` 会在本机存在 `claude` / `codex` 命令时注册用户级 MCP。也可以手动添加 MCP：
+`install_skill.py` 默认探测已有的 `~/.claude`、`~/.codex`、`~/.agents`，把技能复制到对应 `skills/say-pilot`；`--register-mcp` 会在本机存在 `claude` / `codex` 命令时注册用户级 MCP。也可以手动添加 MCP：
 
 ```bash
-claude mcp add --scope user computer-use-mcp -- computer-use
-codex mcp add computer-use-mcp -- computer-use
+claude mcp add --scope user say-pilot -- say-pilot
+codex mcp add say-pilot -- say-pilot
 ```
 
-通用 MCP 客户端配置为 `{"mcpServers":{"computer-use-mcp":{"command":"computer-use","args":[]}}}`。Claude Code 可以把本仓库当本地插件市场：`/plugin marketplace add /绝对路径/computer-use`，再执行 `/plugin install computer-use-mcp@computer-use-local`。本仓库提供标准插件清单；不同客户端版本的实际安装命令以其 `/plugin help` 为准。
+通用 MCP 客户端配置为 `{"mcpServers":{"say-pilot":{"command":"say-pilot","args":[]}}}`。Claude Code 可以把本仓库当本地插件市场：`/plugin marketplace add /绝对路径/say-pilot`，再执行 `/plugin install say-pilot@say-pilot-local`。本仓库提供标准插件清单；不同客户端版本的实际安装命令以其 `/plugin help` 为准。
 
 Codex 的插件布局也在仓库根目录：`.codex-plugin/plugin.json`、`.agents/plugins/marketplace.json`、`.mcp.json` 与 `skills/`。把仓库克隆到本地后，可以直接当插件市场安装：
 
 ```bash
-codex plugin marketplace add /绝对路径/computer-use
+codex plugin marketplace add /绝对路径/say-pilot
 codex plugin list
-codex plugin add computer-use-mcp@computer-use-mcp
+codex plugin add say-pilot@say-pilot
 ```
 
-如果之前用 `codex mcp add` 手动注册过 MCP 服务（例如 `computer-use-mcp`），先 `codex mcp remove computer-use-mcp` 掉它再装插件，避免两套 MCP 服务同时存在。装完插件后 Codex 会按 `.mcp.json` 以 `computer-use-mcp` 为服务名启动 `computer-use` 并加载 `skills/computer-use-mcp/SKILL.md`。其他具备 Agent Skills 的宿主只要复制 `skills/computer-use-mcp` 目录（或运行 `python scripts/install_skill.py`）即可作为技能使用。
+如果之前用 `codex mcp add` 手动注册过 MCP 服务（例如 `say-pilot`），先 `codex mcp remove say-pilot` 掉它再装插件，避免两套 MCP 服务同时存在。装完插件后 Codex 会按 `.mcp.json` 以 `say-pilot` 为服务名启动 `say-pilot` 并加载 `skills/say-pilot/SKILL.md`。其他具备 Agent Skills 的宿主只要复制 `skills/say-pilot` 目录（或运行 `python scripts/install_skill.py`）即可作为技能使用。
 
-插件、技能与 MCP 服务统一使用 `computer-use-mcp` 这个名字，与 Codex 自带的 `computer-use@openai-bundled`（显示名 Computer Use）区分开，两者可以同时安装。Python 包提供的可执行命令仍叫 `computer-use`、`computer-use-agent`、`computer-use-voice`，不随插件名变化。
+插件、技能与 MCP 服务统一使用 `say-pilot` 这个名字，与 Codex 自带的内置 Computer Use 插件区分开，两者可以同时安装。Python 包提供的可执行命令为 `say-pilot`、`say-pilot-agent`、`say-pilot-voice`。
 
 ### 借鉴与验证边界
 
@@ -272,7 +272,7 @@ codex plugin add computer-use-mcp@computer-use-mcp
    - 系统设置 → 隐私与安全性 → 辅助功能 → 添加 `.venv/bin/python`
 2. **屏幕录制**（窗口截图）— 当前状态：**已授予**
 
-MCP 与独立 Agent 的观察入口在辅助功能无权限、树为空或查询无匹配时返回相应错误或提示。需要看图时可显式请求 `force_vision=true`，仍需屏幕录制权限。Python 底层 `ComputerUse.get_ui_tree` 为兼容旧调用保留原结构与自动降级行为。新代码可用 `ComputerUse.observe`。
+MCP 与独立 Agent 的观察入口在辅助功能无权限、树为空或查询无匹配时返回相应错误或提示。需要看图时可显式请求 `force_vision=true`，仍需屏幕录制权限。Python 底层 `SayPilot.get_ui_tree` 为兼容旧调用保留原结构与自动降级行为。新代码可用 `SayPilot.observe`。
 
 ### 按需选择节点或截图
 
@@ -729,14 +729,14 @@ act("e12", "press", verify=True)   # AX 语义动作同样生效
 内置基线（`policy.DEFAULT_RULES`，43 个英文词 + 中文词 + 2 条正则）**不可关闭**，只可增量叠加：
 
 ```jsonc
-// ~/.config/computer-use/risky.json
+// ~/.config/say-pilot/risky.json
 {
   "words": ["退订", "注销账户"],      // 追加拦截词
   "allow": ["取消删除", "清空搜索框"] // 白名单，优先级最高
 }
 ```
 
-加载顺序：内置 → `~/.config/computer-use/risky.json` → `$COMPUTER_USE_RISKY_FILE` → 调用方显式传入。
+加载顺序：内置 → `~/.config/say-pilot/risky.json` → `$SAY_PILOT_RISKY_FILE` → 调用方显式传入。
 文件不存在就跳过；**存在但 JSON 非法或正则非法必须报错**（静默失败是最危险的模式）。
 
 - 英文词走**词边界**匹配，所以 `send` 不会误伤 `Sender address`；中文走子串匹配（中文没有词边界）
@@ -829,7 +829,7 @@ macOS 有三套坐标系，混淆一次就是一个「点偏一格」的谜案�
 | `select_text` | 选区语义在 AX / UIA / CDP 三条通道各不相同，给不出一致契约 | `focus` + 读 `value` + 自己拼好 + `set_value`（带回读校验） |
 | 应用启动 | 启动必然抢前台，与 `quiet` 默认开启相矛盾 | 只枚举**已运行**的应用/窗口；启动交给宿主 agent |
 | 轮次结束协议 | `notifications/turn-ended` **不是 MCP 标准方法**，宿主永不发；`mcp 2.3.0` 的 `MCPServer` 也没有注册通知回调的入口 | 30s 句柄 TTL + `prune_shots` 已经够了 |
-| 全行为统一配置文件 | 只提供插件级 `computer-use-mcp.conf` 管理 STT/TTS；采集与安全常量仍是真机实测收敛出来的，过早全部配置化会抬高「点偏」的归因成本 | 语音设置走用户配置文件；危险词清单使用 `policy` 文件 |
+| 全行为统一配置文件 | 只提供插件级 `say-pilot.conf` 管理 STT/TTS；采集与安全常量仍是真机实测收敛出来的，过早全部配置化会抬高「点偏」的归因成本 | 语音设置走用户配置文件；危险词清单使用 `policy` 文件 |
 
 上表的取舍都是证据核对后的结论。原先列在这里的第六项——UIA `ScrollPattern`——**已经补上了**：
 当时不做是因为开发机没有 Windows 环境，写出来只能给单测。现在有 Windows + WPF 环境，

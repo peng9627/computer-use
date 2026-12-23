@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use.types import ComputerUseError, ErrorCode
-from computer_use import screens
-from computer_use.screens import Display
+from say_pilot.types import SayPilotError, ErrorCode
+from say_pilot import screens
+from say_pilot.screens import Display
 
 
 def _retina_main() -> Display:
@@ -61,7 +61,7 @@ def test_display_at_picks_owning_screen():
 def test_display_at_reports_gap_between_screens():
     """副屏 y 偏移 120 时，主屏左侧上方 0~120 是空隙，点进去必须报错。"""
     ds = [_retina_main(), _external_left()]
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         screens.display_at(screens.Point(-500, 50), ds)
     assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
     # 提示里要给出布局，否则调用方无从判断
@@ -111,7 +111,7 @@ def test_from_display_pixel_rejects_zero_scale():
         display_id=9, bounds=screens.Rect(0, 0, 100, 100),
         pixel_width=100, pixel_height=100, scale=0.0,
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         screens.from_display_pixel(bad, 10, 10)
     assert ei.value.code == ErrorCode.INTERNAL
 

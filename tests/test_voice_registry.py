@@ -7,14 +7,14 @@ import os
 
 import pytest
 
-from computer_use.voice import registry
-from computer_use.voice import session as voice_session
-from computer_use.voice.widget_host import widget_activity_middleware, widget_command
+from say_pilot.voice import registry
+from say_pilot.voice import session as voice_session
+from say_pilot.voice.widget_host import widget_activity_middleware, widget_command
 
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
 
 
 def test_register_keeps_same_project_threads_as_separate_rows(monkeypatch):

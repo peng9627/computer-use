@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from computer_use.agent.llm import LLMError
-from computer_use.agent.loop import TOOLS, Agent, _encode_result
-from computer_use.types import ComputerUseError, ErrorCode
+from say_pilot.agent.llm import LLMError
+from say_pilot.agent.loop import TOOLS, Agent, _encode_result
+from say_pilot.types import SayPilotError, ErrorCode
 
 
 class FakeCu:
@@ -71,7 +71,7 @@ def test_quick_hit_short_circuits_before_any_model_call():
 
 def test_quick_safety_block_is_final_and_not_handed_to_model():
     cu = FakeCu()
-    cu.quick_error = ComputerUseError(ErrorCode.RISKY_BLOCKED, "危险", "先问用户")
+    cu.quick_error = SayPilotError(ErrorCode.RISKY_BLOCKED, "危险", "先问用户")
     client = FakeClient([])
     out = Agent(cu, client).run("type 删除所有人")
     assert out["ok"] is False and out["error"] == "RISKY_BLOCKED"
@@ -80,7 +80,7 @@ def test_quick_safety_block_is_final_and_not_handed_to_model():
 
 def test_missing_front_window_falls_through_to_model():
     cu = FakeCu()
-    cu.quick_error = ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, "没有前台窗口")
+    cu.quick_error = SayPilotError(ErrorCode.WINDOW_NOT_FOUND, "没有前台窗口")
     client = FakeClient([{"content": "当前没有可操作的前台窗口", "tool_calls": []}])
     out = Agent(cu, client).run("帮我看看")
     assert out["ok"] is True and out["handled_by"] == "model"

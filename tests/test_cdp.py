@@ -13,10 +13,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use import mcp_server as srv  # noqa: E402
-from computer_use import windows as win_mod  # noqa: E402
-from computer_use.types import (  # noqa: E402
-    ComputerUseError,
+from say_pilot import mcp_server as srv  # noqa: E402
+from say_pilot import windows as win_mod  # noqa: E402
+from say_pilot.types import (  # noqa: E402
+    SayPilotError,
     ErrorCode,
     Rect,
     Role,
@@ -24,7 +24,7 @@ from computer_use.types import (  # noqa: E402
     TreeNode,
     WindowInfo,
 )
-from computer_use.vision import cdp  # noqa: E402
+from say_pilot.vision import cdp  # noqa: E402
 
 WIN = WindowInfo(window_id=9, pid=77, app="Google Chrome", title="t", bounds=Rect(0, 0, 800, 600))
 
@@ -44,7 +44,7 @@ class _FakeCap:
         self.geometry_note = ""
 
     def pixel_to_logical(self, x, y):
-        from computer_use.types import Point
+        from say_pilot.types import Point
 
         return Point(self.window.bounds.x + x / self.scale,
                      self.window.bounds.y + y / self.scale)
@@ -157,7 +157,7 @@ def test_list_targets_wraps_connection_error(monkeypatch):
         raise OSError("connection refused")
 
     monkeypatch.setattr(cdp, "_http_json", boom)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         cdp.list_targets(9222)
     assert ei.value.code is ErrorCode.UNRESOLVABLE
     assert "--remote-debugging-port" in (ei.value.hint or "")
@@ -181,7 +181,7 @@ def test_discover_skips_dead_ports(monkeypatch):
     def fake(port, timeout=1.5):
         if port == 9223:
             return [{"id": "p", "type": "page", "webSocketDebuggerUrl": "ws://x"}]
-        raise ComputerUseError(ErrorCode.UNRESOLVABLE, "nope")
+        raise SayPilotError(ErrorCode.UNRESOLVABLE, "nope")
 
     monkeypatch.setattr(cdp, "_port_open", lambda host, port, timeout=0.15: True)
     monkeypatch.setattr(cdp, "list_targets", fake)
@@ -457,7 +457,7 @@ def test_claim_matches_window_by_bounds(monkeypatch):
 def server(monkeypatch):
     monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
     monkeypatch.setattr(win_mod, "list_windows_by_pid", lambda pid: [WIN])
-    return srv.ComputerUse()
+    return srv.SayPilot()
 
 
 def test_unclaimed_port_never_overwrites_window_identity(server, monkeypatch):
@@ -485,7 +485,7 @@ def test_unclaimed_port_never_overwrites_window_identity(server, monkeypatch):
     )
     monkeypatch.setattr(srv, "refresh_uia", lambda *a, **kw: snap)
 
-    cu = srv.ComputerUse()
+    cu = srv.SayPilot()
     out = cu.get_ui_tree(window_id=9)
     assert out["channel"] == "uia"
     assert out["pid"] == 77 and out["window_id"] == 9
@@ -546,8 +546,8 @@ def test_cdp_unavailable_falls_back_to_ax(server, monkeypatch):
     snap = TreeSnapshot(channel="ax", roots=[TreeNode(element_id="e0", role=Role.WINDOW)],
                         node_count=8)
     monkeypatch.setattr(srv, "refresh_ax", lambda *a, **kw: snap)
-    monkeypatch.setattr("computer_use.ax.provider.is_empty_tree", lambda s: False)
-    monkeypatch.setattr("computer_use.ax.provider.is_too_sparse", lambda s: False)
+    monkeypatch.setattr("say_pilot.ax.provider.is_empty_tree", lambda s: False)
+    monkeypatch.setattr("say_pilot.ax.provider.is_too_sparse", lambda s: False)
     out = server.get_ui_tree(window_id=9)
     assert out["channel"] == "ax"
 
@@ -562,7 +562,7 @@ def test_non_browser_pid_never_probes_cdp(server, monkeypatch):
     monkeypatch.setattr(cdp, "open_ports", boom)
     monkeypatch.setattr(srv.permissions, "require_accessibility",
                         lambda: (_ for _ in ()).throw(
-                            ComputerUseError(ErrorCode.PERMISSION_DENIED, "no ax")))
+                            SayPilotError(ErrorCode.PERMISSION_DENIED, "no ax")))
     # 走到视觉降级即证明没探 CDP（截图同样用替身）
     fake = _FakeCap()
     monkeypatch.setattr(srv.vision_capture, "capture_window",
@@ -610,7 +610,7 @@ def test_cdp_act_unsupported_action(server, monkeypatch):
     server.get_ui_tree(window_id=9)
     monkeypatch.setattr(cdp, "list_targets",
                         lambda p, timeout=1.5: [{"id": "TAB-1", "webSocketDebuggerUrl": "ws://x"}])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.act("c0", "set_value", value="x")
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
@@ -624,6 +624,6 @@ def test_cdp_act_type_text_requires_value(server, monkeypatch):
     monkeypatch.setattr(cdp, "list_targets", lambda p, timeout=1.5: [
         {"id": "TAB-1", "webSocketDebuggerUrl": "ws://x"}
     ])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.act("c0", "type_text")
     assert ei.value.code is ErrorCode.UNRESOLVABLE

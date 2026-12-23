@@ -1,5 +1,5 @@
 [project]
-name = "computer-use"
+name = "say-pilot"
 version = "0.1.0"
 description = "桌面自动化 MCP Server（macOS + Windows）：AX 树/CDP 主路径 + 视觉坐标兜底"
 requires-python = ">=3.11"
@@ -28,9 +28,9 @@ voice = [
 ]
 
 [project.scripts]
-computer-use = "computer_use.mcp_server:main"
-computer-use-agent = "computer_use.agent.__main__:main"
-computer-use-voice = "computer_use.voice.__main__:main"
+say-pilot = "say_pilot.mcp_server:main"
+say-pilot-agent = "say_pilot.agent.__main__:main"
+say-pilot-voice = "say_pilot.voice.__main__:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -40,7 +40,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"computer_use.voice" = [
+"say_pilot.voice" = [
     "macos_speech_helper.m",
     "macos_speech_info.plist",
 ]

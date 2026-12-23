@@ -9,29 +9,29 @@ from pathlib import Path
 
 import pytest
 
-from computer_use.mcp_server import ComputerUse
-from computer_use.plugin_config import ConfigError
-from computer_use.types import ComputerUseError
-from computer_use.voice import echo, tts
-from computer_use.voice.tts import DEFAULT_BASE_URL, TtsConfig
+from say_pilot.mcp_server import SayPilot
+from say_pilot.plugin_config import ConfigError
+from say_pilot.types import SayPilotError
+from say_pilot.voice import echo, tts
+from say_pilot.voice.tts import DEFAULT_BASE_URL, TtsConfig
 
 
 _ENV_KEYS = (
-    "COMPUTER_USE_TTS_PROVIDER",
-    "COMPUTER_USE_TTS_VOICE",
-    "COMPUTER_USE_TTS_API_VOICE",
-    "COMPUTER_USE_TTS_BASE_URL",
-    "COMPUTER_USE_TTS_API_KEY",
-    "COMPUTER_USE_TTS_MODEL",
+    "SAY_PILOT_TTS_PROVIDER",
+    "SAY_PILOT_TTS_VOICE",
+    "SAY_PILOT_TTS_API_VOICE",
+    "SAY_PILOT_TTS_BASE_URL",
+    "SAY_PILOT_TTS_API_KEY",
+    "SAY_PILOT_TTS_MODEL",
 )
 
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    for name in (*_ENV_KEYS, "COMPUTER_USE_CONFIG"):
+    for name in (*_ENV_KEYS, "SAY_PILOT_CONFIG"):
         monkeypatch.delenv(name, raising=False)
-    path = tmp_path / "computer-use-mcp.conf"
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
     return path
 
 
@@ -82,11 +82,11 @@ def test_tts_config_defaults_to_system_and_exposes_api_fields(isolated_config, m
     assert cfg.public_dict()["voice"] == "system-default"
 
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "api"\n'
-        'COMPUTER_USE_TTS_BASE_URL = "http://127.0.0.1:9000/v1/"\n'
-        'COMPUTER_USE_TTS_API_KEY = "tts-test-secret"\n'
-        'COMPUTER_USE_TTS_MODEL = "my-tts"\n'
-        'COMPUTER_USE_TTS_VOICE = "alloy"\n',
+        'SAY_PILOT_TTS_PROVIDER = "api"\n'
+        'SAY_PILOT_TTS_BASE_URL = "http://127.0.0.1:9000/v1/"\n'
+        'SAY_PILOT_TTS_API_KEY = "tts-test-secret"\n'
+        'SAY_PILOT_TTS_MODEL = "my-tts"\n'
+        'SAY_PILOT_TTS_VOICE = "alloy"\n',
         encoding="utf-8",
     )
     cfg = TtsConfig.from_env()
@@ -99,30 +99,30 @@ def test_tts_config_defaults_to_system_and_exposes_api_fields(isolated_config, m
     assert public["api_key_set"] is True
     assert "tts-test-secret" not in json.dumps(public, ensure_ascii=False)
 
-    monkeypatch.setenv("COMPUTER_USE_TTS_MODEL", "tts-from-env")
+    monkeypatch.setenv("SAY_PILOT_TTS_MODEL", "tts-from-env")
     assert TtsConfig.from_env().model == "tts-from-env"
     assert TtsConfig.from_env(model="tts-from-arg").model == "tts-from-arg"
 
 
 def test_tts_api_voice_precedence_avoids_mixing_system_voice_names(isolated_config):
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "api"\n'
-        'COMPUTER_USE_TTS_VOICE = "shimmer"\n'
-        'COMPUTER_USE_TTS_API_VOICE = "nova"\n',
+        'SAY_PILOT_TTS_PROVIDER = "api"\n'
+        'SAY_PILOT_TTS_VOICE = "shimmer"\n'
+        'SAY_PILOT_TTS_API_VOICE = "nova"\n',
         encoding="utf-8",
     )
     assert TtsConfig.from_env().effective_api_voice() == "nova"
 
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "api"\n'
-        'COMPUTER_USE_TTS_VOICE = "shimmer"\n',
+        'SAY_PILOT_TTS_PROVIDER = "api"\n'
+        'SAY_PILOT_TTS_VOICE = "shimmer"\n',
         encoding="utf-8",
     )
     assert TtsConfig.from_env().effective_api_voice() == "shimmer"
 
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "auto"\n'
-        'COMPUTER_USE_TTS_VOICE = "Tingting"\n',
+        'SAY_PILOT_TTS_PROVIDER = "auto"\n'
+        'SAY_PILOT_TTS_VOICE = "Tingting"\n',
         encoding="utf-8",
     )
     cfg = TtsConfig.from_env()
@@ -134,10 +134,10 @@ def test_tts_api_voice_precedence_avoids_mixing_system_voice_names(isolated_conf
 def test_tts_provider_is_normalized_and_unknown_provider_rejected(
     isolated_config, monkeypatch
 ):
-    monkeypatch.setenv("COMPUTER_USE_TTS_PROVIDER", " AUTO ")
+    monkeypatch.setenv("SAY_PILOT_TTS_PROVIDER", " AUTO ")
     assert TtsConfig.from_env().provider == "auto"
 
-    monkeypatch.setenv("COMPUTER_USE_TTS_PROVIDER", "secret-provider")
+    monkeypatch.setenv("SAY_PILOT_TTS_PROVIDER", "secret-provider")
     with pytest.raises(ConfigError) as exc_info:
         TtsConfig.from_env()
     assert "system、api 或 auto" in (exc_info.value.hint or "")
@@ -147,10 +147,10 @@ def test_api_tts_posts_openai_compatible_request_and_plays_returned_wav(
     isolated_config, monkeypatch
 ):
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "api"\n'
-        'COMPUTER_USE_TTS_BASE_URL = "http://127.0.0.1:9000/v1/"\n'
-        'COMPUTER_USE_TTS_API_KEY = "tts-test-key"\n'
-        'COMPUTER_USE_TTS_MODEL = "my-tts"\n',
+        'SAY_PILOT_TTS_PROVIDER = "api"\n'
+        'SAY_PILOT_TTS_BASE_URL = "http://127.0.0.1:9000/v1/"\n'
+        'SAY_PILOT_TTS_API_KEY = "tts-test-key"\n'
+        'SAY_PILOT_TTS_MODEL = "my-tts"\n',
         encoding="utf-8",
     )
     wav = b"RIFF" + b"\x00" * 40
@@ -200,7 +200,7 @@ def test_api_tts_posts_openai_compatible_request_and_plays_returned_wav(
 
 
 def test_api_tts_without_key_omits_authorization_header(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "api"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "api"\n', encoding="utf-8")
     seen = {}
 
     def fake_urlopen(request, timeout=None):
@@ -215,7 +215,7 @@ def test_api_tts_without_key_omits_authorization_header(isolated_config, monkeyp
 
 
 def test_auto_falls_back_to_api_when_system_tts_fails(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "auto"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "auto"\n', encoding="utf-8")
     calls = _install_mac_players(monkeypatch, say_code=1)
     urls = []
 
@@ -232,7 +232,7 @@ def test_auto_falls_back_to_api_when_system_tts_fails(isolated_config, monkeypat
 
 
 def test_auto_uses_system_tts_without_calling_api(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "auto"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "auto"\n', encoding="utf-8")
     calls = _install_mac_players(monkeypatch, say_code=0)
 
     def fail_urlopen(*_args, **_kwargs):
@@ -245,7 +245,7 @@ def test_auto_uses_system_tts_without_calling_api(isolated_config, monkeypatch):
 
 
 def test_auto_does_not_fall_back_after_user_interrupt(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "auto"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "auto"\n', encoding="utf-8")
     state = {"terminated": False}
 
     class Proc:
@@ -281,8 +281,8 @@ def test_auto_does_not_fall_back_after_user_interrupt(isolated_config, monkeypat
 
 def test_api_tts_http_error_reports_actionable_error(isolated_config, monkeypatch):
     isolated_config.write_text(
-        'COMPUTER_USE_TTS_PROVIDER = "api"\n'
-        'COMPUTER_USE_TTS_API_KEY = "bad-key"\n',
+        'SAY_PILOT_TTS_PROVIDER = "api"\n'
+        'SAY_PILOT_TTS_API_KEY = "bad-key"\n',
         encoding="utf-8",
     )
 
@@ -296,11 +296,11 @@ def test_api_tts_http_error_reports_actionable_error(isolated_config, monkeypatc
     assert tts.speak("你好") is False
     assert "HTTP 401" in tts.last_error
     assert "invalid key" in tts.last_error
-    assert "COMPUTER_USE_TTS_API_KEY" in tts.last_error_hint
+    assert "SAY_PILOT_TTS_API_KEY" in tts.last_error_hint
 
 
 def test_api_tts_connection_error_reports_base_url_hint(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "api"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "api"\n', encoding="utf-8")
 
     def fake_urlopen(request, timeout=None):
         raise urllib.error.URLError("connection refused")
@@ -309,20 +309,20 @@ def test_api_tts_connection_error_reports_base_url_hint(isolated_config, monkeyp
 
     assert tts.speak("你好") is False
     assert "连不上 TTS 服务" in tts.last_error
-    assert "COMPUTER_USE_TTS_BASE_URL" in tts.last_error_hint
+    assert "SAY_PILOT_TTS_BASE_URL" in tts.last_error_hint
 
 
 def test_voice_speak_surfaces_api_error_detail(isolated_config, monkeypatch):
-    isolated_config.write_text('COMPUTER_USE_TTS_PROVIDER = "api"\n', encoding="utf-8")
+    isolated_config.write_text('SAY_PILOT_TTS_PROVIDER = "api"\n', encoding="utf-8")
 
     def fake_speak(text, *, voice=None):
         tts.last_error = "TTS 服务返回 HTTP 401：invalid key"
-        tts.last_error_hint = "检查 COMPUTER_USE_TTS_API_KEY 是否有效"
+        tts.last_error_hint = "检查 SAY_PILOT_TTS_API_KEY 是否有效"
         return False
 
     monkeypatch.setattr(tts, "speak", fake_speak)
-    with pytest.raises(ComputerUseError) as exc_info:
-        ComputerUse().voice_speak("你好")
+    with pytest.raises(SayPilotError) as exc_info:
+        SayPilot().voice_speak("你好")
     assert "HTTP 401" in exc_info.value.message
-    assert "COMPUTER_USE_TTS_API_KEY" in (exc_info.value.hint or "")
+    assert "SAY_PILOT_TTS_API_KEY" in (exc_info.value.hint or "")
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 import queue
 import threading
 
-from computer_use.voice import capture as voice_capture
-from computer_use.voice import inbox
-from computer_use.voice.pipeline import listen_once
-from computer_use.voice.widget import VoiceLoop
+from say_pilot.voice import capture as voice_capture
+from say_pilot.voice import inbox
+from say_pilot.voice.pipeline import listen_once
+from say_pilot.voice.widget import VoiceLoop
 
 
 def test_voice_loop_emits_transcript_and_stops_cleanly():
@@ -65,8 +65,8 @@ def test_listen_once_does_not_transcribe_when_cancelled(monkeypatch):
 
 
 def test_widget_close_also_stops_auto_listening(monkeypatch):
-    from computer_use.voice import auto as voice_auto
-    from computer_use.voice.widget import FloatingVoiceWidget
+    from say_pilot.voice import auto as voice_auto
+    from say_pilot.voice.widget import FloatingVoiceWidget
 
     called = []
     monkeypatch.setattr(
@@ -86,8 +86,8 @@ def test_widget_close_also_stops_auto_listening(monkeypatch):
 
 
 def test_widget_silent_close_only_stops_own_session(monkeypatch):
-    from computer_use.voice import auto as voice_auto
-    from computer_use.voice.widget import FloatingVoiceWidget
+    from say_pilot.voice import auto as voice_auto
+    from say_pilot.voice.widget import FloatingVoiceWidget
 
     called = []
     monkeypatch.setattr(
@@ -131,8 +131,8 @@ def test_voice_loop_writes_session_scoped_inbox():
 
 
 def test_widget_refresh_auto_reflects_session_daemon(monkeypatch):
-    from computer_use.voice import auto as voice_auto
-    from computer_use.voice.widget import FloatingVoiceWidget
+    from say_pilot.voice import auto as voice_auto
+    from say_pilot.voice.widget import FloatingVoiceWidget
 
     class Var:
         def __init__(self, value: str = "") -> None:
@@ -166,7 +166,7 @@ def test_widget_refresh_auto_reflects_session_daemon(monkeypatch):
 
 
 def test_widget_poll_stops_local_listening_on_global_close_marker():
-    from computer_use.voice.widget import FloatingVoiceWidget
+    from say_pilot.voice.widget import FloatingVoiceWidget
 
     class Var:
         def __init__(self, value: str = "") -> None:
@@ -198,8 +198,8 @@ def test_widget_poll_stops_local_listening_on_global_close_marker():
 
 
 def test_interrupt_controls_clear_echo_window_and_resume_listening():
-    from computer_use.voice import echo
-    from computer_use.voice.widget import FloatingVoiceWidget, VoicePanel
+    from say_pilot.voice import echo
+    from say_pilot.voice.widget import FloatingVoiceWidget, VoicePanel
 
     widget = FloatingVoiceWidget.__new__(FloatingVoiceWidget)
     with echo.speaking() as started:

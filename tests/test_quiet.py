@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import dispatcher as disp_mod
-from computer_use.dispatcher import Dispatcher
-from computer_use.types import (
+from say_pilot import dispatcher as disp_mod
+from say_pilot.dispatcher import Dispatcher
+from say_pilot.types import (
     ActionResult,
-    ComputerUseError,
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -49,10 +49,10 @@ def _ax_target(label="OK") -> Target:
 @pytest.fixture
 def env(monkeypatch):
     """替换外部世界：窗口查询、显示器、坐标执行、AX 执行、diff 全部可控。"""
-    import computer_use.ax.actions as ax_actions
-    import computer_use.screens as screens
-    import computer_use.vision.coords as coords
-    import computer_use.vision.diff as diff
+    import say_pilot.ax.actions as ax_actions
+    import say_pilot.screens as screens
+    import say_pilot.vision.coords as coords
+    import say_pilot.vision.diff as diff
 
     monkeypatch.setattr(disp_mod.win_mod, "get_window", lambda wid: WIN)
     monkeypatch.setattr(screens, "display_at", lambda p, ds=None: _Display())
@@ -96,7 +96,7 @@ def _run(target, action="click", *, quiet=True, value=None, pid=42, window_id=7)
 @pytest.mark.parametrize("action", ["click", "right_click", "double_click", "middle_click", "triple_click", "scroll", "type_text"])
 def test_foreground_actions_are_blocked_when_not_front(env, monkeypatch, action):
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), action, value="x")
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert env["coord"] == [], "被拒的动作绝不能已经注入出去"
@@ -104,7 +104,7 @@ def test_foreground_actions_are_blocked_when_not_front(env, monkeypatch, action)
 
 def test_rejection_explains_the_way_out(env, monkeypatch):
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "click")
     hint = ei.value.hint or ""
     # 提示必须给出实际可行的替代方案，否则调用方只会反复重试同一个动作
@@ -115,7 +115,7 @@ def test_rejection_explains_the_way_out(env, monkeypatch):
 def test_key_press_is_blocked_when_not_front(env, monkeypatch):
     """键盘事件同样由前台应用接收，不该被当成「不需要前台」的动作。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "key_press", value="cmd+c")
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
 
@@ -152,7 +152,7 @@ def test_activate_never_requires_front(env, monkeypatch):
 def test_quiet_false_restores_old_behavior(env, monkeypatch):
     """显式 quiet=false 时退回「要求前台」的旧语义，由 _assert_front 负责。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "click", quiet=False)
     # 不是 NOT_QUIET_CAPABLE（那是安静模式专属），而是旧的前台错误
     assert ei.value.code == ErrorCode.NOT_FRONT_WINDOW
@@ -166,7 +166,7 @@ def test_quiet_false_restores_old_behavior(env, monkeypatch):
 def test_quiet_gate_runs_before_injection(env, monkeypatch):
     """拒绝时不能留下任何注入痕迹——这是「不打扰」的最低要求。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         _run(_coord_target(), "click")
     assert env["coord"] == []
 
@@ -176,13 +176,13 @@ def test_quiet_gate_precedes_display_check(env, monkeypatch):
 
     两者都成立时，前者说明根因（不会切台），后者只是症状。
     """
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
     monkeypatch.setattr(screens, "display_at",
                         lambda p, ds=None: (_ for _ in ()).throw(
-                            ComputerUseError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内")))
-    with pytest.raises(ComputerUseError) as ei:
+                            SayPilotError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内")))
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "click")
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
 
@@ -195,7 +195,7 @@ def test_window_id_none_blocks_foreground_actions(env, monkeypatch):
     剪贴板内容会被直接粘贴进用户当前正在用的应用。
     """
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "click", window_id=None)
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert env["coord"] == []
@@ -209,7 +209,7 @@ def test_keyboard_actions_without_window_id_are_blocked(env, monkeypatch, action
     聊天窗口、支付页面。无法确认目标时必须拒。
     """
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), action, window_id=None, value="payload")
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert env["coord"] == [], "被拒的键盘动作绝不能已经注入出去"
@@ -218,7 +218,7 @@ def test_keyboard_actions_without_window_id_are_blocked(env, monkeypatch, action
 def test_missing_window_id_error_tells_you_to_pass_it(env, monkeypatch):
     """提示必须是「补上 window_id」，而不是「切台」「改用 AX」那些不适用的出路。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_coord_target(), "type_text", window_id=None, value="x")
     hint = (ei.value.hint or "").lower()
     assert "window_id" in hint
@@ -245,7 +245,7 @@ def test_quiet_forbids_activate_from_falling_back_to_click(env, monkeypatch):
 
     否则「置焦」这个本该纯 IPC 的动作会静默注入鼠标事件，绕过所有闸门。
     """
-    import computer_use.vision.coords as coords
+    import say_pilot.vision.coords as coords
 
     seen = {}
 
@@ -266,21 +266,21 @@ def test_quiet_forbids_activate_from_falling_back_to_click(env, monkeypatch):
 
 def test_activate_native_refuses_click_without_ax(monkeypatch):
     """没有 AX 引用 + 安静模式：直接报错，不能悄悄点一下。"""
-    from computer_use.vision import coords as C
+    from say_pilot.vision import coords as C
 
     clicked = []
     monkeypatch.setattr(C, "click", lambda p, **kw: clicked.append(p))
 
     t = Target(kind="coord", element_id="v1", role=Role.BUTTON, label="OK",
                bounds=Rect(100, 100, 40, 20), channel="vision", native=None)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         C.activate_native(t, allow_click=False)
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert clicked == []
 
 
 def test_activate_native_clicks_when_allowed(monkeypatch):
-    from computer_use.vision import coords as C
+    from say_pilot.vision import coords as C
 
     clicked = []
     monkeypatch.setattr(C, "click", lambda p, **kw: clicked.append(p))
@@ -320,7 +320,7 @@ def test_activate_refuses_when_ax_rejects_both_paths(monkeypatch):
     真机复现：文本编辑 AXHelpTag：AXRaise→-25206、AXFocused→-25205，
     两条路都没生效，改造前返回 ok=true / detail="AXRaise e3"。
     """
-    from computer_use.vision import coords as C
+    from say_pilot.vision import coords as C
 
     fake = _FakeAS(raise_code=-25206, focus_code=-25205)
     monkeypatch.setattr(C, "_AppServices", lambda: fake)
@@ -329,7 +329,7 @@ def test_activate_refuses_when_ax_rejects_both_paths(monkeypatch):
 
     t = Target(kind="coord", element_id="e3", role=Role.UNKNOWN, label="",
                bounds=Rect(100, 100, 40, 20), channel="vision", native=object())
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         C.activate_native(t, allow_click=False)
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert fake.focus_calls == 1, "AXFocused 回退必须真的尝试过"
@@ -338,7 +338,7 @@ def test_activate_refuses_when_ax_rejects_both_paths(monkeypatch):
 
 def test_activate_falls_back_to_focus_when_raise_rejected(monkeypatch):
     """AXRaise 被拒但 AXFocused 写入成功：这条回退必须仍然成立。"""
-    from computer_use.vision import coords as C
+    from say_pilot.vision import coords as C
 
     fake = _FakeAS(raise_code=-25206, focus_code=0)
     monkeypatch.setattr(C, "_AppServices", lambda: fake)
@@ -352,7 +352,7 @@ def test_activate_falls_back_to_focus_when_raise_rejected(monkeypatch):
 
 def test_activate_clicks_when_quiet_false_even_if_ax_rejects(monkeypatch):
     """quiet=false 时降级到点击是允许的，但必须真的点，不能报告成 AXRaise 成功。"""
-    from computer_use.vision import coords as C
+    from say_pilot.vision import coords as C
 
     fake = _FakeAS(raise_code=-25206, focus_code=-25205)
     monkeypatch.setattr(C, "_AppServices", lambda: fake)
@@ -373,7 +373,7 @@ def test_activate_clicks_when_quiet_false_even_if_ax_rejects(monkeypatch):
 @pytest.fixture
 def ax_broken(monkeypatch):
     """AX 语义动作一律失败，坐标通道正常。用于测降级链路。"""
-    import computer_use.ax.actions as ax_actions
+    import say_pilot.ax.actions as ax_actions
 
     def failing_ax(target, action, value):
         return ActionResult(ok=False, element_id=target.element_id,
@@ -389,7 +389,7 @@ def test_ax_failure_does_not_silently_degrade_to_foreground_action(
     不拦的后果：调用方以为发了个纯 IPC 的语义动作，实际发生的是一次鼠标注入。
     """
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_ax_target(), "press")
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE
     assert env["coord"] == [], "降级被拒时也不能留下注入痕迹"
@@ -401,7 +401,7 @@ def test_ax_failure_degrade_message_keeps_original_action_name(
     调用方怀疑自己误发了 click，排查方向完全跑偏。
     """
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_ax_target(), "press")
     msg = ei.value.message
     assert "press" in msg, f"必须保留原动作名，实际：{msg}"
@@ -411,7 +411,7 @@ def test_ax_failure_degrade_message_keeps_original_action_name(
 def test_ax_failure_degrade_message_mentions_ax_failure(env, monkeypatch, ax_broken):
     """别让调用方以为是自己传错了 quiet：是 AX 实现不可用才走到降级的。"""
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_ax_target(), "press")
     assert "AX" in ei.value.message
 
@@ -456,13 +456,13 @@ def test_degrade_chain_failure_keeps_original_action_name(env, monkeypatch, ax_b
     「元素 e3 无法通过 AXRaise/AXFocused 置前」——没提 focus，调用方会怀疑
     自己误发了 activate。
     """
-    from computer_use.vision import coords as coords_mod
+    from say_pilot.vision import coords as coords_mod
 
     seen = {}
 
     def failing_execute(target, action, value, point, allow_click_fallback=True):
         seen["action"] = action
-        raise ComputerUseError(
+        raise SayPilotError(
             ErrorCode.NOT_QUIET_CAPABLE,
             "元素 e0 无法通过 AXRaise/AXFocused 置前，安静模式下不允许退化为鼠标点击",
         )
@@ -470,7 +470,7 @@ def test_degrade_chain_failure_keeps_original_action_name(env, monkeypatch, ax_b
     monkeypatch.setattr(coords_mod, "execute", failing_execute)
     monkeypatch.setattr(disp_mod.win_mod, "is_front_window", lambda wid: False)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _run(_ax_target(), "focus")
     assert seen["action"] == "activate", "降级落点应该是 activate"
     assert ei.value.code == ErrorCode.NOT_QUIET_CAPABLE, "原错误码不能被降级说明覆盖"

@@ -6,10 +6,10 @@ import json
 
 import pytest
 
-from computer_use import dispatcher as disp_mod
-from computer_use import mcp_server as srv
-from computer_use.types import (
-    ComputerUseError,
+from say_pilot import dispatcher as disp_mod
+from say_pilot import mcp_server as srv
+from say_pilot.types import (
+    SayPilotError,
     ErrorCode,
     INJECTION_ACTIONS,
     Rect,
@@ -18,7 +18,7 @@ from computer_use.types import (
     TreeNode,
     WindowInfo,
 )
-from computer_use.vision import cdp
+from say_pilot.vision import cdp
 
 from tests.test_cdp import _patch_cdp  # 复用同一套 CDP 替身
 
@@ -32,7 +32,7 @@ def server(tmp_path, monkeypatch):
     """带上 test_cdp 里同样的窗口替身，否则 get_ui_tree 会去枚举真实窗口。"""
     monkeypatch.setattr(srv.win_mod, "get_window", lambda wid: _WIN)
     monkeypatch.setattr(srv.win_mod, "list_windows_by_pid", lambda pid: [_WIN])
-    return srv.ComputerUse(screenshot_dir=tmp_path)
+    return srv.SayPilot(screenshot_dir=tmp_path)
 
 
 def _prep(monkeypatch, role=Role.BUTTON):
@@ -168,7 +168,7 @@ def test_cdp_action_fails_when_tab_closed(server, monkeypatch):
     ])
     clicked = []
     monkeypatch.setattr(cdp, "click_backend", lambda *a, **kw: clicked.append(1))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.act("c0", "click")
     assert ei.value.code is ErrorCode.WINDOW_NOT_FOUND
     assert clicked == []
@@ -183,7 +183,7 @@ def test_cdp_action_without_target_id_is_ambiguous(server, monkeypatch):
         {"id": "A", "webSocketDebuggerUrl": "ws://A"},
         {"id": "B", "webSocketDebuggerUrl": "ws://B"},
     ])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.act("c0", "click")
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -215,13 +215,13 @@ def fake_world(monkeypatch):
         "C", (), {
             "execute": staticmethod(
                 lambda t, a, v, p: calls.append({"action": a, "value": v}) or
-                __import__("computer_use.types", fromlist=["ActionResult"]).ActionResult(
+                __import__("say_pilot.types", fromlist=["ActionResult"]).ActionResult(
                     ok=True, element_id=t.element_id, action=a, channel="vision"
                 )
             )
         }
     )
-    monkeypatch.setattr("computer_use.vision.coords.execute", fake_coords.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", fake_coords.execute)
     return calls
 
 
@@ -237,7 +237,7 @@ def test_coord_dispatch_allows_pointer_actions(fake_world, action):
 
 
 def test_coord_dispatch_rejects_unknown(fake_world):
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target(), "teleport")
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "right_click" in ei.value.hint
@@ -247,7 +247,7 @@ def test_risky_still_blocked_for_new_actions(fake_world):
     """新增的指针动作不能绕过危险语义拦截。"""
     t = Target(kind="coord", element_id="v1", role=Role.BUTTON, label="删除文件",
                bounds=Rect(100, 100, 50, 20), channel="vision")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(t, "double_click")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
 
@@ -336,7 +336,7 @@ def test_scroll_backend_raises_at_edge_instead_of_reporting_success(monkeypatch)
             pass
 
     monkeypatch.setattr(cdp, "Session", _S)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         cdp.scroll_backend(9222, "ws://x", 7, dy=3)
     assert ei.value.code is ErrorCode.AT_EDGE
 
@@ -371,7 +371,7 @@ def test_cdp_call_surfaces_js_exception_instead_of_none(monkeypatch):
 
     monkeypatch.setattr(cdp, "_WS", lambda url, timeout=5.0: _WS())
     sess = cdp.Session("ws://x")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         sess.call("Runtime.callFunctionOn", {})
     assert ei.value.code is ErrorCode.INTERNAL
     assert "scrollIntoView" in ei.value.message
@@ -419,7 +419,7 @@ def test_focus_backend_reports_unfocusable(monkeypatch):
             pass
 
     monkeypatch.setattr(cdp, "Session", _S)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         cdp.focus_backend(9222, "ws://x", 7)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
@@ -440,7 +440,7 @@ def test_click_backend_does_not_focus_as_fallback(monkeypatch):
 
 
 def _audit_rows():
-    from computer_use import audit
+    from say_pilot import audit
 
     path = audit.audit_path()
     if not path.exists():
@@ -449,7 +449,7 @@ def _audit_rows():
 
 
 def _clear_audit():
-    from computer_use import audit
+    from say_pilot import audit
 
     audit.audit_path().unlink(missing_ok=True)
 
@@ -487,7 +487,7 @@ def test_cdp_unsupported_action_is_recorded_as_blocked(server, monkeypatch):
     _prep(monkeypatch)
     server.get_ui_tree(window_id=9)
     _clear_audit()
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         server.act("c0", "drag", value="50,50")
     rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
     assert [r["event"] for r in rows] == ["attempt", "blocked"]
@@ -499,7 +499,7 @@ def test_cdp_stale_handle_is_recorded_as_blocked(server, monkeypatch):
     server.get_ui_tree(window_id=9)
     server._cdp_refs["c0"]["created_at"] = 0.0
     _clear_audit()
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         server.act("c0", "click")
     rows = [r for r in _audit_rows() if r.get("element_id") == "c0"]
     assert rows[-1]["event"] == "blocked"

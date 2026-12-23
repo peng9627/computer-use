@@ -8,8 +8,8 @@ import sys
 import threading
 import types
 
-from computer_use.voice import capture
-from computer_use.voice.endpoint import EndpointDetector
+from say_pilot.voice import capture
+from say_pilot.voice.endpoint import EndpointDetector
 
 RATE = 16000
 FRAME = RATE * 20 // 1000

@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use.vision import coords
-from computer_use.types import ComputerUseError, ErrorCode
+from say_pilot.vision import coords
+from say_pilot.types import SayPilotError, ErrorCode
 
 
 class _FakePBItem:
@@ -200,20 +200,20 @@ def test_key_combo_validates_before_pressing():
     早期实现先按下 cmd 再解析主键，解析失败会让 cmd 卡在按下状态，整个系统失灵。
     """
     Q = _FakeQ()
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         coords.key_combo(Q, ["不存在的键"], flags=["cmd"])
     assert Q.events == [], "校验失败时不应产生任何键盘事件"
 
 
 def test_key_combo_unknown_modifier_raises():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.key_combo(_FakeQ(), ["t"], flags=["hyper"])
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "hyper" in ei.value.message
 
 
 def test_key_combo_no_keys_raises():
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         coords.key_combo(_FakeQ(), [], flags=["cmd"])
 
 
@@ -246,13 +246,13 @@ def test_parse_scroll(value, expected):
 
 
 def test_parse_scroll_bad_amount():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.parse_scroll("down:abc")
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
 
 def test_parse_scroll_bad_direction():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.parse_scroll("侧滚")
     assert "方向无效" in ei.value.message
 
@@ -353,7 +353,7 @@ def test_click_rejects_unknown_button(monkeypatch):
     """拼错的按钮名不能默默变成右键——右键菜单是有副作用的界面变化。"""
     Q = _FakeQ()
     monkeypatch.setattr(coords, "_Quartz", lambda: Q)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.click(coords.Point(5, 5), button="centre")
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
     assert Q.events == []
@@ -363,7 +363,7 @@ def test_click_rejects_unknown_button(monkeypatch):
 def test_click_rejects_out_of_range_count(monkeypatch, count):
     Q = _FakeQ()
     monkeypatch.setattr(coords, "_Quartz", lambda: Q)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.click(coords.Point(5, 5), count=count)
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
     assert Q.events == []
@@ -382,7 +382,7 @@ def fake_q(monkeypatch):
 
 
 def _target():
-    from computer_use.types import Role, Target
+    from say_pilot.types import Role, Target
 
     return Target(kind="coord", element_id="v0", role=Role.BUTTON, label="ok")
 
@@ -418,7 +418,7 @@ def test_execute_scroll_value(fake_q):
 
 
 def test_execute_unknown_action(fake_q):
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.execute(_target(), "teleport", None, coords.Point(1, 2))
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
@@ -449,7 +449,7 @@ def test_parse_drag_accepts_global_logical_coords(value, expected):
 
 def test_parse_drag_requires_value():
     """不给终点就等于「拖到未知位置」，必须拒绝而不是默认拖到原点。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.parse_drag(None)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "x,y" in (ei.value.hint or "")
@@ -457,7 +457,7 @@ def test_parse_drag_requires_value():
 
 @pytest.mark.parametrize("value", ["100", "100;", "a,b", "100,"])
 def test_parse_drag_rejects_malformed(value):
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.parse_drag(value)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 

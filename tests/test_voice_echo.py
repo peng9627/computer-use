@@ -10,14 +10,14 @@ import types
 
 import pytest
 
-from computer_use.voice import capture, echo, tts
-from computer_use.voice.endpoint import EndpointDetector
-from computer_use.voice.pipeline import listen_once
+from say_pilot.voice import capture, echo, tts
+from say_pilot.voice.endpoint import EndpointDetector
+from say_pilot.voice.pipeline import listen_once
 
 
 @pytest.fixture(autouse=True)
 def isolated_config(tmp_path, monkeypatch):
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
     return tmp_path
 
 

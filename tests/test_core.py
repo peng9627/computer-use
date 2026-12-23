@@ -12,10 +12,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use.dispatcher import is_risky  # noqa: E402
-from computer_use.resolver import Resolver  # noqa: E402
-from computer_use.types import (  # noqa: E402
-    ComputerUseError,
+from say_pilot.dispatcher import is_risky  # noqa: E402
+from say_pilot.resolver import Resolver  # noqa: E402
+from say_pilot.types import (  # noqa: E402
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -25,7 +25,7 @@ from computer_use.types import (  # noqa: E402
     TreeNode,
     WindowInfo,
 )
-from computer_use.vision.capture import Capture  # noqa: E402
+from say_pilot.vision.capture import Capture  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +151,7 @@ def test_resolver_resolves_loaded_ids():
 
 def test_resolver_unknown_scope_raises_stale():
     r = Resolver()
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         r.resolve(1, 2, "e1")
     assert ei.value.code == ErrorCode.STALE_ELEMENT
 
@@ -160,7 +160,7 @@ def test_resolver_unknown_id_raises_stale():
     r = Resolver()
     snap, els = _snap()
     r.load_ax(pid=99, window_id=1, snap=snap, elements=els)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         r.resolve(99, 1, "e999")
     assert ei.value.code == ErrorCode.STALE_ELEMENT
     assert ei.value.hint
@@ -171,7 +171,7 @@ def test_resolver_scope_isolation():
     r = Resolver()
     snap, els = _snap()
     r.load_ax(pid=99, window_id=1, snap=snap, elements=els)
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         r.resolve(99, 2, "e1")
 
 
@@ -195,6 +195,6 @@ def test_resolver_ttl_expiry():
     import time
 
     time.sleep(0.01)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         r.resolve(99, 1, "e1")
     assert ei.value.code == ErrorCode.STALE_ELEMENT

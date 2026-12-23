@@ -7,15 +7,15 @@ import time
 
 import pytest
 
-from computer_use.mcp_server import ComputerUse
-from computer_use.voice import inbox
+from say_pilot.mcp_server import SayPilot
+from say_pilot.voice import inbox
 
 
 @pytest.fixture(autouse=True)
 def isolate_voice_inbox(tmp_path, monkeypatch):
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "computer-use-mcp.conf"))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
 
 
 def test_voice_next_reads_transcript_from_latest_widget_session():
@@ -24,7 +24,7 @@ def test_voice_next_reads_transcript_from_latest_widget_session():
     inbox.append_session_start("new")
     inbox.append_transcript("new", "请打开浏览器")
 
-    out = ComputerUse().voice_next(wait_seconds=0)
+    out = SayPilot().voice_next(wait_seconds=0)
 
     assert out["ok"] is True
     assert out["transcript"] == "请打开浏览器"
@@ -36,7 +36,7 @@ def test_voice_next_consumes_each_transcript_once_and_reports_pause():
     inbox.append_session_start("s")
     inbox.append_transcript("s", "第一句")
     inbox.append_transcript("s", "第二句")
-    cu = ComputerUse()
+    cu = SayPilot()
 
     assert cu.voice_next(wait_seconds=0)["transcript"] == "第一句"
     assert cu.voice_next(wait_seconds=0)["transcript"] == "第二句"
@@ -50,7 +50,7 @@ def test_voice_next_consumes_each_transcript_once_and_reports_pause():
 
 def test_voice_next_waits_for_new_transcript():
     inbox.append_session_start("s")
-    cu = ComputerUse()
+    cu = SayPilot()
 
     def speak_later() -> None:
         time.sleep(0.15)
@@ -64,7 +64,7 @@ def test_voice_next_waits_for_new_transcript():
 
 
 def test_voice_next_without_widget_reports_not_listening():
-    out = ComputerUse().voice_next(wait_seconds=0)
+    out = SayPilot().voice_next(wait_seconds=0)
 
     assert out["ok"] is False
     assert out["error"] == "NOT_LISTENING"
@@ -76,8 +76,8 @@ def test_voice_next_uses_session_scoped_inbox():
     inbox.append_session_start("s", session_key="beta")
     inbox.append_transcript("s", "来自 beta", session_key="beta")
 
-    alpha = ComputerUse(session_key="alpha")
-    beta = ComputerUse(session_key="beta")
+    alpha = SayPilot(session_key="alpha")
+    beta = SayPilot(session_key="beta")
 
     assert alpha.voice_next(wait_seconds=0)["transcript"] == "来自 alpha"
     assert beta.voice_next(wait_seconds=0)["transcript"] == "来自 beta"

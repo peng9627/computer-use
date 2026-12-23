@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from computer_use import mcp_server as srv
-from computer_use.ax import observer, provider
-from computer_use.observation import Costs, image_tokens
-from computer_use.query import filter_tree
-from computer_use.types import (
-    ActionResult, ComputerUseError, ErrorCode, Rect, Role, TreeNode, TreeSnapshot, WindowInfo,
+from say_pilot import mcp_server as srv
+from say_pilot.ax import observer, provider
+from say_pilot.observation import Costs, image_tokens
+from say_pilot.query import filter_tree
+from say_pilot.types import (
+    ActionResult, SayPilotError, ErrorCode, Rect, Role, TreeNode, TreeSnapshot, WindowInfo,
 )
-from computer_use.vision import capture
+from say_pilot.vision import capture
 
 
 WIN = WindowInfo(9, 7, "App", "窗口", Rect(-800, 40, 800, 600))
@@ -58,8 +58,8 @@ def desktop(monkeypatch, tmp_path):
         return capture.Capture(path, state.win, int(area.width * 2), int(area.height * 2),
                                2, region=area if region else None)
 
-    monkeypatch.delenv("COMPUTER_USE_IMAGE_TOKENS", raising=False)
-    monkeypatch.delenv("COMPUTER_USE_MODEL_ROUND_MS", raising=False)
+    monkeypatch.delenv("SAY_PILOT_IMAGE_TOKENS", raising=False)
+    monkeypatch.delenv("SAY_PILOT_MODEL_ROUND_MS", raising=False)
     monkeypatch.setattr(observer, "Observer", Observer)
     monkeypatch.setattr(srv.permissions, "require_accessibility", lambda: None)
     monkeypatch.setattr(srv.win_mod, "get_window", lambda wid: state.win)
@@ -68,7 +68,7 @@ def desktop(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.screens, "describe_rect", lambda _: {})
     monkeypatch.setattr(provider, "snapshot", snapshot)
     monkeypatch.setattr(capture, "capture_window", shoot)
-    state.cu = srv.ComputerUse(tmp_path)
+    state.cu = srv.SayPilot(tmp_path)
     return state
 
 
@@ -81,7 +81,7 @@ def test_requery_reuses_ids_and_expires_on_notification_or_budget(desktop):
     desktop.changed = True
     second = cu.observe(window_id=9, query="保存")
     assert second["revision"] == first["revision"] + 1 and "e1 Button" in second["tree"]
-    with pytest.raises(ComputerUseError) as exc:
+    with pytest.raises(SayPilotError) as exc:
         cu.resolver.resolve(7, 9, "e0")
     assert exc.value.code == ErrorCode.STALE_ELEMENT
     cu.observe(window_id=9, query="保存", max_nodes=8)
@@ -139,7 +139,7 @@ def test_reading_small_and_empty_trees_never_triggers_a_shot(desktop):
 
 
 def test_explicit_query_rejects_unknown_strategy_before_reading(desktop):
-    with pytest.raises(ComputerUseError, match="strategy"):
+    with pytest.raises(SayPilotError, match="strategy"):
         desktop.cu.observe(window_id=9, query="保存", strategy="unknown")
     assert desktop.reads == 0 and not desktop.shots
 
@@ -152,7 +152,7 @@ def test_cost_compares_remaining_time_and_extra_model_rounds(monkeypatch):
     assert replace(cost, tree_extra_calls=1).prefer_image("speed")
     assert replace(cost, tree_tokens=200, tree_ms=1600).prefer_image("speed")
     assert not replace(cost, tree_tokens=200).prefer_image("economy")
-    monkeypatch.setenv("COMPUTER_USE_IMAGE_TOKENS", "400")
+    monkeypatch.setenv("SAY_PILOT_IMAGE_TOKENS", "400")
     assert image_tokens(WIN.bounds, 1280, False) == 580
 
 
@@ -189,8 +189,8 @@ def test_pending_ax_notification_blocks_skip_after_expiry(desktop):
 
 
 def test_agent_budget_and_network_delay_change_observation(desktop):
-    from computer_use.agent.llm import LLMConfig
-    from computer_use.agent.loop import Agent
+    from say_pilot.agent.llm import LLMConfig
+    from say_pilot.agent.loop import Agent
 
     desktop.nodes = [TreeNode("e0", Role.TEXT, label="a" * 2400)]
     agent = Agent(desktop.cu, SimpleNamespace(config=LLMConfig(vision=True)), max_result_chars=1800)
@@ -222,12 +222,12 @@ def test_automatic_image_failure_keeps_semantic_result(desktop, monkeypatch):
     desktop.nodes = [TreeNode("e0", Role.TEXT, label="内容" * 6000)]
 
     def deny(*args, **kwargs):
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "无权限")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "无权限")
 
     monkeypatch.setattr(capture, "capture_window", deny)
     out = desktop.cu.observe(window_id=9)
     assert out["vision_error"] == str(ErrorCode.PERMISSION_DENIED) and out["tree"]
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         desktop.cu.observe(window_id=9, force_vision=True)
 
 
@@ -238,24 +238,24 @@ def test_region_scopes_text_image_and_reuses_geometry(desktop):
     out = cu.observe(window_id=9, force_vision=True, region=region)
     assert out["coordinate_system"]["image_bounds"]["x"] == -700
     params = dict(window_id=9, capture_id=out["capture_id"], pixel=True)
-    with pytest.raises(ComputerUseError, match="capture_id"):
+    with pytest.raises(SayPilotError, match="capture_id"):
         cu.register_points(9, [{"x": 100, "y": 80}], pixel=True)
-    with pytest.raises(ComputerUseError, match="pixel=true"):
+    with pytest.raises(SayPilotError, match="pixel=true"):
         cu.register_points(9, [{"x": 100, "y": 80}], capture_id=out["capture_id"])
     mapped = cu.register_points(**params, points=[{"x": 100, "y": 80}])
     target = cu.resolver.resolve(7, 9, mapped["registered"][0]["id"])
     assert (target.bounds.center.x, target.bounds.center.y) == (-650, 220)
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         cu.register_points(**params, points=[{"x": 600, "y": 80}])
     desktop.win = replace(WIN, bounds=Rect(0, 0, 800, 600))
-    with pytest.raises(ComputerUseError) as exc:
+    with pytest.raises(SayPilotError) as exc:
         cu.register_points(**params, points=[{"x": 100, "y": 80}])
     assert exc.value.code == ErrorCode.STALE_ELEMENT and len(desktop.shots) == 1
 
 
 @pytest.mark.parametrize("region", [[-1, 0, 1, 3], [5, 0, 800, 8], [0, 0, 0, 1], [1, 2], [0, True, 1, 2]])
 def test_reject_bad_region_before_capture(desktop, region):
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         desktop.cu.observe(window_id=9, region=region, force_vision=True)
     assert not desktop.shots
 
@@ -288,14 +288,14 @@ def test_live_control_recheck_precedes_dispatch(desktop, monkeypatch):
     cu = desktop.cu
     cu.observe(window_id=9)
     monkeypatch.setattr(provider, "get_attrs", lambda *a: {"AXRole": "AXButton", "AXTitle": "已改变"})
-    with pytest.raises(ComputerUseError) as exc:
+    with pytest.raises(SayPilotError) as exc:
         cu.act("e0", "press")
     assert exc.value.code == ErrorCode.STALE_ELEMENT
     assert not cu.observe(window_id=9)["cached"]
 
 
 def test_agent_round_trips_with_and_without_combined_lookup(desktop, monkeypatch):
-    from computer_use.agent.loop import Agent
+    from say_pilot.agent.loop import Agent
 
     def act(**kwargs):
         assert not kwargs["allow_risky"]
@@ -304,7 +304,7 @@ def test_agent_round_trips_with_and_without_combined_lookup(desktop, monkeypatch
 
     def execute(steps):
         desktop.nodes[0].label = "保存"
-        cu = srv.ComputerUse()
+        cu = srv.SayPilot()
         monkeypatch.setattr(cu.dispatcher, "act", act)
         monkeypatch.setattr(cu, "quick", lambda text: {"matched": False})
         requests = []
@@ -350,13 +350,13 @@ def test_mcp_observation_returns_only_requested_content(desktop):
 
 
 def test_pure_text_agent_rejects_image_arguments(desktop, monkeypatch):
-    from computer_use.agent.llm import LLMConfig
-    from computer_use.agent.loop import Agent
+    from say_pilot.agent.llm import LLMConfig
+    from say_pilot.agent.loop import Agent
 
-    monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "0")
+    monkeypatch.setenv("SAY_PILOT_LLM_VISION", "0")
     cfg = LLMConfig.from_env()
     assert not cfg.vision
-    monkeypatch.setenv("COMPUTER_USE_LLM_VISION", "1")
+    monkeypatch.setenv("SAY_PILOT_LLM_VISION", "1")
     assert LLMConfig.from_env().vision
     agent = Agent(desktop.cu, SimpleNamespace(config=cfg))
     desktop.nodes *= 1000
@@ -367,8 +367,8 @@ def test_pure_text_agent_rejects_image_arguments(desktop, monkeypatch):
 
 
 def test_agent_png_only_follows_complete_tool_batch_once(desktop, monkeypatch):
-    from computer_use.agent.llm import LLMConfig
-    from computer_use.agent.loop import Agent
+    from say_pilot.agent.llm import LLMConfig
+    from say_pilot.agent.loop import Agent
 
     def call(name, args):
         return {"id": name, "type": "function",
@@ -410,5 +410,5 @@ def test_region_never_falls_back_to_full_capture(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.screens, "fit_rect", lambda _: (True, "", None))
     monkeypatch.setattr(capture, "_shoot_mac_cg", lambda *a, **kw: None)
     monkeypatch.setattr(capture, "_shoot", lambda *a: pytest.fail("不能截整窗"))
-    with pytest.raises(ComputerUseError, match="局部截图失败"):
+    with pytest.raises(SayPilotError, match="局部截图失败"):
         capture.capture_window(9, tmp_path, region=[0, 0, 300, 200])

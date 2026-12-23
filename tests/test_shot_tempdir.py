@@ -1,7 +1,7 @@
 """临时截图目录的生命周期。
 
 回归对象：``capture_window(out_dir=None)`` 每次都会 ``mkdtemp`` 一个
-``computer-use-*`` 目录，而清理逻辑过去只 ``unlink`` 图片、从不 ``rmdir``。
+``say-pilot-*`` 目录，而清理逻辑过去只 ``unlink`` 图片、从不 ``rmdir``。
 真机实测在 ``$TMPDIR`` 里堆了 69 个空目录（764K）——都不大，但只增不减。
 
 这里锁三件事：
@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from computer_use.types import ComputerUseError, ErrorCode, Rect, WindowInfo
-from computer_use.vision import capture, diff
+from say_pilot.types import SayPilotError, ErrorCode, Rect, WindowInfo
+from say_pilot.vision import capture, diff
 
 
 # --------------------------------------------------------------------------
@@ -78,7 +78,7 @@ def fake_tmp(monkeypatch, tmp_path):
 @pytest.fixture
 def patched_capture(monkeypatch):
     """截图的三个外部依赖：权限、窗口查询、screencapture 命令。"""
-    import computer_use.permissions as perm_mod
+    import say_pilot.permissions as perm_mod
 
     monkeypatch.setattr(perm_mod, "require_screen_recording", lambda: None)
     monkeypatch.setattr(
@@ -197,7 +197,7 @@ def test_capture_window_failure_leaves_no_empty_dir(fake_tmp, patched_capture):
     """screencapture 报错时，自建的目录过去会永久留在 $TMPDIR。"""
     _fake_screencapture(patched_capture, payload=None)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         capture.capture_window(7)
 
     assert ei.value.code == ErrorCode.INTERNAL
@@ -209,7 +209,7 @@ def test_capture_window_failure_keeps_caller_dir(fake_tmp, patched_capture, tmp_
     out = tmp_path / "shots"
     out.mkdir()
 
-    with pytest.raises(ComputerUseError):
+    with pytest.raises(SayPilotError):
         capture.capture_window(7, out_dir=out)
 
     assert out.exists()

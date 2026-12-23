@@ -21,12 +21,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use import dispatcher as disp  # noqa: E402
-from computer_use import windows as win_mod  # noqa: E402
-from computer_use.ax import actions as ax_actions  # noqa: E402
-from computer_use.dispatcher import Dispatcher  # noqa: E402
-from computer_use.resolver import Resolver  # noqa: E402
-from computer_use.types import (  # noqa: E402
+from say_pilot import dispatcher as disp  # noqa: E402
+from say_pilot import windows as win_mod  # noqa: E402
+from say_pilot.ax import actions as ax_actions  # noqa: E402
+from say_pilot.dispatcher import Dispatcher  # noqa: E402
+from say_pilot.resolver import Resolver  # noqa: E402
+from say_pilot.types import (  # noqa: E402
     ActionResult,
     Point,
     Rect,
@@ -187,12 +187,12 @@ class _CoordSpy:
 
 def test_dispatcher_does_not_degrade_on_uncertain(tmp_path, monkeypatch):
     """这是整条改造的核心断言：不确定 → 不能补一次点击。"""
-    monkeypatch.setenv("COMPUTER_USE_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("SAY_PILOT_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
     target = _ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", _fake_ax_uncertain)
     spy = _CoordSpy()
     # dispatcher 在 _coord 内部 `from .vision import coords`，所以必须替换模块属性。
-    from computer_use.vision import coords as coords_mod
+    from say_pilot.vision import coords as coords_mod
 
     monkeypatch.setattr(coords_mod, "execute", spy.execute)
 
@@ -207,11 +207,11 @@ def test_dispatcher_does_not_degrade_on_uncertain(tmp_path, monkeypatch):
 
 def test_dispatcher_still_degrades_on_clean_refusal(tmp_path, monkeypatch):
     """明确拒绝的降级链不能被上面那条改动带死。"""
-    monkeypatch.setenv("COMPUTER_USE_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("SAY_PILOT_AUDIT_FILE", str(tmp_path / "audit.jsonl"))
     target = _ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", _fake_ax_refused)
 
-    from computer_use.vision import coords as coords_mod
+    from say_pilot.vision import coords as coords_mod
 
     spy = _CoordSpy()
     monkeypatch.setattr(coords_mod, "execute", spy.execute)
@@ -226,7 +226,7 @@ def test_dispatcher_still_degrades_on_clean_refusal(tmp_path, monkeypatch):
 def test_audit_records_uncertain_flag(tmp_path, monkeypatch):
     """事后复盘「为什么提交了两次」时，ok=true 会掩盖那次超时。"""
     log = tmp_path / "audit.jsonl"
-    monkeypatch.setenv("COMPUTER_USE_AUDIT_FILE", str(log))
+    monkeypatch.setenv("SAY_PILOT_AUDIT_FILE", str(log))
     target = _ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", _fake_ax_uncertain)
 

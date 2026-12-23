@@ -9,13 +9,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use import dispatcher as disp  # noqa: E402
-from computer_use import windows as win_mod  # noqa: E402
-from computer_use.dispatcher import Dispatcher  # noqa: E402
-from computer_use.resolver import Resolver  # noqa: E402
-from computer_use.types import (  # noqa: E402
+from say_pilot import dispatcher as disp  # noqa: E402
+from say_pilot import windows as win_mod  # noqa: E402
+from say_pilot.dispatcher import Dispatcher  # noqa: E402
+from say_pilot.resolver import Resolver  # noqa: E402
+from say_pilot.types import (  # noqa: E402
     ActionResult,
-    ComputerUseError,
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -70,12 +70,12 @@ def front(monkeypatch):
 
 
 def test_ax_success_stays_on_ax_channel(monkeypatch, front):
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", FakeAx(True).execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     res = Dispatcher(r).act(42, 7, "e0", "press")
     assert res.channel == "ax" and not res.degraded
@@ -83,12 +83,12 @@ def test_ax_success_stays_on_ax_channel(monkeypatch, front):
 
 
 def test_ax_failure_degrades_to_coord_click(monkeypatch, front):
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", FakeAx(False).execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     res = Dispatcher(r).act(42, 7, "e0", "press")
     assert res.degraded is True
@@ -98,25 +98,25 @@ def test_ax_failure_degrades_to_coord_click(monkeypatch, front):
 
 
 def test_degrade_without_bounds_raises(monkeypatch, front):
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch, bounds=None)
     monkeypatch.setattr(ax_actions, "execute", FakeAx(False).execute)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "e0", "press")
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
 
 
 def test_risky_label_blocked_on_coord_path(monkeypatch, front):
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.BUTTON, "删除全部", Rect(200, 200, 40, 20), 0.9)])
     d = Dispatcher(r)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         d.act(42, 7, "v1", "click")
     assert ei.value.code == ErrorCode.RISKY_BLOCKED
 
@@ -127,12 +127,12 @@ def test_risky_label_blocked_on_coord_path(monkeypatch, front):
 def test_click_outside_window_rejected(monkeypatch, front):
     """点在窗口外必须拒绝，且不得注入任何事件。"""
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     r = Resolver()
     # 点在窗口右侧外（窗口 100..500，点 x=540）
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(520, 200, 40, 20), 0.9)])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "v1", "click")
     assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
     assert coord.points == []
@@ -147,21 +147,21 @@ def test_window_bound_is_checked_before_display(monkeypatch, front):
     把调用方引去查屏幕布局或挪窗口，而真正的解法是换 focus / type_text。
     窗口是比显示器更具体的容器，必须先判。
     """
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     def must_not_be_reached(p, ds=None):
         raise AssertionError("窗口范围都没过，不该再去查显示器")
 
     monkeypatch.setattr(screens, "display_at", must_not_be_reached)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     r = Resolver()
     # 文本区边界覆盖整个文档：中心点远在窗口（100..500 × 100..400）之外
     r.register_coord(
         42, 7, [("v1", Role.TEXT_AREA, "", Rect(100, 100, 400, 3000), 0.9)]
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "v1", "click")
     assert ei.value.code == ErrorCode.OUT_OF_BOUNDS
     assert "偏出窗口" in ei.value.message, f"应指向窗口而非屏幕，实际：{ei.value.message}"
@@ -172,13 +172,13 @@ def test_window_bound_is_checked_before_display(monkeypatch, front):
 def test_click_requires_front_window(monkeypatch):
     """quiet=false 时保持旧语义：非前台直接拒绝（NOT_FRONT_WINDOW）。"""
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
     monkeypatch.setattr(win_mod, "get_window", lambda wid: WIN)
     monkeypatch.setattr(win_mod, "is_front_window", lambda wid: False)
 
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(200, 200, 40, 20), 0.9)])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "v1", "click", quiet=False)
     assert ei.value.code == ErrorCode.NOT_FRONT_WINDOW
     assert coord.points == []
@@ -186,12 +186,12 @@ def test_click_requires_front_window(monkeypatch):
 
 def test_type_text_requires_front_window(monkeypatch):
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
     monkeypatch.setattr(win_mod, "is_front_window", lambda wid: False)
 
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.TEXT_FIELD, "输入框", Rect(200, 200, 40, 20), 0.9)])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "v1", "type_text", value="hi", quiet=False)
     assert ei.value.code == ErrorCode.NOT_FRONT_WINDOW
 
@@ -199,20 +199,20 @@ def test_type_text_requires_front_window(monkeypatch):
 def test_coord_path_rejects_semantic_action(monkeypatch, front):
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(200, 200, 40, 20), 0.9)])
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "v1", "set_value", value="x")
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
 
 
 def test_focus_degrades_to_activate_not_click(monkeypatch, front):
     """文本区边界覆盖整个文档，点中心必越界；focus 必须投影成 activate。"""
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     # 仿真实测：文本编辑的 TextArea y=-156 高 3666，窗口只有 418pt 高
     r = _resolver_with_ax_target(monkeypatch, bounds=Rect(177, -156, 646, 3666.5))
     monkeypatch.setattr(ax_actions, "execute", FakeAx(False).execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     res = Dispatcher(r).act(42, 7, "e0", "focus")
     assert res.ok and res.degraded is True
@@ -222,14 +222,14 @@ def test_focus_degrades_to_activate_not_click(monkeypatch, front):
 
 def test_set_value_degrade_is_rejected_with_actionable_hint(monkeypatch, front):
     """set_value 在坐标层没有等价物（粘贴 ≠ 赋值），必须明确报错而不是偷偷点一下。"""
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch)
     monkeypatch.setattr(ax_actions, "execute", FakeAx(False).execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "e0", "set_value", value="x")
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
     assert "type_text" in (ei.value.hint or "")
@@ -245,7 +245,7 @@ def test_ax_target_accepts_keyboard_actions(monkeypatch, front):
     """
     r = _resolver_with_ax_target(monkeypatch)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     res = Dispatcher(r).act(42, 7, "e0", "type_text", value="hi")
     assert res.ok and res.channel == "vision"
@@ -253,13 +253,13 @@ def test_ax_target_accepts_keyboard_actions(monkeypatch, front):
 
 
 def test_ax_target_key_press_bypasses_ax(monkeypatch, front):
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch)
     ax = FakeAx(True)  # 即便 AX 侧能"成功"，key_press 也不该走它
     monkeypatch.setattr(ax_actions, "execute", ax.execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     Dispatcher(r).act(42, 7, "e0", "key_press", value="cmd+s")
     assert ax.calls == []
@@ -268,7 +268,7 @@ def test_ax_target_key_press_bypasses_ax(monkeypatch, front):
 
 def test_injected_point_is_auditable(monkeypatch, front):
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
     r = Resolver()
     r.register_coord(42, 7, [("v1", Role.BUTTON, "OK", Rect(200, 200, 40, 20), 0.9)])
     res = Dispatcher(r).act(42, 7, "v1", "click")
@@ -283,7 +283,7 @@ def test_injected_point_is_auditable(monkeypatch, front):
 @pytest.fixture
 def screen(monkeypatch):
     """固定一块 3360×2100（逻辑 1680×1050）的主屏，脏掉真实显示器枚举。"""
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     class _D:
         display_id = 1
@@ -303,7 +303,7 @@ def test_ax_target_accepts_pointer_actions(monkeypatch, front, screen, action):
     """
     r = _resolver_with_ax_target(monkeypatch)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
     value = "300,300" if action == "drag" else ("down" if action == "scroll" else None)
 
     res = Dispatcher(r).act(42, 7, "e0", action, value=value, quiet=False)
@@ -317,9 +317,9 @@ def test_ax_target_pointer_action_without_bounds_raises(monkeypatch, front, scre
     """无边界就没坐标可注入，必须报错并指向可用的替代手段。"""
     r = _resolver_with_ax_target(monkeypatch, bounds=None)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Dispatcher(r).act(42, 7, "e0", "click", quiet=False)
     assert ei.value.code == ErrorCode.ACTION_UNSUPPORTED
     assert "边界" in ei.value.message
@@ -329,13 +329,13 @@ def test_ax_target_pointer_action_without_bounds_raises(monkeypatch, front, scre
 def test_ax_target_pointer_action_does_not_call_ax(monkeypatch, front, screen):
     """鼠标类动作不能在 AX 侧先试一次：``press`` 与 ``click`` 副作用不同，
     拿 AXPress 顶替 click 会改变行为（例如只高亮不弹出菜单）。"""
-    from computer_use.ax import actions as ax_actions
+    from say_pilot.ax import actions as ax_actions
 
     r = _resolver_with_ax_target(monkeypatch)
     ax = FakeAx(True)
     monkeypatch.setattr(ax_actions, "execute", ax.execute)
     coord = FakeCoord()
-    monkeypatch.setattr("computer_use.vision.coords.execute", coord.execute)
+    monkeypatch.setattr("say_pilot.vision.coords.execute", coord.execute)
 
     Dispatcher(r).act(42, 7, "e0", "click", quiet=False)
     assert ax.calls == []

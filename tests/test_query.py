@@ -12,8 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use import query as q  # noqa: E402
-from computer_use.types import Role, TreeNode  # noqa: E402
+from say_pilot import query as q  # noqa: E402
+from say_pilot.types import Role, TreeNode  # noqa: E402
 
 
 def _tree() -> TreeNode:
@@ -170,7 +170,7 @@ def test_matched_node_keeps_its_own_matching_children():
 
 def test_apply_query_preserves_full_node_count():
     """``node_count`` 是「这棵树多大」的唯一依据，不能被改成命中数。"""
-    from computer_use.mcp_server import _apply_query
+    from say_pilot.mcp_server import _apply_query
 
     base = {"channel": "ax", "node_count": 5, "roots": []}
     out = _apply_query(base, [_tree()], "保存")
@@ -182,7 +182,7 @@ def test_apply_query_preserves_full_node_count():
 
 
 def test_apply_query_annotates_zero_hits():
-    from computer_use.mcp_server import _apply_query
+    from say_pilot.mcp_server import _apply_query
 
     out = _apply_query({"node_count": 5}, [_tree()], "找不到")
     assert out["roots"] == []
@@ -191,9 +191,9 @@ def test_apply_query_annotates_zero_hits():
 
 def test_query_runs_on_vision_channel_is_reported_as_ignored():
     """视觉通道没有树，query 无法生效；静默忽略会让调用方以为筛过了。"""
-    from computer_use import mcp_server
+    from say_pilot import mcp_server
 
-    cu = mcp_server.ComputerUse.__new__(mcp_server.ComputerUse)
+    cu = mcp_server.SayPilot.__new__(mcp_server.SayPilot)
     out = cu._note_query_ignored({"channel": "vision"}, "保存")
     assert "query_ignored" in out
     assert cu._note_query_ignored({"channel": "vision"}, None) == {"channel": "vision"}
@@ -205,8 +205,8 @@ def test_cdp_query_filters_flat_list_without_reparenting(monkeypatch):
     扁平列表里没有 children，``returned`` 必须等于 ``matched``——
     如果这里出现 returned > matched，说明误用了树形逻辑把祖先算成了命中。
     """
-    from computer_use import mcp_server
-    from computer_use.vision import cdp
+    from say_pilot import mcp_server
+    from say_pilot.vision import cdp
 
     _patch_browser(monkeypatch)
     nodes = [
@@ -220,7 +220,7 @@ def test_cdp_query_filters_flat_list_without_reparenting(monkeypatch):
     monkeypatch.setattr(cdp, "snapshot_tree",
                         lambda p, tid=None, timeout=8.0: (nodes, {"target_id": "TAB"}))
 
-    out = mcp_server.ComputerUse().get_ui_tree(window_id=9, query="role=button")
+    out = mcp_server.SayPilot().get_ui_tree(window_id=9, query="role=button")
 
     assert out["channel"] == "cdp"
     assert out["node_count"] == 3, "全量节点数不受筛选影响"
@@ -230,8 +230,8 @@ def test_cdp_query_filters_flat_list_without_reparenting(monkeypatch):
 
 def test_cdp_query_zero_hits_returns_empty_roots(monkeypatch):
     """CDP 的 0 命中要与 AX 一致：空 roots，但 node_count 仍是全量。"""
-    from computer_use import mcp_server
-    from computer_use.vision import cdp
+    from say_pilot import mcp_server
+    from say_pilot.vision import cdp
 
     _patch_browser(monkeypatch)
     nodes = [TreeNode(element_id="", role=Role.TEXT, label="说明",
@@ -239,7 +239,7 @@ def test_cdp_query_zero_hits_returns_empty_roots(monkeypatch):
     monkeypatch.setattr(cdp, "snapshot_tree",
                         lambda p, tid=None, timeout=8.0: (nodes, {"target_id": "TAB"}))
 
-    out = mcp_server.ComputerUse().get_ui_tree(window_id=9, query="找不到")
+    out = mcp_server.SayPilot().get_ui_tree(window_id=9, query="找不到")
     assert out["roots"] == []
     assert out["node_count"] == 1
 
@@ -254,9 +254,9 @@ def _patch_browser(monkeypatch) -> None:
     这个窗口，再采树」。只假装端口开着，代码会去问真实回环，测试就退化成
     环境测试（本机没开调试端口时整体倒向 AX）。
     """
-    from computer_use import windows as win_mod
-    from computer_use.types import Rect, WindowInfo
-    from computer_use.vision import cdp
+    from say_pilot import windows as win_mod
+    from say_pilot.types import Rect, WindowInfo
+    from say_pilot.vision import cdp
 
     win = WindowInfo(window_id=9, pid=77, app="Google Chrome", title="t",
                      bounds=Rect(0, 0, 800, 600))

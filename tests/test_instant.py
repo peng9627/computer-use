@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use.instant import parse_command
+from say_pilot.instant import parse_command
 
 
 @pytest.mark.parametrize(

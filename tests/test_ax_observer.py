@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import ax as ax_pkg
-from computer_use.ax import observer as obs_mod
-from computer_use.ax import provider as prov_mod
-from computer_use.ax.observer import NOTIFICATIONS, Change, Observer, wait_change
-from computer_use.types import ComputerUseError, ErrorCode
+from say_pilot import ax as ax_pkg
+from say_pilot.ax import observer as obs_mod
+from say_pilot.ax import provider as prov_mod
+from say_pilot.ax.observer import NOTIFICATIONS, Change, Observer, wait_change
+from say_pilot.types import SayPilotError, ErrorCode
 
 
 class _FakeAS:
@@ -117,7 +117,7 @@ def test_create_failure_raises_internal(monkeypatch):
     fake_as = _FakeAS(create_err=-25204)
     monkeypatch.setattr(obs_mod, "_AS", lambda: fake_as)
     monkeypatch.setattr(obs_mod, "_wrap_callback", lambda fn: (fn, None))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         Observer(1234)
     assert ei.value.code is ErrorCode.INTERNAL
     assert "-25204" in ei.value.message
@@ -220,7 +220,7 @@ def test_drain_clears(fake_env):
 def test_run_without_observer_raises(fake_env):
     ob = Observer(999)
     ob.close()
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         ob.run(0.01)
     assert ei.value.code is ErrorCode.INTERNAL
 
@@ -233,7 +233,7 @@ def test_run_without_observer_raises(fake_env):
 def test_wait_change_raises_when_nothing_registered(fake_env):
     fake_as, _ = fake_env
     fake_as.add_returns = {n: -25205 for n in NOTIFICATIONS}
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         wait_change(999, element="win", timeout=0.01)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 

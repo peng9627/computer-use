@@ -12,11 +12,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use import mcp_server as srv  # noqa: E402
-from computer_use import vision as vision_capture  # noqa: E402
-from computer_use import windows as win_mod  # noqa: E402
-from computer_use.types import (  # noqa: E402
-    ComputerUseError,
+from say_pilot import mcp_server as srv  # noqa: E402
+from say_pilot import vision as vision_capture  # noqa: E402
+from say_pilot import windows as win_mod  # noqa: E402
+from say_pilot.types import (  # noqa: E402
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -24,8 +24,8 @@ from computer_use.types import (  # noqa: E402
     TreeSnapshot,
     WindowInfo,
 )
-from computer_use.vision import multimodal  # noqa: E402
-from computer_use.vision import capture as cap_mod  # noqa: E402
+from say_pilot.vision import multimodal  # noqa: E402
+from say_pilot.vision import capture as cap_mod  # noqa: E402
 
 WIN = WindowInfo(window_id=7, pid=42, app="T", title="t", bounds=Rect(100, 100, 400, 300))
 
@@ -42,7 +42,7 @@ def test_clamp_shrinks_partially_outside_rect():
 
 
 def test_clamp_rejects_fully_outside_rect():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         multimodal.clamp_rect_to_window(Rect(900, 900, 20, 20), WIN.bounds)
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
 
@@ -76,7 +76,7 @@ def test_resolve_box_zero_size_falls_back_to_point():
 
 
 def test_resolve_box_requires_xy():
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         multimodal.resolve_box(None, 250, 10, 10)
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -157,7 +157,7 @@ def server(monkeypatch):
     monkeypatch.setattr(vision_capture, "capture_window", lambda wid, d, **kw: fake_cap)
     monkeypatch.setattr(cap_mod, "verify_scale", lambda cap: (True, "ok"))
     monkeypatch.setattr(vision_capture, "verify_scale", lambda cap: (True, "ok"))
-    return srv.ComputerUse()
+    return srv.SayPilot()
 
 
 def test_register_points_keeps_good_ones_when_some_out_of_bounds(server):
@@ -192,7 +192,7 @@ def test_register_points_pixel_mode_converts(server):
 
 
 def test_register_points_empty_is_error(server):
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.register_points(7, [])
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -229,7 +229,7 @@ def test_get_ui_tree_force_vision_skips_ax(server, monkeypatch):
 
 def test_get_ui_tree_degrades_when_permission_denied(server, monkeypatch):
     def deny():
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "no ax")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "no ax")
 
     monkeypatch.setattr(srv.permissions, "require_accessibility", deny)
     out = server.get_ui_tree(window_id=7)
@@ -245,7 +245,7 @@ def test_get_ui_tree_degrades_when_ax_empty(server, monkeypatch):
     snap = TreeSnapshot(channel="ax", roots=[], node_count=0)
     _patch_ax(monkeypatch, snapshot=snap)
     monkeypatch.setattr(
-        "computer_use.ax.provider.is_empty_tree", lambda s: True
+        "say_pilot.ax.provider.is_empty_tree", lambda s: True
     )
     out = server.get_ui_tree(window_id=7)
     assert out["channel"] == "vision" and out["degraded_reason"] == "AX_EMPTY"
@@ -255,8 +255,8 @@ def test_get_ui_tree_degrades_too_sparse_and_keeps_ax_tree(server, monkeypatch):
     monkeypatch.setattr(srv.permissions, "require_accessibility", lambda: None)
     snap = TreeSnapshot(channel="ax", roots=[], node_count=1)
     _patch_ax(monkeypatch, snapshot=snap)
-    monkeypatch.setattr("computer_use.ax.provider.is_empty_tree", lambda s: False)
-    monkeypatch.setattr("computer_use.ax.provider.is_too_sparse", lambda s: True)
+    monkeypatch.setattr("say_pilot.ax.provider.is_empty_tree", lambda s: False)
+    monkeypatch.setattr("say_pilot.ax.provider.is_too_sparse", lambda s: True)
     out = server.get_ui_tree(window_id=7)
     assert out["channel"] == "vision" and out["degraded_reason"] == "AX_TOO_SPARSE"
     # 过瘦时把 AX 结果带回去，模型仍有窗口 bounds 可参照
@@ -265,14 +265,14 @@ def test_get_ui_tree_degrades_too_sparse_and_keeps_ax_tree(server, monkeypatch):
 
 def test_get_ui_tree_both_channels_down_reports_both(server, monkeypatch):
     def deny():
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "no ax")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "no ax")
 
     def no_capture(*a, **kw):
-        raise ComputerUseError(ErrorCode.PERMISSION_DENIED, "no screen recording")
+        raise SayPilotError(ErrorCode.PERMISSION_DENIED, "no screen recording")
 
     monkeypatch.setattr(srv.permissions, "require_accessibility", deny)
     monkeypatch.setattr(cap_mod, "capture_window", no_capture)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.get_ui_tree(window_id=7)
     assert "AX 与视觉通道都不可用" in ei.value.message
     assert "视觉侧" in (ei.value.hint or "")
@@ -292,7 +292,7 @@ def test_vision_tree_carries_image_path_for_transport(server):
 
 def test_vision_tree_reports_screen_context(server, monkeypatch):
     """视觉通道需要告诉调用方这块窗口在哪块屏、scale 多少。"""
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     monkeypatch.setattr(screens, "list_displays", lambda: [
         screens.Display(display_id=1, bounds=Rect(0, 0, 1680, 1050),
@@ -306,10 +306,10 @@ def test_vision_tree_reports_screen_context(server, monkeypatch):
 
 
 def test_vision_tree_survives_display_enumeration_failure(server, monkeypatch):
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     def boom(rect, ds=None):
-        raise ComputerUseError(ErrorCode.INTERNAL, "no display info")
+        raise SayPilotError(ErrorCode.INTERNAL, "no display info")
 
     monkeypatch.setattr(screens, "describe_rect", boom)
     out = server.get_ui_tree(window_id=7, force_vision=True)
@@ -336,7 +336,7 @@ def _partial_cap(monkeypatch):
 def test_vision_tree_refuses_to_hand_out_a_distorted_image(server, monkeypatch):
     """只把 ``ok=false`` 附在返回值里等于没报：模型不会读那个字段，它只看图。"""
     _bad, dropped = _partial_cap(monkeypatch)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.get_ui_tree(window_id=7, force_vision=True)
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
     assert "不返回坐标图" in ei.value.message
@@ -346,7 +346,7 @@ def test_vision_tree_refuses_to_hand_out_a_distorted_image(server, monkeypatch):
 
 def test_screenshot_refuses_distorted_image(server, monkeypatch):
     _bad, dropped = _partial_cap(monkeypatch)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.screenshot(7)
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
     assert dropped == [Path("placeholder.png")]
@@ -355,7 +355,7 @@ def test_screenshot_refuses_distorted_image(server, monkeypatch):
 def test_register_points_pixel_mode_refuses_distorted_scale(server, monkeypatch):
     """这是唯一会把错 scale 直接变成错点击的入口。"""
     _bad, _dropped = _partial_cap(monkeypatch)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         server.register_points(7, [{"x": 200, "y": 100}], pixel=True)
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
     assert "拒绝按像素换算" in ei.value.message

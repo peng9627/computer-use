@@ -10,9 +10,9 @@ import json
 
 import pytest
 
-from computer_use import audit
-from computer_use import dispatcher as disp_mod
-from computer_use.types import ActionResult, ComputerUseError, ErrorCode, Rect, Role, Target, WindowInfo
+from say_pilot import audit
+from say_pilot import dispatcher as disp_mod
+from say_pilot.types import ActionResult, SayPilotError, ErrorCode, Rect, Role, Target, WindowInfo
 
 WIN = WindowInfo(7, 42, "App", "t", Rect(0, 0, 800, 600))
 
@@ -32,9 +32,9 @@ def _coord_target(label="OK", bounds=Rect(100, 100, 80, 40)) -> Target:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    import computer_use.screens as screens
-    import computer_use.vision.coords as coords
-    import computer_use.vision.diff as diff
+    import say_pilot.screens as screens
+    import say_pilot.vision.coords as coords
+    import say_pilot.vision.diff as diff
 
     audit_file = tmp_path / "audit.jsonl"
     monkeypatch.setenv(audit.ENV_PATH, str(audit_file))
@@ -87,7 +87,7 @@ def test_successful_action_writes_attempt_and_done(env):
 def test_blocked_action_is_recorded_before_raise(env):
     """被安全闸门拦下的动作才是最需要追溯的，绝不能只在成功路径留痕。"""
     target = _coord_target("Delete all")
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(target)
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     rows = _rows(env["audit"])
@@ -132,7 +132,7 @@ def test_drag_passes_endpoint_to_executor(env):
 
 def test_drag_rejects_endpoint_outside_window(env):
     """只校验起点时，拖到窗口外会静默丢失后半段轨迹，且不报错。"""
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target(), action="drag", value="9999,9999")
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
     assert "拖拽终点" in ei.value.message
@@ -140,22 +140,22 @@ def test_drag_rejects_endpoint_outside_window(env):
 
 
 def test_drag_rejects_missing_endpoint(env):
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target(), action="drag", value=None)
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
 
 
 def test_drag_rejects_endpoint_in_screen_gap(env, monkeypatch):
     """副屏斜挂时屏幕之间有空隙：终点落进去必须报错而不是被事件系统吞掉。"""
-    import computer_use.screens as screens
+    import say_pilot.screens as screens
 
     def strict(p, ds=None):
         if p.x > 700:
-            raise ComputerUseError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内")
+            raise SayPilotError(ErrorCode.OUT_OF_BOUNDS, "不在任何显示器范围内")
         return _Display()
 
     monkeypatch.setattr(screens, "display_at", strict)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_coord_target(), action="drag", value="750,300")
     assert ei.value.code is ErrorCode.OUT_OF_BOUNDS
     assert "显示器" in ei.value.message

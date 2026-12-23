@@ -1,10 +1,10 @@
 {
-  "name": "computer-use-mcp",
-  "displayName": "Computer Use MCP",
+  "name": "say-pilot",
+  "displayName": "Say Pilot",
   "version": "0.1.0",
   "description": "操作 macOS / Windows 桌面的 MCP Server + 技能：本地快命令、批量动作、语音输入，模型层支持任意 OpenAI 兼容 API。",
   "author": {
-    "name": "computer-use"
+    "name": "say-pilot"
   },
   "license": "MIT",
   "keywords": ["desktop", "automation", "mcp", "voice", "macos", "windows"]

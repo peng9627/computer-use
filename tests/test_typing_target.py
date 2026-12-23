@@ -13,19 +13,19 @@ from __future__ import annotations
 
 import pytest
 
-from computer_use import dispatcher as disp_mod
-from computer_use import platform as plat_mod
-from computer_use.dispatcher import Dispatcher
-from computer_use.types import (
-    ComputerUseError,
+from say_pilot import dispatcher as disp_mod
+from say_pilot import platform as plat_mod
+from say_pilot.dispatcher import Dispatcher
+from say_pilot.types import (
+    SayPilotError,
     ErrorCode,
     Rect,
     Role,
     Target,
     WindowInfo,
 )
-from computer_use.uia import win as uia_win
-from computer_use.vision import coords
+from say_pilot.uia import win as uia_win
+from say_pilot.vision import coords
 
 WIN = WindowInfo(window_id=4321, pid=88, app="notepad", title="t", bounds=Rect(0, 0, 800, 600))
 
@@ -77,7 +77,7 @@ def test_focus_on_target_element_is_allowed(on_windows):
 def test_focus_on_another_element_is_blocked(on_windows):
     """调用方以为在写 A、实际焦点在 B：盲打会把明文送进另一个输入框。"""
     _patch_focus(on_windows, _focus(automation_id="txtEmail", name="邮箱"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, "txtName")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert "txtEmail" in ei.value.message and "txtName" in ei.value.message
@@ -87,7 +87,7 @@ def test_focus_on_another_element_is_blocked(on_windows):
 
 def test_focus_outside_window_is_blocked(on_windows):
     _patch_focus(on_windows, _focus(in_window=False, automation_id="SearchBox"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, "SearchBox")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert "其他应用" in ei.value.message
@@ -100,7 +100,7 @@ def test_focus_on_non_editable_control_is_blocked(on_windows):
         _focus(automation_id="btnOk", name="确定", is_edit=False,
                control_type="ControlType.Button"),
     )
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, "btnOk")
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "Button" in ei.value.message
@@ -108,7 +108,7 @@ def test_focus_on_non_editable_control_is_blocked(on_windows):
 
 def test_readonly_focus_is_blocked(on_windows):
     _patch_focus(on_windows, _focus(is_readonly=True))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, "txtName")
     assert ei.value.code is ErrorCode.ACTION_UNSUPPORTED
     assert "只读" in ei.value.message
@@ -132,7 +132,7 @@ def test_no_focus_info_with_single_editable_control_is_allowed(on_windows):
 def test_no_focus_info_with_multiple_editable_controls_is_unresolvable(on_windows):
     _patch_focus(on_windows, _focus(has_focus=False, automation_id="", name="",
                                    editable_count=2))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321)
     assert ei.value.code is ErrorCode.UNRESOLVABLE
 
@@ -146,7 +146,7 @@ def test_name_is_used_when_automation_id_is_absent(on_windows):
     _patch_focus(on_windows, _focus(automation_id="", name="姓名"))
     assert "姓名" in uia_win.assert_typing_target(4321, None, "姓名")
 
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, None, "邮箱")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
 
@@ -154,7 +154,7 @@ def test_name_is_used_when_automation_id_is_absent(on_windows):
 def test_focus_without_identity_does_not_pass_identified_target(on_windows):
     """目标带标识、焦点控件连标识都没有：不可能是同一个控件，不能放行。"""
     _patch_focus(on_windows, _focus(automation_id="", name=""))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321, "txtName")
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
 
@@ -165,7 +165,7 @@ def test_visual_target_only_checks_window_and_editability(on_windows):
     assert uia_win.assert_typing_target(4321)  # 不比对具体控件
 
     _patch_focus(on_windows, _focus(in_window=False))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         uia_win.assert_typing_target(4321)
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
 
@@ -197,7 +197,7 @@ def env(on_windows):
 
     def fake_coord(target, action, value, point, **kw):
         calls.append((action, value, point))
-        from computer_use.types import ActionResult
+        from say_pilot.types import ActionResult
 
         return ActionResult(ok=True, element_id=target.element_id,
                             action=action, channel="vision")
@@ -214,7 +214,7 @@ def _dispatch(target, action="type_text", value="张三", window_id=4321):
 
 def test_type_text_blocked_before_injection_when_focus_elsewhere(env, on_windows):
     _patch_focus(on_windows, _focus(automation_id="txtEmail", name="邮箱"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_uia_target())
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert env == [], "被拒的动作绝不能已经注入出去"
@@ -230,7 +230,7 @@ def test_type_text_proceeds_when_focus_matches(env, on_windows):
 def test_type_text_passes_name_for_controls_without_automation_id(env, on_windows):
     """落点校验必须跟着 UIA 的定位顺序走，否则无 AutomationId 的控件等于不校验。"""
     _patch_focus(on_windows, _focus(automation_id="", name="邮箱"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_uia_target(automation_id="", name="姓名"))
     assert ei.value.code is ErrorCode.RISKY_BLOCKED
     assert env == []
@@ -239,7 +239,7 @@ def test_type_text_passes_name_for_controls_without_automation_id(env, on_window
 def test_type_text_requires_uia_channel(env, on_windows):
     """校验不了就等于不知道会写到哪里，而写入是单向的：宁可拒绝。"""
     on_windows.setattr(plat_mod, "can_uia", lambda: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_uia_target())
     assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
     assert "set_value" in (ei.value.hint or "")
@@ -256,7 +256,7 @@ def test_key_press_is_not_affected(env, on_windows):
 def test_no_window_id_skips_the_check(env, on_windows):
     """没有 window_id 时前面已有 NOT_QUIET_CAPABLE 兜底，这里不必重复报错。"""
     on_windows.setattr(uia_win, "focus_state", lambda *a, **kw: pytest.fail("不该查焦点"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         _dispatch(_uia_target(), window_id=None)
     assert ei.value.code is ErrorCode.NOT_QUIET_CAPABLE
     assert env == []

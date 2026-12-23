@@ -13,8 +13,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from computer_use.ax.provider import ROLE_MAP, _Builder, _find_ax_window  # noqa: E402
-from computer_use.types import Rect, Role, TreeNode, WindowInfo  # noqa: E402
+from say_pilot.ax.provider import ROLE_MAP, _Builder, _find_ax_window  # noqa: E402
+from say_pilot.types import Rect, Role, TreeNode, WindowInfo  # noqa: E402
 
 
 def _full(role: Role, real: str, label: str = "", value=None, children=(), bounds=None,
@@ -115,7 +115,7 @@ def test_ids_are_allocated_dense_and_align_with_elements():
 
 
 def test_max_nodes_truncates():
-    from computer_use.ax import provider
+    from say_pilot.ax import provider
 
     b = _Builder()
     kids = [_full(Role.BUTTON, "AXButton", label=f"b{i}") for i in range(provider.MAX_NODES + 50)]
@@ -181,7 +181,7 @@ class _FakeEl:
 
 
 def _build_full_offline(monkeypatch, el):
-    from computer_use.ax import provider
+    from say_pilot.ax import provider
 
     monkeypatch.setattr(provider, "get_attr", lambda e, attr: e.attrs.get(attr))
     # 离线替身不是真的 AXUIElement，批量读必然不可用；显式关掉它，
@@ -256,7 +256,7 @@ class _FakeApp:
 
 
 def test_find_ax_window_matches_by_geometry_and_rejects_moved(monkeypatch):
-    from computer_use.ax import provider
+    from say_pilot.ax import provider
 
     target = _FakeApp("target", Rect(100, 100, 400, 300))
     other = _FakeApp("other", Rect(600, 600, 400, 300))
@@ -300,7 +300,7 @@ def test_live_ax_self_process_is_readable():
     AXUIElementCreateApplication 总是返回对象；属性读取在无权限时不抛异常，
     这正是 get_attr 契约要保证的行为。
     """
-    from computer_use.ax import provider
+    from say_pilot.ax import provider
 
     el = provider.app_element(os.getpid())
     assert el is not None

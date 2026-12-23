@@ -34,7 +34,7 @@ import traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from computer_use import platform as plat  # noqa: E402
+from say_pilot import platform as plat  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -56,7 +56,7 @@ def preflight() -> None:
     if not plat.WINDOWS:
         print(f"这不是 Windows（platform.WINDOWS={plat.WINDOWS}），脚本无事可做。")
         raise SystemExit(2)
-    from computer_use.uia import win as uia_win
+    from say_pilot.uia import win as uia_win
 
     ps = uia_win._powershell()
     print(f"PowerShell 5.1: {ps}")
@@ -76,7 +76,7 @@ def start_notepad() -> int:
 
 
 def find_window(pid: int):
-    from computer_use import windows as win_mod
+    from say_pilot import windows as win_mod
 
     for w in win_mod.list_windows():
         if w.pid == pid:
@@ -91,7 +91,7 @@ def find_window_by_hwnd(hwnd: int):
     目标窗口恰好开在代理自己的隔离桌面上时（本沙箱就是这样），它一条都看不到，
     ``--pid`` 就传不进去。直接给句柄是唯一能碰到那种窗口的入口。
     """
-    from computer_use import windows as win_mod
+    from say_pilot import windows as win_mod
 
     describe = getattr(win_mod, "_describe", None)
     w = describe(hwnd, True) if describe is not None else None
@@ -127,11 +127,11 @@ def main() -> int:
     args = ap.parse_args()
 
     preflight()
-    from computer_use.ax import actions as ax_actions  # noqa: F401  仅确认导入不炸
-    from computer_use.dispatcher import Dispatcher
-    from computer_use.resolver import Resolver, refresh_uia
-    from computer_use.types import ComputerUseError, Role
-    from computer_use.uia import win as uia_win
+    from say_pilot.ax import actions as ax_actions  # noqa: F401  仅确认导入不炸
+    from say_pilot.dispatcher import Dispatcher
+    from say_pilot.resolver import Resolver, refresh_uia
+    from say_pilot.types import SayPilotError, Role
+    from say_pilot.uia import win as uia_win
 
     pid = args.pid
     spawned = False
@@ -170,11 +170,11 @@ def main() -> int:
 
     def invalid_handle():
         """句柄从没对应过窗口：必须报 WINDOW_NOT_FOUND。"""
-        from computer_use.types import ErrorCode
+        from say_pilot.types import ErrorCode
 
         try:
             uia_win.snapshot(0x0FFFFFFF)
-        except ComputerUseError as e:
+        except SayPilotError as e:
             if e.code is not ErrorCode.WINDOW_NOT_FOUND:
                 raise AssertionError(f"期望 WINDOW_NOT_FOUND，得到 {e.code}: {e.message}")
             return str(e.message)
@@ -188,14 +188,14 @@ def main() -> int:
         最坑的失败是静默成功——FromHandle 在当前桌面上照样能拿到树，于是
         「CU_UIA_DESKTOP 写错了」变成「一切正常」，调用方以为配置生效了。
         """
-        from computer_use.types import ErrorCode
+        from say_pilot.types import ErrorCode
 
         old = os.environ.get("CU_UIA_DESKTOP")
         os.environ["CU_UIA_DESKTOP"] = "NoSuchDesktopForSelftest"
         try:
             try:
                 uia_win.snapshot(probe)
-            except ComputerUseError as e:
+            except SayPilotError as e:
                 if e.code is not ErrorCode.PLATFORM_UNSUPPORTED:
                     raise AssertionError(
                         f"期望 PLATFORM_UNSUPPORTED，得到 {e.code}: {e.message}"
@@ -274,7 +274,7 @@ def main() -> int:
                 # GetForegroundWindow 恒为 0，窗口永远不是前台，此时正确行为是
                 # 明确拒绝（NOT_FRONT_WINDOW），而不是盲写。两种结果都算通过，
                 # 但拒绝理由必须对得上——报成 INTERNAL 就是把环境限制误报成缺陷。
-                from computer_use.types import ErrorCode
+                from say_pilot.types import ErrorCode
 
                 # 这条路径活下来，错误码只能是「要求前台 / 安静模式不切台」这一族：
                 # 两者表达的是同一件事（事件只能投给前台应用），具体哪个取决于
@@ -282,7 +282,7 @@ def main() -> int:
                 acceptable = (ErrorCode.NOT_FRONT_WINDOW, ErrorCode.NOT_QUIET_CAPABLE)
                 try:
                     d.act(win.pid, win.window_id, eid, "type_text", "-typed")
-                except ComputerUseError as e:
+                except SayPilotError as e:
                     if e.code not in acceptable:
                         raise AssertionError(
                             f"预期 {[str(c) for c in acceptable]}（本桌面拿不到前台），"
@@ -301,7 +301,7 @@ def main() -> int:
                 """type_text 的拒绝路径：把焦点挪到别的控件，必须被拦下。"""
                 try:
                     d.act(win.pid, win.window_id, "does-not-exist", "type_text", "x")
-                except ComputerUseError:
+                except SayPilotError:
                     return "非目标句柄被拒（预期）"
                 raise AssertionError("对不存在的元素发 type_text 却没报错")
 

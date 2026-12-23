@@ -23,17 +23,17 @@ install_skill = _load_installer()
 
 
 def test_skill_frontmatter_matches_agent_skills_spec():
-    skill_dir = REPO_ROOT / "skills" / "computer-use-mcp"
+    skill_dir = REPO_ROOT / "skills" / "say-pilot"
     text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
     assert text.startswith("---\n")
     front = text.split("---", 2)[1]
-    assert "name: computer-use-mcp" in front
+    assert "name: say-pilot" in front
     assert "description:" in front and "license: MIT" in front
     assert "references/tools.md" in text and "references/setup.md" in text
     for rel in ("references/tools.md", "references/setup.md"):
         assert (skill_dir / rel).is_file(), rel
     # Agent Skills 规范：description <= 1024 字符、name <= 64 字符
-    assert len("computer-use-mcp") <= 64
+    assert len("say-pilot") <= 64
 
 
 def test_default_targets_detects_existing_agents(tmp_path):
@@ -50,7 +50,7 @@ def test_default_targets_falls_back_to_agents_dir(tmp_path):
 def test_install_copies_the_whole_skill_tree(tmp_path):
     results = install_skill.install_skill([tmp_path / "skills"])
     assert results[0]["ok"] is True
-    dest = tmp_path / "skills" / "computer-use-mcp"
+    dest = tmp_path / "skills" / "say-pilot"
     assert (dest / "SKILL.md").is_file()
     assert (dest / "references" / "tools.md").is_file()
     assert "references" in results[0]["files"]
@@ -70,9 +70,9 @@ def test_cli_installs_and_prints_mcp(tmp_path, capsys):
     code = install_skill.main(["--dir", str(target), "--print-mcp"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert (target / "computer-use-mcp" / "SKILL.md").is_file()
-    snippet = out["mcp"]["json"]["mcpServers"]["computer-use-mcp"]
-    assert snippet == {"command": "computer-use", "args": []}
+    assert (target / "say-pilot" / "SKILL.md").is_file()
+    snippet = out["mcp"]["json"]["mcpServers"]["say-pilot"]
+    assert snippet == {"command": "say-pilot", "args": []}
     assert "mcp add" in out["mcp"]["claude_code"]
 
 
@@ -80,14 +80,14 @@ def test_plugin_and_marketplace_manifests_are_valid():
     plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     market = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
-    assert plugin["name"] == "computer-use-mcp"
+    assert plugin["name"] == "say-pilot"
     assert plugin["version"] and plugin["description"] and plugin["license"]
     assert market["name"] and market["owner"]["name"]
     entry = market["plugins"][0]
     assert entry["name"] == plugin["name"]
     assert entry["source"] == "./"
-    assert (REPO_ROOT / "skills" / "computer-use-mcp" / "SKILL.md").is_file()
-    assert mcp["mcpServers"]["computer-use-mcp"] == {"command": "computer-use", "args": []}
+    assert (REPO_ROOT / "skills" / "say-pilot" / "SKILL.md").is_file()
+    assert mcp["mcpServers"]["say-pilot"] == {"command": "say-pilot", "args": []}
 
 
 def test_codex_plugin_and_marketplace_manifests_are_valid():
@@ -97,14 +97,14 @@ def test_codex_plugin_and_marketplace_manifests_are_valid():
     market = json.loads(
         (REPO_ROOT / ".agents" / "plugins" / "marketplace.json").read_text(encoding="utf-8")
     )
-    assert plugin["name"] == "computer-use-mcp"
+    assert plugin["name"] == "say-pilot"
     assert plugin["version"] and plugin["description"] and plugin["license"]
     assert plugin["skills"] == "./skills/"
     assert plugin["mcpServers"] == "./.mcp.json"
-    assert (REPO_ROOT / "skills" / "computer-use-mcp" / "SKILL.md").is_file()
+    assert (REPO_ROOT / "skills" / "say-pilot" / "SKILL.md").is_file()
     mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
-    assert mcp["mcpServers"]["computer-use-mcp"] == {"command": "computer-use", "args": []}
+    assert mcp["mcpServers"]["say-pilot"] == {"command": "say-pilot", "args": []}
     entry = market["plugins"][0]
-    assert market["name"] == "computer-use-mcp"
+    assert market["name"] == "say-pilot"
     assert entry["name"] == plugin["name"]
     assert entry["source"] == {"source": "local", "path": "./"}

@@ -15,12 +15,12 @@ from pathlib import Path
 
 import pytest
 
-from computer_use import mcp_server as srv
-from computer_use import permissions as perm_mod
-from computer_use import platform as plat_mod
-from computer_use import windows as win_mod
-from computer_use.types import (
-    ComputerUseError,
+from say_pilot import mcp_server as srv
+from say_pilot import permissions as perm_mod
+from say_pilot import platform as plat_mod
+from say_pilot import windows as win_mod
+from say_pilot.types import (
+    SayPilotError,
     ErrorCode,
     Point,
     Rect,
@@ -28,7 +28,7 @@ from computer_use.types import (
     TreeNode,
     WindowInfo,
 )
-from computer_use.vision import capture, cdp, coords
+from say_pilot.vision import capture, cdp, coords
 
 WIN = WindowInfo(window_id=4321, pid=88, app="chrome", title="t", bounds=Rect(0, 0, 800, 600))
 
@@ -71,7 +71,7 @@ def test_windows_has_no_accessibility_tree():
 def test_require_accessibility_fails_with_platform_code(on_windows):
     monkeypatch = on_windows
     monkeypatch.setattr(plat_mod, "can_accessibility", lambda: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         plat_mod.require_accessibility()
     # 必须是「平台不支持」而不是「权限被拒」：后者会让调用方去改系统设置，
     # 而 Windows 上那里根本没有这个开关。
@@ -82,7 +82,7 @@ def test_require_accessibility_fails_with_platform_code(on_windows):
 def test_require_observer_points_to_polling(on_windows):
     monkeypatch = on_windows
     monkeypatch.setattr(plat_mod, "can_observer", lambda: False)
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         plat_mod.require_observer()
     assert ei.value.code is ErrorCode.PLATFORM_UNSUPPORTED
     assert "get_ui_tree" in (ei.value.hint or "")
@@ -131,7 +131,7 @@ def test_capture_dispatches_to_printwindow(on_windows, tmp_path):
     monkeypatch = on_windows
     monkeypatch.setattr(plat_mod, "require_screenshot", lambda: None)
     monkeypatch.setattr(plat_mod, "can_screenshot", lambda: True)
-    import computer_use.permissions as perm_mod
+    import say_pilot.permissions as perm_mod
 
     monkeypatch.setattr(perm_mod, "require_screen_recording", lambda: None)
     monkeypatch.setattr(capture, "get_window", lambda wid: WIN)
@@ -205,7 +205,7 @@ def test_shoot_win_bitmap_size_equals_window_rect(on_windows, tmp_path, monkeypa
     local = tmp_path / "crop.png"
     capture._shoot_win(1234, "png", local, crop=(rect, Rect(130, 84, 12, 8)))
     assert capture._image_size(local) == (12, 8)
-    with pytest.raises(ComputerUseError, match="已移动"):
+    with pytest.raises(SayPilotError, match="已移动"):
         capture._shoot_win(1234, "png", local, crop=(WIN.bounds, Rect(0, 0, 12, 8)))
 
     # 与 capture_window 同一条构造路径：scale 由输出宽反推
@@ -224,7 +224,7 @@ def test_activate_without_click_is_rejected(on_windows):
     monkeypatch = on_windows
     monkeypatch.setattr(coords, "_ensure_input_desktop", lambda: None, raising=False)
     target = type("T", (), {"native": None, "window": WIN, "element_id": "v0"})()
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         coords.activate_native(target, allow_click=False)
     assert ei.value.code is ErrorCode.NOT_QUIET_CAPABLE
 
@@ -319,7 +319,7 @@ def test_absolute_move_maps_negative_origin_second_display(on_windows, monkeypat
 def test_windows_rejects_non_png_before_capture(on_windows, fmt):
     monkeypatch = on_windows
     monkeypatch.setattr(capture, "_shoot_win", lambda *a: pytest.fail("不该走到截图"))
-    with pytest.raises(ComputerUseError) as ei:
+    with pytest.raises(SayPilotError) as ei:
         capture.normalize_format(fmt)
     assert ei.value.code is ErrorCode.UNRESOLVABLE
     assert "png" in (ei.value.hint or "")
@@ -397,7 +397,7 @@ def test_windows_reaches_cdp_before_visual_fallback(on_windows, monkeypatch):
         lambda *a, **kw: pytest.fail("CDP 可用时不该先截图"),
     )
 
-    out = srv.ComputerUse().get_ui_tree(window_id=9)
+    out = srv.SayPilot().get_ui_tree(window_id=9)
     assert out["channel"] == "cdp"
     assert out["roots"][0]["id"] == "c0"
 

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 pytest.importorskip("mcp.server.mcpserver")
 
-from computer_use.mcp_server import build_server  # noqa: E402
+from say_pilot.mcp_server import build_server  # noqa: E402
 
 #: 只读观察类：不会改变界面，重复调用无副作用。
 _READ_ONLY = ("permissions", "list_windows", "get_ui_tree")

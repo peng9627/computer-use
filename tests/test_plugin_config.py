@@ -7,63 +7,63 @@ from types import SimpleNamespace
 
 import pytest
 
-from computer_use import plugin_config
-from computer_use.plugin_config import ConfigError, config_path, load_config
-from computer_use.voice import __main__ as voice_cli
-from computer_use.voice import tts as tts_mod
-from computer_use.voice.stt import DEFAULT_BASE_URL, SttConfig
-from computer_use.voice.tts import TtsConfig
+from say_pilot import plugin_config
+from say_pilot.plugin_config import ConfigError, config_path, load_config
+from say_pilot.voice import __main__ as voice_cli
+from say_pilot.voice import tts as tts_mod
+from say_pilot.voice.stt import DEFAULT_BASE_URL, SttConfig
+from say_pilot.voice.tts import TtsConfig
 
 
 _SETTING_KEYS = (
-    "COMPUTER_USE_STT_PROVIDER",
-    "COMPUTER_USE_STT_BASE_URL",
-    "COMPUTER_USE_STT_API_KEY",
-    "COMPUTER_USE_STT_MODEL",
-    "COMPUTER_USE_STT_LANGUAGE",
-    "COMPUTER_USE_TTS_PROVIDER",
-    "COMPUTER_USE_TTS_VOICE",
-    "COMPUTER_USE_TTS_API_VOICE",
-    "COMPUTER_USE_TTS_BASE_URL",
-    "COMPUTER_USE_TTS_API_KEY",
-    "COMPUTER_USE_TTS_MODEL",
+    "SAY_PILOT_STT_PROVIDER",
+    "SAY_PILOT_STT_BASE_URL",
+    "SAY_PILOT_STT_API_KEY",
+    "SAY_PILOT_STT_MODEL",
+    "SAY_PILOT_STT_LANGUAGE",
+    "SAY_PILOT_TTS_PROVIDER",
+    "SAY_PILOT_TTS_VOICE",
+    "SAY_PILOT_TTS_API_VOICE",
+    "SAY_PILOT_TTS_BASE_URL",
+    "SAY_PILOT_TTS_API_KEY",
+    "SAY_PILOT_TTS_MODEL",
 )
 
 
 @pytest.fixture(autouse=True)
 def _clean_config_env(monkeypatch):
-    for name in (*_SETTING_KEYS, "COMPUTER_USE_CONFIG", "XDG_CONFIG_HOME", "APPDATA"):
+    for name in (*_SETTING_KEYS, "SAY_PILOT_CONFIG", "XDG_CONFIG_HOME", "APPDATA"):
         monkeypatch.delenv(name, raising=False)
 
 
 def test_config_path_uses_user_directory_on_macos_and_windows(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(plugin_config.sys, "platform", "darwin")
-    expected_mac = tmp_path / ".config" / "computer-use" / "computer-use-mcp.conf"
+    expected_mac = tmp_path / ".config" / "say-pilot" / "say-pilot.conf"
     assert config_path() == expected_mac
 
     appdata = tmp_path / "Roaming"
     monkeypatch.setenv("APPDATA", str(appdata))
     monkeypatch.setattr(plugin_config.sys, "platform", "win32")
-    assert config_path() == appdata / "computer-use" / "computer-use-mcp.conf"
+    assert config_path() == appdata / "say-pilot" / "say-pilot.conf"
 
     custom = tmp_path / "custom" / "voice.conf"
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(custom))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(custom))
     assert config_path() == custom
 
 
 def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
+    path = tmp_path / "say-pilot.conf"
     path.write_text(
-        'COMPUTER_USE_STT_PROVIDER = "macos_native"\n'
-        'COMPUTER_USE_STT_BASE_URL = "https://stt.example.test/v1"\n'
-        'COMPUTER_USE_STT_API_KEY = "file-test-key"\n'
-        'COMPUTER_USE_STT_MODEL = "whisper-from-file"\n'
-        'COMPUTER_USE_STT_LANGUAGE = "zh"\n'
-        'COMPUTER_USE_TTS_VOICE = "Tingting"\n',
+        'SAY_PILOT_STT_PROVIDER = "macos_native"\n'
+        'SAY_PILOT_STT_BASE_URL = "https://stt.example.test/v1"\n'
+        'SAY_PILOT_STT_API_KEY = "file-test-key"\n'
+        'SAY_PILOT_STT_MODEL = "whisper-from-file"\n'
+        'SAY_PILOT_STT_LANGUAGE = "zh"\n'
+        'SAY_PILOT_TTS_VOICE = "Tingting"\n',
         encoding="utf-8",
     )
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     cfg = SttConfig.from_env()
     assert cfg.provider == "macos_native"
@@ -73,12 +73,12 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
     assert cfg.language == "zh"
     assert TtsConfig.from_env().voice == "Tingting"
 
-    monkeypatch.setenv("COMPUTER_USE_STT_MODEL", "whisper-from-env")
+    monkeypatch.setenv("SAY_PILOT_STT_MODEL", "whisper-from-env")
     assert SttConfig.from_env().model == "whisper-from-env"
     assert SttConfig.from_env(model="whisper-from-arg").model == "whisper-from-arg"
     assert SttConfig.from_env(api_key="").api_key == ""
 
-    monkeypatch.setenv("COMPUTER_USE_STT_PROVIDER", "auto")
+    monkeypatch.setenv("SAY_PILOT_STT_PROVIDER", "auto")
     assert SttConfig.from_env().provider == "auto"
     assert SttConfig.from_env(provider="api").provider == "api"
 
@@ -88,7 +88,7 @@ def test_config_file_is_read_and_precedence_is_arg_env_file_default(monkeypatch,
 
 
 def test_missing_file_keeps_defaults(monkeypatch, tmp_path):
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(tmp_path / "missing.conf"))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "missing.conf"))
     cfg = SttConfig.from_env()
     assert cfg.provider == "api"
     assert cfg.base_url == DEFAULT_BASE_URL
@@ -96,9 +96,9 @@ def test_missing_file_keeps_defaults(monkeypatch, tmp_path):
 
 
 def test_invalid_stt_provider_is_rejected_without_leaking_value(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
-    path.write_text('COMPUTER_USE_STT_PROVIDER = "secret-provider"\n', encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_STT_PROVIDER = "secret-provider"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     with pytest.raises(ConfigError) as exc_info:
         SttConfig.from_env()
@@ -106,9 +106,9 @@ def test_invalid_stt_provider_is_rejected_without_leaking_value(monkeypatch, tmp
 
 
 def test_invalid_toml_reports_path_without_leaking_file_contents(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
-    path.write_text('COMPUTER_USE_STT_BASE_URL = "https://secret.example/v1\n', encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_STT_BASE_URL = "https://secret.example/v1\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     with pytest.raises(ConfigError) as exc_info:
         load_config()
@@ -118,13 +118,13 @@ def test_invalid_toml_reports_path_without_leaking_file_contents(monkeypatch, tm
 
 
 def test_llm_keys_are_rejected_by_plugin_config(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
-    path.write_text('COMPUTER_USE_LLM_API_KEY = "host-agent-secret"\n', encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_LLM_API_KEY = "host-agent-secret"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     with pytest.raises(ConfigError) as exc_info:
         load_config()
-    assert "COMPUTER_USE_LLM_API_KEY" in str(exc_info.value)
+    assert "SAY_PILOT_LLM_API_KEY" in str(exc_info.value)
     assert "host-agent-secret" not in str(exc_info.value)
     assert "宿主 agent" in (exc_info.value.hint or "")
 
@@ -132,13 +132,13 @@ def test_llm_keys_are_rejected_by_plugin_config(monkeypatch, tmp_path):
 def test_voice_check_reports_config_path_and_tts_without_leaking_key(
     monkeypatch, tmp_path, capsys
 ):
-    path = tmp_path / "computer-use-mcp.conf"
+    path = tmp_path / "say-pilot.conf"
     path.write_text(
-        'COMPUTER_USE_STT_API_KEY = "check-test-secret"\n'
-        'COMPUTER_USE_TTS_VOICE = "Tingting"\n',
+        'SAY_PILOT_STT_API_KEY = "check-test-secret"\n'
+        'SAY_PILOT_TTS_VOICE = "Tingting"\n',
         encoding="utf-8",
     )
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     code = voice_cli.main(["check"])
     out = json.loads(capsys.readouterr().out)
@@ -149,9 +149,9 @@ def test_voice_check_reports_config_path_and_tts_without_leaking_key(
 
 
 def test_voice_cli_malformed_config_is_structured_json(monkeypatch, tmp_path, capsys):
-    path = tmp_path / "computer-use-mcp.conf"
+    path = tmp_path / "say-pilot.conf"
     path.write_text("not valid toml ===", encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
 
     code = voice_cli.main(["check"])
     out = json.loads(capsys.readouterr().out)
@@ -160,9 +160,9 @@ def test_voice_cli_malformed_config_is_structured_json(monkeypatch, tmp_path, ca
 
 
 def test_macos_tts_uses_voice_from_plugin_config(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
-    path.write_text('COMPUTER_USE_TTS_VOICE = "Tingting"\n', encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_TTS_VOICE = "Tingting"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
     monkeypatch.setattr(tts_mod.sys, "platform", "darwin")
     monkeypatch.setattr(tts_mod.shutil, "which", lambda name: "/usr/bin/say")
     seen = {}
@@ -181,9 +181,9 @@ def test_macos_tts_uses_voice_from_plugin_config(monkeypatch, tmp_path):
 
 
 def test_windows_tts_selects_voice_from_plugin_config(monkeypatch, tmp_path):
-    path = tmp_path / "computer-use-mcp.conf"
-    path.write_text('COMPUTER_USE_TTS_VOICE = "Microsoft Huihui Desktop"\n', encoding="utf-8")
-    monkeypatch.setenv("COMPUTER_USE_CONFIG", str(path))
+    path = tmp_path / "say-pilot.conf"
+    path.write_text('SAY_PILOT_TTS_VOICE = "Microsoft Huihui Desktop"\n', encoding="utf-8")
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(path))
     monkeypatch.setattr(tts_mod.sys, "platform", "win32")
     monkeypatch.setattr(
         tts_mod.shutil, "which", lambda name: "powershell" if name == "powershell" else None
@@ -202,4 +202,4 @@ def test_windows_tts_selects_voice_from_plugin_config(monkeypatch, tmp_path):
     monkeypatch.setattr(tts_mod.subprocess, "Popen", fake_popen)
     assert tts_mod.speak("你好") is True
     assert "SelectVoice" in seen["cmd"][-1]
-    assert seen["env"]["COMPUTER_USE_SAY_VOICE"] == "Microsoft Huihui Desktop"
+    assert seen["env"]["SAY_PILOT_SAY_VOICE"] == "Microsoft Huihui Desktop"
