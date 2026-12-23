@@ -147,6 +147,8 @@ class Target:
     confidence: float = 1.0
     #: 该元素支持的语义动作
     actions: tuple[str, ...] = ()
+    #: 仅供执行前核对原生角色、子角色和未折叠的标题，不对外序列化。
+    ax_identity: tuple[str, str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,6 +195,7 @@ class TreeNode:
     actions: tuple[str, ...] = ()
     #: 采集阶段持有的原始元素引用（AXUIElement / 视觉节点），同样不对外输出
     elements_ref: Any = None
+    native_label: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -200,7 +203,7 @@ class TreeNode:
             "role": str(self.role),
             "label": self.label,
         }
-        if self.value is not None:
+        if self.value is not None and not self.password:
             d["value"] = self.value
         if self.password:
             d["password"] = True
@@ -236,14 +239,15 @@ class TreeSnapshot:
     #: 此时退回全应用采集，调用方应提示用户恢复窗口。
     ghost_window: Any = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_roots: bool = True) -> dict[str, Any]:
         d = {
             "channel": self.channel,
             "truncated": self.truncated,
             "node_count": self.node_count,
             "elapsed_ms": round(self.elapsed_ms, 1),
-            "roots": [r.to_dict() for r in self.roots],
         }
+        if include_roots:
+            d["roots"] = [r.to_dict() for r in self.roots]
         if self.truncated and self.truncated_reason:
             d["truncated_reason"] = self.truncated_reason
         if self.ghost_window is not None:

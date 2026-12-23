@@ -7,19 +7,15 @@ token 全塞进上下文，模型既读不完也找不到重点。真正的需�
 
 刻意**只裁剪输出、不裁剪采集**：采集是一次深度优先遍历，中途停下要判断
 「哪些子树不可能包含命中」，而标题不一定挂在节点自己身上（表格单元格的文本
-在子节点里、由 ``select`` 折叠上来）。裁剪输出能保证语义与全量树一致，
-代价只是采集时间没省。想省采集时间应另做有界定向遍历（BFS + 节点预算），
-不要和这条混在一起。
-
-结论：``query`` 优化的是**上下文成本**，不是采集耗时；工具说明必须如实这么写，
-否则调用方会以为它变快了。
+在子节点里、由 ``select`` 折叠上来）。首次仍需采集整棵树，后续查询可以
+在同一份有效的 AX 快照上完成。区域筛选只保留中心在区域内的节点和祖先路径。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .types import TreeNode
+from .types import Rect, TreeNode
 
 #: 单次查询最多返回多少个命中节点。超过就截断并置 ``truncated``。
 #: 50 是个经验值：再多的命中已经不是「找一个控件」，而是「浏览整页」，
@@ -118,7 +114,7 @@ def _field_text(node: TreeNode, field: str) -> str:
     if field == "label":
         return node.label or ""
     if field == "value":
-        return node.value or ""
+        return "" if node.password else node.value or ""
     if field == "subrole":
         return node.subrole or ""
     if field == "id":
@@ -130,7 +126,7 @@ def matches(node: TreeNode, spec: Spec) -> bool:
     """大小写无关的子串匹配；自由词在全部可读文本里找。"""
     haystack = (
         node.label or "",
-        node.value or "",
+        "" if node.password else node.value or "",
         str(node.role),
         node.real_role or "",
         node.subrole or "",
@@ -144,7 +140,7 @@ def matches(node: TreeNode, spec: Spec) -> bool:
 
 
 def filter_tree(roots: list[TreeNode], query: str | Spec,
-                limit: int = MAX_QUERY_MATCHES) -> QueryResult:
+                limit: int = MAX_QUERY_MATCHES, *, area: Rect | None = None) -> QueryResult:
     """保留命中节点及其祖先链，其余剪掉。
 
     三条规则，都是为了「输出的树能被模型顺着读下去」：
@@ -156,37 +152,41 @@ def filter_tree(roots: list[TreeNode], query: str | Spec,
       手上的旧编号集体失效，而查询本身不该有这种副作用。
     """
     spec = query if isinstance(query, Spec) else parse(query)
-    if spec.is_empty():
+    if spec.is_empty() and area is None:
         return QueryResult(roots=list(roots))
 
     scanned = 0
-    emitted = 0
+    matched = 0
     truncated = False
 
-    def walk(node: TreeNode) -> tuple[TreeNode | None, int]:
-        nonlocal scanned, emitted, truncated
+    def walk(node: TreeNode, remaining: int) -> tuple[TreeNode | None, int]:
+        nonlocal scanned, matched, truncated
         scanned += 1
-        hits = 1 if matches(node, spec) else 0
+        inside = area is None or (node.bounds is not None and area.contains(node.bounds.center))
+        hit = inside and matches(node, spec)
+        if hit:
+            matched += 1
+            if remaining < 1:
+                truncated = True
+        # 先给祖先预留位置，避免宽树在叶子耗尽预算后连根一起消失。
+        used = 1
         kept: list[TreeNode] = []
         for child in node.children:
-            sub, n = walk(child)
-            hits += n
+            sub, count = walk(child, remaining - used)
             if sub is not None:
                 kept.append(sub)
-        if not hits:
+                used += count
+        if remaining < 1 or not (hit or kept):
             return None, 0
-        if emitted >= limit:
-            # 已经够多了：剩下的命中只计数、不输出，调用方能看到 truncated
-            truncated = True
-            return None, hits
-        emitted += 1
-        return replace(node, children=kept), hits
+        if not inside:
+            return replace(node, children=kept, label="", value=None, actions=()), used
+        return replace(node, children=kept), used
 
     out: list[TreeNode] = []
-    matched = 0
+    emitted = 0
     for root in roots:
-        node, n = walk(root)
-        matched += n
+        node, count = walk(root, limit - emitted)
+        emitted += count
         if node is not None:
             out.append(node)
     return QueryResult(

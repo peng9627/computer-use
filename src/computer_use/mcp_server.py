@@ -11,8 +11,11 @@
 from __future__ import annotations
 
 import os
+import math
 import re
+import threading
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +23,9 @@ from . import audit, instant, paths, permissions, platform as plat, screens, win
 from . import query as tree_query
 from .ax import observer as ax_observer
 from .dispatcher import Dispatcher
+from .observation import ObservationHistory, compact_tree, image_tokens
 from .resolver import Resolver, refresh_ax, refresh_uia
-from .types import Action, ComputerUseError, ErrorCode, Rect, Role, Target
+from .types import Action, ComputerUseError, ErrorCode, Rect, Role, Target, WindowInfo
 from .vision import capture as vision_capture
 from .vision import cdp
 from .vision import coords
@@ -75,15 +79,19 @@ def _looks_like_id(element_id: str) -> bool:
     return bool(_ID_PATTERN.match(element_id))
 
 
-def _apply_query(result: dict[str, Any], roots: list, expr: str) -> dict[str, Any]:
+def _apply_query(result: dict[str, Any], roots: list, expr: str, area: Rect | None = None) -> dict[str, Any]:
     """把 ``query`` 结果写回工具返回值。
 
     ``node_count`` 保留采集时的**全量**值：它是判断「这棵树有多大」的唯一依据，
     被查询改成命中数后调用方就再也不知道自己省下了多少。实际输出量看
     ``query.returned``。
     """
-    qres = tree_query.filter_tree(roots, expr)
+    limit = tree_query.MAX_QUERY_MATCHES if expr else result["node_count"]
+    qres = tree_query.filter_tree(roots, expr, limit=limit, area=area)
     result["roots"] = [n.to_dict() for n in qres.roots]
+    if not expr:
+        result["in_region"] = qres.matched
+        return result
     result["query"] = {"expr": expr, **qres.to_dict()}
     if qres.matched == 0:
         result["query"]["note"] = (
@@ -105,6 +113,15 @@ _WAIT_NOTIFICATIONS = (
 )
 
 
+def _serialized(fn):
+    """保证同一服务内取树、绑定编号、动作及失效不会交错。"""
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return call
+
+
 class ComputerUse:
     """MCP 工具的宿主对象，持有 resolver 与 dispatcher 状态。"""
 
@@ -116,12 +133,17 @@ class ComputerUse:
     ) -> None:
         #: 显式传入的会话 key（测试/调试）；为空时按每次请求的 threadId 动态派生。
         self._session_key = session_key
-        self.resolver = Resolver()
+        self._lock = threading.RLock()
+        self._ax_cache = ax_observer.SnapshotCache()
+        self._history = ObservationHistory()
+        self._captures: dict[str, tuple[float, str | None, vision_capture.Capture]] = {}
+        self._capture_seq = 0
+        self.resolver = Resolver(session_ids=True)
         self.dispatcher = Dispatcher(self.resolver)
         # 每次构造时重新解析：导入期算成常量会让 ``COMPUTER_USE_HOME`` 改了也不生效。
         self.screenshot_dir = screenshot_dir or _default_out_dir()
         #: element_id → (pid, window_id)。多窗口应用必须精确绑定窗口：
-        #: 同一个 e3 在访达的「下载」窗口和「简介」窗口里指两个不同元素。
+        #: 只凭 e* 也能定位窗口，所以同一实例跨窗口不复用编号。
         #: 值里的时间戳用于按 TTL 清理，避免长时间运行后只增不减。
         self._id_scope: dict[str, tuple[tuple[int, int | None], float]] = {}
         #: 视觉节点的自增序号。与 AX 的 e* 分开，避免模型把两种 ID 混用
@@ -180,6 +202,9 @@ class ComputerUse:
         self._prune_ids()
 
         now = time.time()
+        for eid, (bound, _) in list(self._id_scope.items()):
+            if bound == scope and eid.startswith("e"):
+                del self._id_scope[eid]
 
         def walk(nodes) -> None:
             for n in nodes:
@@ -221,6 +246,11 @@ class ComputerUse:
     def list_windows(self, include_offscreen: bool = False) -> list[dict[str, Any]]:
         return [w.to_dict() for w in win_mod.list_windows(include_offscreen)]
 
+    def _invalidate_observation(self) -> None:
+        self._ax_cache.invalidate()
+        self._history.expires = 0.0
+        self._captures.clear()
+
     def wait_change(
         self,
         pid: int | None = None,
@@ -246,8 +276,13 @@ class ComputerUse:
                 )
             pid = win_mod.get_window(window_id).pid
         names = tuple(notifications) if notifications else _WAIT_NOTIFICATIONS
-        return ax_observer.wait_change(pid, timeout=timeout, notifications=names)
+        result = ax_observer.wait_change(pid, timeout=timeout, notifications=names)
+        if result.get("changes"):
+            with self._lock:
+                self._invalidate_observation()
+        return result
 
+    @_serialized
     def get_ui_tree(
         self,
         pid: int | None = None,
@@ -258,6 +293,10 @@ class ComputerUse:
         max_nodes: int | None = None,
         max_depth: int | None = None,
         text_limit: int | None = None,
+        *,
+        auto_vision: bool = True,
+        refresh: bool | None = None,
+        region: list[int] | None = None,
     ) -> dict[str, Any]:
         """采集压缩树。**语义树优先（AX / UIA），视觉兜底**。
 
@@ -272,7 +311,8 @@ class ComputerUse:
         ``max_dimension`` 只对视觉通道生效（语义树不产生图像）：限制截图长边像素。
 
         ``query`` 在**输出侧**筛选：只保留命中节点及其祖先链，编号不变。
-        它省的是上下文 token，不是采集时间——树还是要整棵采集的。
+        refresh 默认 None 保留 Python 接口每次实读，False 可复用短时快照，True 强制更新。
+        auto_vision=False 时仅显式 force_vision 才会截图。
         **知道要找什么（按钮标题 / 角色）时就应该传它**，尤其对上千节点的界面。
 
         ``max_nodes`` / ``max_depth`` / ``text_limit`` 是采集预算，``None`` 表示
@@ -281,13 +321,17 @@ class ComputerUse:
         ``truncated_reason``（形如 ``max_nodes=3000 已满``），指明该放宽哪个参数——
         没有它，调用方只能盲试。
         """
+        if refresh is None or force_vision:
+            self._ax_cache.invalidate()
         adopt = False
+        win = None
         if pid is None:
             if window_id is None:
                 raise ComputerUseError(
                     ErrorCode.UNRESOLVABLE, "pid 与 window_id 至少提供一个"
                 )
-            pid = win_mod.get_window(window_id).pid
+            win = win_mod.get_window(window_id)
+            pid = win.pid
         elif window_id is None:
             # 只给 pid：先收敛到该应用最靠前的窗口，再走按窗口采集的
             # 快路径（只给 pid 的全量采集会把菜单栏和所有窗口都拉一遍，
@@ -300,12 +344,20 @@ class ComputerUse:
                     "应用可能已最小化；恢复后重新 list_windows，或直接传 window_id",
                 )
             window_id, adopt = win.window_id, True
+        elif refresh is not None or region is not None:
+            win = win_mod.get_window(window_id)
+            if win.pid != pid:
+                raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, "窗口与进程不匹配，请重新列出窗口")
 
+        area = vision_capture.region_bounds(win.bounds, region) if region is not None else None
         if force_vision:
             out = self._vision_tree(
-                pid, window_id, reason="force_vision", max_dimension=max_dimension
+                pid, window_id, reason="force_vision", max_dimension=max_dimension, region=region,
             )
             return self._note_query_ignored(out, query)
+        if area is not None:
+            # 局部请求禁止退回整窗图片。CDP 的 CSS 坐标也不能与全局坐标混用。
+            auto_vision = False
 
         # CDP 优先于语义树（AX / UIA）：网页内容在 AX 里只是单个 AXWebArea，
         # 在 UIA 里只是单个 Document 节点，内部的按钮、输入框都拿不到；
@@ -317,17 +369,20 @@ class ComputerUse:
         # return 到视觉通道，CDP 永远没机会跑；而 CDP 恰是绕开 Windows 桌面
         # 边界（注入要求目标窗口在前台、截图要求那块桌面可见）的唯一通道，
         # 丢了它就只能拿到一张截图当树。
-        if self._pid_is_browser(pid):
+        self._cdp_reason = None
+        if area is None and (win.app.lower() in self._BROWSER_APPS if win else self._pid_is_browser(pid)):
             cdp_out = self._try_cdp(pid, window_id, query)
             if cdp_out is not None:
+                self._ax_cache.invalidate()
                 return cdp_out
 
         # UIA 优先于视觉：Windows 没有 AX 树，但有 UI Automation。
         # 早于 ``can_accessibility`` 判定——那条路在 Windows 上恒为 False，
         # 会把这台机器直接钉死在视觉通道上，UIA 永远没机会跑。
         if plat.can_uia():
+            self._ax_cache.invalidate()
             uia_out = self._try_uia(
-                pid, window_id, query, max_nodes=max_nodes, text_limit=text_limit
+                pid, window_id, query, max_nodes=max_nodes, text_limit=text_limit, area=area
             )
             if uia_out is not None:
                 return uia_out
@@ -340,6 +395,11 @@ class ComputerUse:
             hint = f"UI Automation 采集失败：{self._uia_reason}" if self._uia_reason else ""
             if self._cdp_reason:
                 hint = f"{hint}；CDP 未接管：{self._cdp_reason}".strip("；")
+            if not auto_vision:
+                return {"window_id": window_id, "pid": pid, "roots": [], "node_count": 0,
+                        "channel": "uia" if plat.WINDOWS else "ax",
+                        "error": "UIA_FAILED" if self._uia_reason else "PLATFORM_NO_AX",
+                        "hint": hint or "没有可用的语义通道"}
             if self._uia_reason:
                 return self._vision_fallback(
                     pid, window_id, reason="UIA_FAILED",
@@ -359,22 +419,31 @@ class ComputerUse:
         try:
             permissions.require_accessibility()
         except ComputerUseError as e:
+            self._ax_cache.invalidate()
+            if not auto_vision:
+                raise
             return self._vision_fallback(
                 pid, window_id, reason=str(e.code), max_dimension=max_dimension
             )
 
         scope = self._infer_scope(pid, window_id)
-        snap = refresh_ax(
-            self.resolver,
-            pid,
-            window_id,
-            adopt_window=adopt,
-            max_depth=max_depth,
-            max_nodes=max_nodes,
-            text_limit=text_limit,
-        )
-        self._bind(scope, snap)
-        result = snap.to_dict()
+
+        def collect():
+            snap = refresh_ax(
+                self.resolver, pid, window_id, adopt_window=adopt, max_depth=max_depth,
+                max_nodes=max_nodes, text_limit=text_limit,
+            )
+            self._bind(scope, snap)
+            return snap
+
+        if refresh is None:
+            snap = collect()
+        else:
+            key = (self.session_key, scope, win, adopt, max_depth, max_nodes, text_limit)
+            snap, cached = self._ax_cache.read(pid, key, refresh, collect)
+        result = snap.to_dict(include_roots=not query and area is None)
+        if refresh is not None:
+            result.update(revision=self._ax_cache.revision, cached=cached)
         result["window_id"] = window_id
         result["channel"] = "ax"
 
@@ -385,7 +454,14 @@ class ComputerUse:
                 f"窗口 {window_id} 在 AX 侧不存在（应用可能已最小化），"
                 "已退回全应用采集，结果含菜单栏等非窗口内容。请恢复窗口后重试。"
             )
-            return self._query_or_raw(result, snap.roots, query)
+            return self._query_or_raw(result, snap.roots, query, area)
+
+        if not auto_vision:
+            if is_empty_tree(snap):
+                result["reason"] = "AX_EMPTY"
+            elif is_too_sparse(snap) and not snap.truncated:
+                result["reason"] = "AX_TOO_SPARSE"
+            return self._query_or_raw(result, snap.roots, query, area)
 
         if is_empty_tree(snap):
             return self._note_query_ignored(
@@ -402,17 +478,17 @@ class ComputerUse:
             fb = self._vision_fallback(
                 pid, window_id, reason="AX_TOO_SPARSE", max_dimension=max_dimension
             )
-            fb["ax_fallback_tree"] = result
+            fb["ax_fallback_tree"] = {**result, "roots": [n.to_dict() for n in snap.roots]}
             return self._note_query_ignored(fb, query)
         return self._query_or_raw(result, snap.roots, query)
 
     def _query_or_raw(
-        self, result: dict[str, Any], roots: list, query: str | None
+        self, result: dict[str, Any], roots: list, query: str | None, area: Rect | None = None
     ) -> dict[str, Any]:
         """有 ``query`` 就只回命中子树，否则原样返回（保持旧输出不变）。"""
-        if not query:
+        if not query and area is None:
             return result
-        return _apply_query(result, roots, query)
+        return _apply_query(result, roots, query or "", area)
 
     def _note_query_ignored(
         self, out: dict[str, Any], query: str | None
@@ -425,25 +501,114 @@ class ComputerUse:
             )
         return out
 
+    @_serialized
+    def observe(
+        self, pid: int | None = None, window_id: int | None = None, *,
+        query: str | None = None, region: list[int] | None = None,
+        force_vision: bool = False, max_dimension: int | None = None,
+        max_nodes: int | None = None, max_depth: int | None = None, text_limit: int | None = None,
+        compact: bool = True, refresh: bool = False, strategy: str = "balanced",
+        for_action: bool = True, round_ms: float | None = None, result_limit: int | None = None,
+    ) -> dict[str, Any]:
+        """MCP 与独立 Agent 共用的观察入口。能用节点做精确查询时不竞价。"""
+        started = time.perf_counter()
+        if pid is None and window_id is None:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "pid 与 window_id 至少提供一个")
+        if strategy not in ("balanced", "speed", "economy", "tree"):
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "strategy 仅支持 balanced/speed/economy/tree")
+        if strategy == "tree" and force_vision:
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "纯节点模式不能请求截图")
+        limit = vision_capture.normalize_max_dimension(1280 if max_dimension is None else max_dimension)
+        compare = strategy != "tree" and compact and not (query or refresh or force_vision)
+        history = self._history
+        estimates = None
+        failure = None
+
+        def finish(out):
+            if estimates:
+                out["estimate"] = estimates.summary()
+            if failure:
+                out["vision_error"] = failure
+            out["observe_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            return out
+
+        def picture():
+            nonlocal failure
+            before = time.perf_counter()
+            try:
+                raw = self._vision_tree(win.pid, win.window_id, max_dimension=limit, region=region,
+                                        expected_window=win)
+            except ComputerUseError as exc:
+                if force_vision:
+                    raise
+                failure = str(exc.code)
+                return None
+            finally:
+                history.image_ms = (time.perf_counter() - before) * 1000
+            # 路径只给本地传输层使用。避免重复发送 capture、screen 与坐标说明。
+            out = {key: raw[key] for key in (
+                "channel", "window_id", "pid", "image_path", "capture_id", "coordinate_system",
+            )}
+            out["guidance"] = "像素定位用本图 capture_id 和 pixel=true，无需再截图。"
+            return finish(self._note_query_ignored(out, query))
+
+        if compare or force_vision:
+            win = self._quick_window(pid, window_id)
+            if pid is not None and win.pid != pid:
+                raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, "窗口与进程不匹配")
+            area = vision_capture.region_bounds(win.bounds, region) if region is not None else win.bounds
+            key = (self.session_key, win, area, limit, max_depth, max_nodes, text_limit)
+            if history.key != key:
+                self._history = history = ObservationHistory(key)
+            if force_vision:
+                return picture()
+            tokens = image_tokens(area, limit, plat.WINDOWS)
+            # 只在固定区域、相同窗口、近期有样本且没有可复用树时跳过慢采集。
+            if region and history.can_skip_tree() and self._ax_cache.can_use_history():
+                estimates = history.costs(tokens, for_action, round_ms, collected=False, result_limit=result_limit)
+                if estimates.prefer_image(strategy):
+                    image = picture()
+                    if image:
+                        return image
+
+        result = self.get_ui_tree(
+            pid=pid, window_id=window_id, query=query, max_nodes=max_nodes, max_depth=max_depth,
+            text_limit=text_limit, auto_vision=False, refresh=refresh, region=region,
+        )
+        if not result.get("cached"):
+            history.expires = 0.0
+        if not compact or "error" in result:
+            return finish(result)
+        actionable, sensitive = compact_tree(result)
+        if (compare and result.get("channel") in ("ax", "uia") and result.get("tree")
+                and not result.get("ghost_window") and not result.get("truncated")
+                and result.get("window_id") == win.window_id):
+            history.record_tree(result["tree"], (time.perf_counter() - started) * 1000,
+                                result.get("cached", False), actionable, sensitive)
+            estimates = history.costs(tokens, for_action, round_ms, collected=True, result_limit=result_limit)
+            if not sensitive and not failure and estimates.prefer_image(strategy):
+                image = picture()
+                if image:
+                    return image
+        return finish(result)
+
     # -- CDP 浏览器通道 -----------------------------------------------------
 
     #: 已知会暴露 WebArea 的浏览器。只在这些进程上探测 CDP，
     #: 避免每次 get_ui_tree 都去扫 9222 等端口。
     #: 后半段是 Windows 的可执行文件名（``windows.py`` 里 ``app`` 取自进程名，
     #: 不含扩展名且大小写不固定，所以匹配时统一转小写）。
-    _BROWSER_APPS = (
-        "Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser",
-        "Safari", "Arc", "Vivaldi", "Firefox",
+    _BROWSER_APPS = {
+        "google chrome", "chromium", "microsoft edge", "brave browser", "safari", "arc",
         "chrome", "msedge", "brave", "firefox", "vivaldi", "opera", "360se", "qqbrowser",
-    )
+    }
 
     def _pid_is_browser(self, pid: int) -> bool:
         try:
             wins = win_mod.list_windows_by_pid(pid)
         except ComputerUseError:
             return False
-        known = {name.lower() for name in self._BROWSER_APPS}
-        return any(w.app.lower() in known for w in wins)
+        return any(w.app.lower() in self._BROWSER_APPS for w in wins)
 
     def _try_cdp(
         self, pid: int, window_id: int | None, query: str | None = None
@@ -501,7 +666,7 @@ class ComputerUse:
             "window_id": window_id,
             "pid": win.pid,
             "node_count": len(nodes),
-            "roots": [n.to_dict() for n in nodes],
+            "roots": [] if query else [n.to_dict() for n in nodes],
             "browser": meta,
             "guidance": (
                 "网页内容走 CDP，bounds 为页面 CSS 像素（非全局逻辑坐标），"
@@ -710,6 +875,7 @@ class ComputerUse:
         query: str | None = None,
         max_nodes: int | None = None,
         text_limit: int | None = None,
+        area: Rect | None = None,
     ) -> dict[str, Any] | None:
         """采集 UIA 树。拿不到就返回 ``None`` 让调用方继续降级。
 
@@ -735,7 +901,7 @@ class ComputerUse:
             return None
 
         self._bind(scope, snap)
-        out = snap.to_dict()
+        out = snap.to_dict(include_roots=not query and area is None)
         out["window_id"] = window_id
         out["pid"] = pid
         out["guidance"] = (
@@ -743,7 +909,7 @@ class ComputerUse:
             "不要求窗口在前台。定位优先 AutomationId；label 是本地化文本仅供参考。"
             "元素 ID 有 30 秒有效期。"
         )
-        return self._query_or_raw(out, snap.roots, query)
+        return self._query_or_raw(out, snap.roots, query, area)
 
     def _vision_fallback(
         self,
@@ -784,6 +950,8 @@ class ComputerUse:
         window_id: int | None,
         reason: str = "",
         max_dimension: int | None = None,
+        region: list[int] | None = None,
+        expected_window: WindowInfo | None = None,
     ) -> dict[str, Any]:
         """视觉通道：截图 + 坐标上下文，交给调用方的多模态模型。
 
@@ -806,8 +974,12 @@ class ComputerUse:
                 "先 list_windows 拿到 window_id；只给 pid 无法截图",
             )
         cap = vision_capture.capture_window(
-            window_id, self.screenshot_dir, max_dimension=max_dimension
+            window_id, self.screenshot_dir, max_dimension=max_dimension,
+            **({"region": region} if region is not None else {}),
         )
+        if cap.window.pid != pid or (expected_window is not None and cap.window != expected_window):
+            vision_capture.drop_shot(cap.path)
+            raise ComputerUseError(ErrorCode.STALE_ELEMENT, "截图前窗口已变化，请重新定位")
         problem = vision_capture.coordinate_problem(cap)
         if problem is not None:
             # 这张图的像素与逻辑宽度不是同一个比例（窗口被裁掉一部分），
@@ -832,6 +1004,7 @@ class ComputerUse:
 
         return {
             "channel": "vision",
+            "capture_id": self._remember_capture(cap),
             "window_id": window_id,
             "pid": win.pid,
             "capture": cap.to_dict(),
@@ -845,9 +1018,10 @@ class ComputerUse:
             "coordinate_system": {
                 "kind": "global_logical",
                 "window_bounds": win.bounds.to_dict(),
+                "image_bounds": (getattr(cap, "region", None) or win.bounds).to_dict(),
                 "pixel_size": {"width": cap.pixel_width, "height": cap.pixel_height},
                 "scale": round(cap.scale, 4),
-                "formula": "global = window_origin + pixel / scale",
+                "formula": "global = image_bounds.origin + pixel / scale",
             },
             "how_to_use": (
                 "图片已随本次结果一并返回，直接看图定位。"
@@ -860,6 +1034,18 @@ class ComputerUse:
             ),
         }
 
+    def _remember_capture(self, cap: vision_capture.Capture) -> str:
+        now = time.monotonic()
+        self._capture_seq += 1
+        key = f"img{self._capture_seq}"
+        self._captures = {k: entry for k, entry in self._captures.items()
+                          if now - entry[0] < ID_TTL_SEC}
+        if len(self._captures) >= 8:
+            self._captures.pop(next(iter(self._captures)))
+        self._captures[key] = (now, self.session_key, cap)
+        return key
+
+    @_serialized
     def screenshot(
         self, window_id: int, fmt: str = "png", max_dimension: int | None = None
     ) -> dict[str, Any]:
@@ -876,35 +1062,47 @@ class ComputerUse:
                 "因为 max_dimension 的换算是按图宽反推的",
             )
         ok, note = vision_capture.verify_scale(cap)
-        return {**cap.to_dict(), "scale_check": {"ok": ok, "note": note}}
+        return {**cap.to_dict(), "capture_id": self._remember_capture(cap),
+                "scale_check": {"ok": ok, "note": note}}
 
     # -- 视觉坐标登记 -------------------------------------------------------
 
+    @_serialized
     def register_points(
         self,
         window_id: int,
         points: list[dict[str, Any]],
         pixel: bool = False,
         max_dimension: int | None = None,
+        capture_id: str | None = None,
     ) -> dict[str, Any]:
         """把模型看图后给出的坐标登记成可操作元素，返回 v* 编号。
 
         每个点形如 ``{"x": 1203, "y": 186, "role": "textfield", "label": "搜索", "width": 226, "height": 31}``。
         只给 x/y 时按 DEFAULT_POINT_RADIUS 造一个小框，点击落点就是那个点。
 
-        `pixel=True` 表示坐标是按截图像素给的（原点窗口左上），此时先换算成
-        全局逻辑坐标。两种坐标系混用是最常见的失控点，所以做成显式开关而不是猜。
-
-        ``max_dimension`` 必须与当初看图时用的档位一致：scale 是由输出图宽反推的，
-        看图给了 1280、这里重拍成 3360，同一像素坐标就会偏三倍。
+        像素以图像左上角为原点，传 pixel=True 和 capture_id 即可复用原图的
+        范围与比例。仅兼容旧整窗图时才按原 max_dimension 重拍。
         """
         if not points:
             raise ComputerUseError(ErrorCode.UNRESOLVABLE, "points 不能为空")
         win = win_mod.get_window(window_id)
 
         cap = None
-        if pixel:
-            # 需要 scale：顺手截一张图，保证换算系数与模型刚看的那张一致
+        if capture_id is not None:
+            if not pixel:
+                raise ComputerUseError(ErrorCode.UNRESOLVABLE, "使用 capture_id 时请传 pixel=true 和图内像素坐标")
+            entry = self._captures.get(capture_id)
+            if (not entry or time.monotonic() - entry[0] >= ID_TTL_SEC
+                    or entry[1] != self.session_key or entry[2].window != win):
+                raise ComputerUseError(ErrorCode.STALE_ELEMENT, "原图已过期或窗口发生变化，请重新定位")
+            cap = entry[2]
+        elif pixel:
+            latest = next((cap for _, session, cap in reversed(self._captures.values())
+                           if session == self.session_key and cap.window.window_id == window_id), None)
+            if latest is not None and (latest.window != win or latest.region is not None
+                    or (latest.downscaled and latest.max_dimension != max_dimension)):
+                raise ComputerUseError(ErrorCode.UNRESOLVABLE, "请传原图 capture_id，避免坐标原点或比例不一致")
             cap = vision_capture.capture_window(
                 window_id, self.screenshot_dir, max_dimension=max_dimension
             )
@@ -932,7 +1130,11 @@ class ComputerUse:
             if pixel:
                 if cap is None:
                     raise ComputerUseError(ErrorCode.INTERNAL, "内部错误：缺少截图上下文")
-                scale = cap.scale
+                if capture_id is not None:
+                    if (not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x, y, w or 0, h or 0))
+                            or not (0 <= x < cap.pixel_width and 0 <= y < cap.pixel_height)
+                            or not (0 <= (w or 0) <= cap.pixel_width - x and 0 <= (h or 0) <= cap.pixel_height - y)):
+                        raise ComputerUseError(ErrorCode.OUT_OF_BOUNDS, "坐标超出原图边界")
                 if w and h:
                     p1 = cap.pixel_to_logical(x, y)
                     p2 = cap.pixel_to_logical(x + w, y + h)
@@ -1001,6 +1203,7 @@ class ComputerUse:
             )
         return win
 
+    @_serialized
     def quick(
         self,
         text: str,
@@ -1066,6 +1269,7 @@ class ComputerUse:
             kind="coord", element_id="q0", role=Role.UNKNOWN,
             label=intent.label, bounds=bounds, channel="vision",
         )
+        self._invalidate_observation()
         res = self.dispatcher.dispatch(
             target, win.pid, win.window_id, intent.action, intent.value,
             allow_risky=allow_risky, verify=verify, quiet=quiet,
@@ -1084,6 +1288,36 @@ class ComputerUse:
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         }
 
+    def _locate_step(self, step: dict[str, Any]) -> str:
+        """只在窗口内有唯一、完整且可执行的精确匹配时合并定位和动作。"""
+        label, role = step.get("label"), step.get("role")
+        action, window_id = step.get("action"), step.get("window_id")
+        if (not isinstance(label, str) or not label.strip() or not isinstance(role, str)
+                or type(window_id) is not int or action not in ("press", "focus", "set_value")
+                or step.get("element_id") is not None or step.get("text") is not None):
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "精确定位需要 window_id、role、label 和语义动作")
+        # 有些应用增加同名控件时不发 AX 通知。省掉模型往返时仍需现场确认唯一性。
+        data = self.get_ui_tree(
+            pid=step.get("pid"), window_id=window_id, auto_vision=False, refresh=True,
+        )
+        if data.get("truncated") or data.get("ghost_window") or data.get("error"):
+            raise ComputerUseError(ErrorCode.UNRESOLVABLE, "窗口节点不完整，无法确认唯一目标")
+
+        def matches(nodes):
+            for node in nodes:
+                if node["label"] == label and node["role"].casefold() == role.casefold():
+                    yield node
+                yield from matches(node.get("children", []))
+
+        targets = list(matches(data["roots"]))
+        if (len(targets) != 1 or not targets[0].get("enabled", True) or targets[0].get("password")
+                or action not in targets[0].get("actions", ()) or not targets[0].get("id")):
+            raise ComputerUseError(
+                ErrorCode.UNRESOLVABLE, "没有唯一可执行的同名控件", "先用 get_ui_tree(query=...) 确认目标",
+            )
+        return targets[0]["id"]
+
+    @_serialized
     def act_sequence(
         self,
         steps: list[dict[str, Any]],
@@ -1099,7 +1333,8 @@ class ComputerUse:
         这是流式逐句执行的 MCP 等价物：省的是模型与工具之间的往返时间，
         不是安全检查。
 
-        每一步是对象，二选一：
+        每一步用下列任一形式。按完整标题定位时，角色和标题的组合必须唯一。
+          {"window_id": 7, "role": "Button", "label": "保存", "action": "press"}
           {"element_id": "e3", "action": "press", "value": null}
           {"text": "向下滚动三行"}                      # 本地快命令，可不依赖模型
         可选 pid / window_id。第一步失败即停（stop_on_error 默认 true），
@@ -1125,6 +1360,8 @@ class ComputerUse:
                     raise ComputerUseError(
                         ErrorCode.ACTION_UNSUPPORTED, f"第 {index} 步必须是对象"
                     )
+                if "label" in step and step.get("element_id") is None and step.get("text") is None:
+                    step = {**step, "element_id": self._locate_step(step)}
                 if step.get("text") is not None:
                     out = self.quick(
                         str(step["text"]), pid=step.get("pid"), window_id=step.get("window_id"),
@@ -1174,10 +1411,15 @@ class ComputerUse:
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         }
         if observe_window_id is not None:
-            snap = self.get_ui_tree(window_id=observe_window_id, query=observe_query)
-            if isinstance(snap, dict):
+            try:
+                snap = self.observe(window_id=observe_window_id, query=observe_query,
+                                    strategy="tree", refresh=True)
                 snap.pop("image_path", None)
-            out["snapshot"] = snap
+                out["snapshot"] = snap
+            except ComputerUseError as exc:
+                # 操作可能已经成功。复查失败不能抹掉动作结果并诱发重放。
+                out["snapshot"] = exc.to_dict()
+            out["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
         return out
 
     def voice_listen(
@@ -1378,6 +1620,7 @@ class ComputerUse:
 
         return auto.status(self.session_key, thread_id=self.voice_thread_id())
 
+    @_serialized
     def act(
         self,
         element_id: str,
@@ -1396,6 +1639,7 @@ class ComputerUse:
         # 必须先清理再分发：纯 CDP / 纯视觉会话不会经过 _bind，
         # 只有 act 这条路径能清。否则长时间运行后两张句柄表只增不减，
         # 过期句柄还会一直看着像有效句柄。
+        self._invalidate_observation()
         self._prune_ids()
         if element_id in self._cdp_refs:
             return self._cdp_act(element_id, action, value)
@@ -1469,21 +1713,24 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     platform_title = "macOS 桌面自动化" if plat.MACOS else "Windows 桌面自动化"
     platform_instructions = VOICE_MENTION_INSTRUCTIONS + (
         "以 Accessibility 树为主路径操作 macOS 界面。"
-        "先调用 list_windows 找到目标窗口，再 get_ui_tree 拿带 e 编号的节点树，"
-        "最后用 act 按 element_id 执行动作。元素 ID 有 30 秒有效期，过期需重新取树。"
+        "窗口未知时用 list_windows，按需 get_ui_tree 取节点后用 act 操作，编号有效期 30 秒。"
         if plat.MACOS
         else (
             "Windows 上的主路径是 UI Automation 语义通道：list_windows 找窗口 → "
             "get_ui_tree（can_uia() 为真时自动返回 channel=\"uia\" 的节点树）→ "
             "act 按 e* 编号执行 press / set_value / focus / increment / decrement。"
             "UIA 动作是纯 IPC，不会把鼠标键盘投进系统事件流，也不要求窗口在前台。"
-            "UIA 采集失败时 get_ui_tree 会自动降级为视觉通道（截图 + 坐标系说明），"
-            "此时用 register_points 登记位置、拿 v* 编号点击/输入。"
+            "需要看图时用 force_vision，随后用 register_points 登记位置。"
             "浏览器页面优先走 CDP（需开 --remote-debugging-port）。"
             "元素 ID 有 30 秒有效期，过期需重新取树。"
         )
     )
 
+    platform_instructions += (
+        "明确快命令直接 quick。已知唯一角色和完整标题优先 act_sequence 合并定位、操作与复查，其他按名称 query。"
+        "get_ui_tree 默认返回精简节点，复杂界面会权衡耗时、调用次数和 token。"
+        "只看局部传 region，只需节点传 strategy=tree，纯视觉任务传 force_vision=true。"
+    )
     app = MCPServer(
         name="computer-use",
         title=platform_title,
@@ -1534,35 +1781,22 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                     query: str | None = None,
                     max_nodes: int | None = None,
                     max_depth: int | None = None,
-                    text_limit: int | None = None):
-        """采集窗口的压缩无障碍树，返回带 e 编号的节点。超过 30s 需重新获取。
+                    text_limit: int | None = None,
+                    region: list[int] | None = None, strategy: str = "balanced",
+                    for_action: bool = True, compact: bool = True, refresh: bool = False):
+        """按窗口或 pid 观察界面。节点 tree 按缩进显示层级、ID 和 actions，编号最长有效 30 秒。
 
-        只传 pid 时会自动定位该应用最靠前的窗口；想指定窗口请传 window_id。
-
-        返回顺序：AX 通道为 [元数据]；视觉兜底为 **[图片, 元数据]**——截图真的
-        随结果返回，模型不需要再单独调 screenshot 才能看图。
-
-        query 在输出侧筛选：只保留命中节点与它们的祖先链，编号不变。
-        大小写无关的子串匹配，支持自由词与字段限定，可混用（AND）：
-          query="保存"                     在所有文本/角色名里找"保存"
-          query="role=button label=保存"   角色是按钮且标题含"保存"
-          query="textfield"               所有输入框（role 同时比对 AXTextField 这类原名）
-        它省的是上下文 token，不是采集时间；命中数看返回的 query.matched。
-        知道要找什么时就应该传，尤其对上千节点的界面。
-
-        max_dimension 只影响视觉通道（语义树不产生图像）：限制截图长边像素，
-        常用 1280 / 1600，0 表示用设备原始像素。降采样后返回的 scale 已按输出图
-        反推，仍按 global_logical + pixel/scale 换算即可。
-
-        预算参数（max_nodes / max_depth / text_limit）不传时用各通道历史默认值
-        （AX 3000 节点 / 40 层 / 不截文本，UIA 4000 节点 / 1000 字符），默认行为
-        与旧版完全一致。收紧它们省的是返回体积与上下文 token，不是采集时间。
-        因预算被裁时，结果里除 truncated=true 还有 truncated_reason，直接告诉你
-        是 max_nodes 还是 max_depth 满了——按它调，不要两个一起盲试。
-        text_limit 截断的文本会带 "……(truncated, N chars)" 后缀，不会静默切成假值。
+        优先传 query（如 保存、role=button label=保存），保留祖先。compact=false 取完整 roots 和坐标。
+        refresh=true 强制重新读树。region=[x,y,width,height] 为窗口内逻辑坐标，左上角为原点。
+        strategy=balanced 综合耗时、额外模型调用与输入量，speed 偏速度，economy 偏节省，tree 禁图。
+        只阅读传 for_action=false。复杂界面可能直接返回图。颜色、画布或无节点时用 force_vision=true。
+        max_dimension 默认 1280，0 为原图。按图定位用 register_points(pixel=true,capture_id=...)。
         """
-        out = wrap(cu.get_ui_tree)(pid, window_id, force_vision, max_dimension, query,
-                                   max_nodes, max_depth, text_limit)
+        out = wrap(cu.observe)(
+            pid, window_id, force_vision=force_vision, max_dimension=max_dimension, query=query,
+            max_nodes=max_nodes, max_depth=max_depth, text_limit=text_limit, region=region,
+            strategy=strategy, for_action=for_action, compact=compact, refresh=refresh,
+        )
         img = out.get("image_path") if isinstance(out, dict) else None
         if not img:
             return out
@@ -1662,7 +1896,8 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
                      observe_query: str | None = None) -> dict:
         """一次调用顺序执行多步动作，每步仍走 act / quick 的完整校验。
 
-        省的是模型↔工具的往返（不是安全检查）。每步二选一：
+        每步可用以下任一形式。精确定位仅支持 press/focus/set_value，标题与角色须唯一匹配。
+          {"window_id":7,"role":"Button","label":"保存","action":"press"}
           {"element_id": "e3", "action": "press"}
           {"text": "向下滚动三行"}
         可选 pid / window_id。某步失败默认立即停止，后续步骤不执行，返回里
@@ -1790,7 +2025,7 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
         meta = wrap(cu.screenshot)(window_id, fmt, max_dimension)
         if isinstance(meta, dict) and "error" in meta:
             return meta
-        return [Image(path=Path(meta["path"])), meta]
+        return [Image(path=Path(meta.pop("path"))), meta]
 
     # 等待本身不改变界面（act 已经改完了），但它观察的是外部世界，
     # 结果取决于应用是否真的发了通知，所以只标只读。
@@ -1811,15 +2046,14 @@ def build_server(*, enable_voice_widget: bool = False):  # pragma: no cover - �
     # 但也不是破坏性的——坐标算小了只是换算错，不会点到别的东西。
     @app.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
     def register_points(window_id: int, points: list[dict], pixel: bool = False,
-                        max_dimension: int | None = None) -> dict:
+                        max_dimension: int | None = None, capture_id: str | None = None) -> dict:
         """登记模型看图得到的坐标，返回可 act 的 v* 编号。
 
         points 每项：{"x":,"y":,"role":"button|textfield|text|icon|...","label":,"width":,"height":}。
-        pixel=True 表示 x/y 是按截图像素给的（原点窗口左上），服务端换算成逻辑坐标。
-        pixel=True 时 max_dimension 必须与当初看图那一档一致，否则 scale 对不上、
-        点偏的距离与缩放比同倍数。
+        pixel=True 表示 x/y 是按截图像素给的（原点图像左上），服务端换算成逻辑坐标。
+        优先传原图 capture_id 直接换算，局部图必须传它。旧整窗图无编号时传相同 max_dimension。
         """
-        return wrap(cu.register_points)(window_id, points, pixel, max_dimension)
+        return wrap(cu.register_points)(window_id, points, pixel, max_dimension, capture_id)
 
     return app
 

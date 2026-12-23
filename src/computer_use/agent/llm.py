@@ -10,6 +10,7 @@ SiliconFlow、Gemini 的 OpenAI 兼容端点、Ollama、vLLM、LM Studio 等都�
 * ``COMPUTER_USE_LLM_BASE_URL`` —— 默认 ``https://api.openai.com/v1``
 * ``COMPUTER_USE_LLM_API_KEY``  —— 可选；本地模型（Ollama 等）不填
 * ``COMPUTER_USE_LLM_MODEL``    —— 默认 ``gpt-4o-mini``
+* ``COMPUTER_USE_LLM_VISION``   —— 设为 1 才允许给该模型发送窗口图片
 * ``COMPUTER_USE_LLM_TIMEOUT_S``—— 默认 120 秒
 
 没有 key 时使用 ``OPENAI_API_KEY`` 作为回退（标准的 API Key 用法，不是账号登录）。
@@ -52,6 +53,7 @@ class LLMConfig:
     api_key: str = ""
     model: str = DEFAULT_MODEL
     timeout_s: float = 120.0
+    vision: bool = False
 
     @classmethod
     def from_env(
@@ -61,6 +63,7 @@ class LLMConfig:
         api_key: str | None = None,
         model: str | None = None,
         timeout_s: float | None = None,
+        vision: bool | None = None,
     ) -> "LLMConfig":
         env = os.environ
         resolved_base = (base_url or env.get("COMPUTER_USE_LLM_BASE_URL") or DEFAULT_BASE_URL).strip()
@@ -80,6 +83,7 @@ class LLMConfig:
             api_key=resolved_key.strip(),
             model=resolved_model or DEFAULT_MODEL,
             timeout_s=resolved_timeout,
+            vision=env.get("COMPUTER_USE_LLM_VISION", "").strip() == "1" if vision is None else vision,
         )
 
     def is_local(self) -> bool:
@@ -98,6 +102,7 @@ class LLMConfig:
         return {
             "base_url": self.base_url,
             "model": self.model,
+            "vision": self.vision,
             "api_key_set": bool(self.api_key),
             "local": self.is_local(),
             "configured": self.configured(),
@@ -162,7 +167,7 @@ class OpenAICompatibleClient:
             body["temperature"] = temperature
         request = urllib.request.Request(
             url,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            data=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
@@ -177,6 +182,9 @@ class OpenAICompatibleClient:
                 detail = e.read(300).decode("utf-8", "replace").strip()
             except Exception:  # noqa: BLE001 - 读错误正文失败不应盖住状态码
                 pass
+            # 一些兼容服务会在报错正文回显原始请求，含图的请求不转发错误正文。
+            if any(isinstance(item.get("content"), list) for item in messages):
+                detail = ""
             raise LLMError(
                 f"模型接口返回 HTTP {e.code}" + (f": {detail}" if detail else ""),
                 _http_hint(e.code),
@@ -202,6 +210,8 @@ class OpenAICompatibleClient:
                 detail = f"：{message['message']}"
             elif isinstance(message, str):
                 detail = f"：{message}"
+            if any(isinstance(item.get("content"), list) for item in messages):
+                detail = ""
             raise LLMError(
                 "模型接口响应缺少 choices" + detail,
                 "确认服务实现的是 OpenAI 兼容的 /chat/completions",
@@ -211,11 +221,18 @@ class OpenAICompatibleClient:
         if not isinstance(message, dict):
             raise LLMError("模型接口响应缺少 message 字段")
         tool_calls = message.get("tool_calls")
-        return {
+        result = {
             "role": "assistant",
             "content": _content_text(message.get("content")),
             "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
         }
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            counts = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                      if type(usage.get(key)) is int and usage[key] >= 0}
+            if counts:
+                result["usage"] = counts
+        return result
 
 
 __all__ = [

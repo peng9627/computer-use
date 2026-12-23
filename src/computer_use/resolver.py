@@ -45,13 +45,15 @@ class Resolver:
     多窗口同应用时必须隔离命名空间，否则 e3 到底指哪个窗口的按钮无法确定。
     """
 
-    def __init__(self, ttl_sec: float = 30.0) -> None:
+    def __init__(self, ttl_sec: float = 30.0, *, session_ids: bool = False) -> None:
         self._by_scope: dict[tuple[int, int | None], dict[str, _Entry]] = {}
         #: element_id → AX 元素引用。按 ID 存而不是按下标存：
         #: 编号要在多次快照之间唯一，下标会随快照重置而指错元素。
         self._ax_refs: dict[tuple[int, int | None], dict[str, Any]] = {}
         #: 作用域内下一个可用的 e* 序号。跨快照单调递增，**绝不复用**已发出的编号。
         self._ax_next: dict[tuple[int, int | None], int] = {}
+        # 工具允许只传 e*，此时所有窗口必须共用一个编号序列。
+        self._session_next = 0 if session_ids else None
         self._ttl = ttl_sec
         self.stats = ResolverStats()
 
@@ -83,7 +85,7 @@ class Resolver:
         for eid in [k for k in refs if k.startswith("e")]:
             del refs[eid]
 
-        base = self._ax_next.get(scope, 0)
+        base = self._session_next if self._session_next is not None else self._ax_next.get(scope, 0)
         cursor = [base]
         #: 只有语义通道（AX / UIA）才需要记元素引用。视觉与 CDP 的节点
         #: 不经过这里；把 ``ax`` 写死会让 UIA 节点被标成 AX，随后去取一个
@@ -92,7 +94,10 @@ class Resolver:
         self._walk(snap.roots, table, refs, elements, cursor, channel)
         # 按「本次实际发出的节点数」推进，而不是 ``len(elements)``：
         # 两者在正常采集里相等，但树可能被裁剪/截断，用错会让编号区间重叠。
-        self._ax_next[scope] = max(cursor[0], base + 1)
+        if self._session_next is not None:
+            self._session_next = cursor[0]
+        else:
+            self._ax_next[scope] = max(cursor[0], base + 1)
         self._by_scope[scope] = table
 
     def _walk(
@@ -140,6 +145,8 @@ class Resolver:
                     label=n.label or n.value or "",
                     bounds=n.bounds,
                     channel=channel,
+                    ax_identity=(n.real_role, n.subrole, n.native_label)
+                    if channel == "ax" and n.native_label is not None else None,
                 ),
                 created_at=now,
             )
@@ -221,6 +228,7 @@ class Resolver:
             for eid, entry in list(table.items()):
                 if now - entry.created_at > self._ttl:
                     del table[eid]
+                    self._ax_refs.get(scope, {}).pop(eid, None)
                     removed += 1
             if not table:
                 # 整表都过期了：连同 AX 引用一起丢掉，否则下次 resolve 会

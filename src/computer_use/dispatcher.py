@@ -225,6 +225,11 @@ class Dispatcher:
         degraded_from_ax: bool,
         degrade_note: str | None,
     ) -> ActionResult:
+        if target.channel == "ax" and target.ax_identity is not None:
+            from .ax.provider import validate_target
+
+            validate_target(target)
+
         # 0) UIA 的 scroll 有语义实现（``ScrollPattern``），走它就不必抢前台。
         #    为什么单独一支而不是把 scroll 塞进 SEMANTIC_ACTIONS：AX 侧没有等价物
         #    （macOS 滚屏只能注入滚轮事件），放进去会让 macOS 的滚动走进一条

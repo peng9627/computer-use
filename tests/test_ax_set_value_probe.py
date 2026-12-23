@@ -61,6 +61,14 @@ def test_secure_text_field_never_reports_set_value(monkeypatch):
     assert "set_value" not in node.actions
 
 
+def test_secure_subrole_survives_selection_without_value(monkeypatch):
+    el = _FakeEl(AXRole="AXTextField", AXSubrole="AXSecureTextField", AXValue="不可读")
+    builder = _builder(monkeypatch, settable=True)
+    node, = builder.select(builder.build_full(el))
+    assert node.password and node.real_role == "AXTextField" and node.subrole == "AXSecureTextField"
+    assert node.value is None and "value" not in node.to_dict() and "set_value" not in node.actions
+
+
 def test_button_is_not_probed_for_set_value(monkeypatch):
     """按钮的 AXValue 不是可写文本，探它只是白花一次 IPC。"""
     probed = []

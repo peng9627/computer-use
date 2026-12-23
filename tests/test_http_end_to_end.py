@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +15,7 @@ from computer_use.agent.llm import LLMConfig, LLMError, OpenAICompatibleClient
 from computer_use.voice.stt import SttConfig, TranscriptionClient
 
 
-def _make_handler(requests: list[dict[str, object]]):
+def _make_handler(requests: list[dict[str, object]], replies=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
             length = int(self.headers.get("Content-Length", "0"))
@@ -35,6 +37,11 @@ def _make_handler(requests: list[dict[str, object]]):
 
             if self.path == "/v1/audio/transcriptions":
                 response = {"text": "打开系统设置"}
+            elif replies is not None:
+                response = {"choices": [{"message": replies[len(requests) - 1]}]}
+                if len(requests) == 2:
+                    response["usage"] = {"prompt_tokens": 350, "completion_tokens": 30,
+                                         "total_tokens": 380, "other": "忽略"}
             else:
                 response = {"choices": [{"message": {
                     "role": "assistant",
@@ -56,9 +63,9 @@ def _make_handler(requests: list[dict[str, object]]):
 
 
 @contextmanager
-def _loopback_server():
+def _loopback_server(replies=None):
     requests: list[dict[str, object]] = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(requests))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(requests, replies))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -116,6 +123,42 @@ def test_chat_sends_json_and_parses_tool_calls_over_real_http():
     assert payload["model"] == "third-party-model"
     assert payload["messages"] == messages
     assert payload["tools"] == tools and payload["tool_choice"] == "auto"
+
+
+def test_agent_posts_synthetic_image_in_only_one_http_request(tmp_path):
+    from computer_use.agent.loop import Agent
+    from computer_use.vision.capture import _pixel_bgra_to_png
+
+    png = tmp_path / "synthetic.png"
+    _pixel_bgra_to_png(12, 12, bytes(range(48)) * 12, png)
+    cu = SimpleNamespace(
+        quick=lambda text: {"matched": False},
+        observe=lambda **kw: {"channel": "vision", "window_id": 9, "capture_id": "img1",
+                              "image_path": str(png)},
+        list_windows=lambda: [],
+    )
+    replies = [
+        {"tool_calls": [{"id": "get", "type": "function", "function": {
+            "name": "get_ui_tree", "arguments": '{"window_id":9,"force_vision":true}',
+        }}]},
+        {"tool_calls": [{"id": "list", "type": "function", "function": {
+            "name": "list_windows", "arguments": "{}",
+        }}]},
+        {"content": "完成"},
+    ]
+    with _loopback_server(replies) as (base, requests):
+        client = OpenAICompatibleClient(LLMConfig(base_url=base + "/v1", vision=True, timeout_s=5))
+        out = Agent(cu, client).run("看图并检查窗口")
+
+    assert out["ok"] and out["model_calls"] == len(requests) == 3
+    assert out["model_usage"] == [{"round": 2, "prompt_tokens": 350, "completion_tokens": 30,
+                                    "total_tokens": 380}]
+    bodies = [request["body"] for request in requests]
+    assert [b"data:image/png;base64," in body for body in bodies] == [False, True, False]
+    parts = json.loads(bodies[1])["messages"][-1]["content"]
+    assert base64.b64decode(parts[-1]["image_url"]["url"].split(",", 1)[1]) == png.read_bytes()
+    assert all(b"synthetic.png" not in body for body in bodies)
+    assert all(b"prompt_tokens" not in body for body in bodies)
 
 
 def test_real_http_401_maps_to_actionable_api_key_error():

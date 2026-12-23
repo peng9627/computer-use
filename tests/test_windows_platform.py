@@ -202,6 +202,12 @@ def test_shoot_win_bitmap_size_equals_window_rect(on_windows, tmp_path, monkeypa
     capture._shoot_win(1234, "png", out)
     assert capture._image_size(out) == (40, 30)
 
+    local = tmp_path / "crop.png"
+    capture._shoot_win(1234, "png", local, crop=(rect, Rect(130, 84, 12, 8)))
+    assert capture._image_size(local) == (12, 8)
+    with pytest.raises(ComputerUseError, match="已移动"):
+        capture._shoot_win(1234, "png", local, crop=(WIN.bounds, Rect(0, 0, 12, 8)))
+
     # 与 capture_window 同一条构造路径：scale 由输出宽反推
     cap = capture.Capture(
         path=out,

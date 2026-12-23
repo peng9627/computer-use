@@ -65,6 +65,7 @@ def test_quick_hit_short_circuits_before_any_model_call():
     out = Agent(cu, client).run("向下滚动三行")
     assert out["ok"] is True and out["handled_by"] == "quick"
     assert out["quick"]["value"] == "down:3"
+    assert out["model_calls"] == 0 and out["model_ms"] == []
     assert client.seen == []
 
 
@@ -146,6 +147,7 @@ def test_llm_error_is_returned_with_hint():
     client = FakeClient([LLMError("boom", "check config")])
     out = Agent(cu, client).run("hi")
     assert out["ok"] is False and out["error"] == "LLM_ERROR"
+    assert out["model_calls"] == 1 and out["rounds"] == 0
     assert out["hint"] == "check config"
 
 

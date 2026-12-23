@@ -32,7 +32,7 @@
 | 语音输出与悬浮控制 | ✅ macOS 实测 MCP `voice_speak`、系统 TTS 回环与悬浮面板开始 / 暂停；多会话列表、thread 隔离、队列隔离与关窗全局停止已有自动化测试；Windows 分支有自动化测试，待真机验收 |
 | 第三方模型与技能/插件 | ✅ 任意 OpenAI 兼容 Chat Completions 客户端已用本地回环 HTTP 验证；Agent Skill、Claude Code 插件清单与安装脚本已测；未对真实第三方服务或 Claude CLI 做端到端验证 |
 | 按窗口 / 按 pid 精准采集 | ✅ 真实数据验证（访达全量 11s → 按窗口收敛；pid 自动收敛到最靠前窗口） |
-| 视觉兜底（多模态看图 + 坐标登记） | ✅ **真机验证**：AX 优先自动降级，`v*` 登记后 `act` 走同一套安全校验 |
+| 按需视觉与节点复用 | macOS 已验证短时复用 AX 树、区域截图与坐标换算。自动选择会考虑耗时、预计模型调用次数和输入量 |
 | CDP 浏览器通道 | ✅ **真机验证**：example.com 37 节点，`c0` DOM 点击成功跳转 iana.org；`focus` 与 `click` 已分离；节点带 `actions`（按角色 + 属性推断，已验 press 真触发监听器、`type_text` 真改 value）；`c*` 句柄绑定 `target_id` 并 30s 过期 |
 | CDP 指针动作（`right_click` / `double_click` / `scroll`） | ✅ **真机验证**（headless Chrome + 自带事件记录页面）：右键得到 `[contextmenu, detail=0, button=2]` 且不混入普通 `click`；双击得到 `[click detail=1, click detail=2, dblclick detail=2]`；`scroll down:3` 使 `scrollY` 0→1932；容器内滚动作用在 `overflow:auto` 祖先上（`pane.scrollTop` 0→192）而窗口不动；滚到上下边界都报 `AT_EDGE`（容器 0→0 / 1380→1380） |
 | AXObserver 增量等待（`wait_change`） | ✅ **真机验证**：Chrome 窗口 resize → `AXWindowResized`（`registered=6`, 13ms 返回） |
@@ -98,7 +98,16 @@ cd /Users/yi/IdeaProjects/computer-use
 - 通用快捷键：`undo`、`copy`、`paste`、`cut`、`select all`、`zoom in`、`zoom out`
 - 继续滚动：上次成功滚动后 15 秒内说 `再来一次` 或 `again`；`a little more` 会把步长减半
 
-`act_sequence(steps=[...], observe_window_id=...)` 一次顺序执行最多 50 步。每步是 `{"text": "scroll down"}` 或 `{"element_id": "e3", "action": "press"}`，默认某步失败即停，并在需要时附带一份新的界面树。它省的是模型与工具之间的往返，安全性仍由每步自己的 `act` / `quick` 保证。
+`act_sequence` 一次顺序执行最多 50 步。每步可用 `{"text": "scroll down"}`、`{"element_id": "e3", "action": "press"}`，也可以指定窗口、角色与完整标题。默认失败即停，每步都经过原有安全检查。
+
+已知窗口、角色和唯一标题时，可把定位、操作与复查合并。下面用 MCP 参数示意。
+
+```text
+act_sequence(steps=[{"window_id":9,"role":"Button","label":"保存","action":"press"}],
+             observe_window_id=9, observe_query="已保存")
+```
+
+精确定位会实读节点，只支持 `press`、`focus`、`set_value`。重名、禁用、密码框或树不完整时拒绝操作。`snapshot` 是动作后的新节点结果，需核对预期状态。异步刷新时按需用 `wait_change` 再观察，复查失败时先确认结果，避免重复执行。模拟模型逐步请求定位、操作、复查、回答需要 4 轮，这个例子合并后只需 2 轮，实际次数取决于模型如何规划。
 
 ### 语音输入
 
@@ -191,8 +200,15 @@ computer-use-agent --text "在浏览器里打开搜索并查找今天北京的�
 | `COMPUTER_USE_LLM_API_KEY` | 第三方 API Key；不设置时回退读取 `OPENAI_API_KEY` |
 | `COMPUTER_USE_LLM_MODEL` | `gpt-4o-mini`；第三方服务通常要改成其模型名 |
 | `COMPUTER_USE_LLM_TIMEOUT_S` | `120` 秒 |
+| `COMPUTER_USE_LLM_VISION` | 独立 Agent 默认仅发文本。设为 `1` 才允许把截图发给配置的模型，需支持 Chat Completions 的 `image_url` |
+| `COMPUTER_USE_MODEL_ROUND_MS` | 可选，覆盖单次模型请求预计总耗时。独立 Agent 使用本次任务已完成请求的平均耗时，MCP 无宿主计时时默认估算 700 毫秒 |
+| `COMPUTER_USE_IMAGE_TOKENS` | 可选，用实际供应商的单图 Token 预算覆盖分块估算。另计图片坐标说明 |
 
 Agent 先尝试 `quick`，命中就不请求模型；未命中才进入默认最多 12 轮的模型循环。模型可调用 `list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence` 与 `wait_change`。`allow_risky` 不在工具参数白名单里，即使模型传了也会被拒绝，执行层固定为不自动放行危险动作；单次工具结果超过 12000 字符会截断并提示收窄查询。
+
+独立 Agent 在启用图片后还可调用 `register_points`。图片只随下一次模型请求发送，后续请求保留文字结果。上述两个成本参数在 MCP 服务和独立 Agent 进程中都可设置。
+
+独立 Agent 的 `model_calls` 包含失败的请求，`model_ms` 记录每轮从发出到收到完整响应的耗时，包含网络与等待首字的时间。`model_usage` 按轮列出服务商返回的输入、输出和总 Token 数，未上报的轮次会省略。工具耗时和观察方式见 `tool_calls`。MCP 外部宿主负责统计自己的模型请求。
 
 ### 技能与插件：任意 agent 装上就能用
 
@@ -244,43 +260,39 @@ codex plugin add computer-use-mcp@computer-use-mcp
    - 系统设置 → 隐私与安全性 → 辅助功能 → 添加 `.venv/bin/python`
 2. **屏幕录制**（窗口截图）— 当前状态：**已授予**
 
-未授予辅助功能时：`AXIsProcessTrusted()` 返回 false，AX 树为空。此时 `get_ui_tree`
-会自动降级到视觉通道（只需屏幕录制权限），并在结果里标注 `degraded_from` / `degraded_reason`。
+MCP 与独立 Agent 的观察入口在辅助功能无权限、树为空或查询无匹配时返回相应错误或提示。需要看图时可显式请求 `force_vision=true`，仍需屏幕录制权限。Python 底层 `ComputerUse.get_ui_tree` 为兼容旧调用保留原结构与自动降级行为。新代码可用 `ComputerUse.observe`。
 
-## 视觉兜底：为什么是「多模态看图」而不是 OCR
+### 按需选择节点或截图
 
-OCR 只能给文字，给不出「哪个是按钮、哪个是输入框」，对纯图标工具栏、自绘界面、
-地图/画布无能为力。而宿主 agent 的模型本身就是多模态的——把截图直接交给它，
-它就能回答「搜索框在 (1203, 186)」，不需要额外服务、不需要 API key。
-
-所以视觉通道被收敛成两步：
-
-1. `screenshot(window_id)` / `get_ui_tree(window_id, force_vision=true)` 返回**真正的图像内容**
-   （MCP `Image`），模型真的看得到画面；同时给出 `coordinate_system`（窗口 bounds、
-   pixel_size、scale、换算公式），让模型给的坐标能被确定性验证。
-2. 模型看图给出坐标后调 `register_points`，登记成 `v*` 编号。之后 `act` 与 AX 元素
-   走完全相同的流程：危险语义拦截 → 窗口边界校验 → 前台窗口校验 → 坐标注入。
+MCP 的 `get_ui_tree` 默认返回缩进文本 `tree`，保留编号、角色、文字、状态和动作。`compact=false` 返回含坐标的 `roots`。浏览器整窗优先使用可用的 CDP，局部区域使用 AX 或 UIA 的窗口坐标。知道要找什么时优先传 `query`，即使匹配为空也保留查询结果。
 
 ```text
-Windows：can_uia() 为真 → 直接返回 UIA 树（channel=uia）
-        UIA 不可用（缺 window_id / 桥接失败 / 桌面无权限） → 降级（channel=vision, degraded_reason=UIA_FAILED）
-
-macOS：AX 正常 → 直接返回 AX 树（channel=ax）
-        AX 无权限 / 树为空 / 树过瘦 → 自动降级（channel=vision, degraded_from=ax, degraded_reason=...）
-两边都不通 → 抛错，提示里同时写明语义侧原因与视觉侧原因
+get_ui_tree(window_id=9, query="role=button label=保存")
+get_ui_tree(window_id=9, region=[0,0,320,160], for_action=false)
+get_ui_tree(window_id=9, region=[0,0,320,160], force_vision=true, max_dimension=480)
+get_ui_tree(window_id=9, strategy="tree", refresh=true)
 ```
 
-浏览器窗口在这之前先探一次 CDP：开 `--remote-debugging-port` 就直接给真实 DOM 树，
-不开就静默放过。这一步必须在两个平台判定之前——Windows 上 `can_accessibility()` 恒假，
-放在它后面就永远跑不到，而 CDP 是绕开桌面边界（注入要前台、截图要看得见桌面）的唯一通道。
+`region` 用窗口左上角为原点，依次给出逻辑坐标 x、y、宽和高。节点按中心点过滤。图片在本地裁剪后编码，越界或裁剪失败不会改发整窗。看颜色、图标、画布时可直接指定 `force_vision=true`。MCP 直接返回图片和 `coordinate_system`，无需重复调用 `screenshot`。观察入口默认限制长边 1280 像素，0 表示原图。实际大小以 `pixel_size` 为准，Windows GDI 暂不缩放。
+
+MCP 默认 `balanced`，无查询的复杂界面可能返回图片。需要严格只取节点时传 `strategy="tree"`。只阅读时传 `for_action=false`，准备操作时保留默认值。如果节点已有可执行动作，用图片定位通常还要登记坐标，估算时为此多算一次模型请求。独立 Agent 在节点正文超过单次工具返回上限时，也为收窄查询预留一轮。选择过程在本地完成，无需另问模型。
+
+| 策略 | 每节约 1 个输入 Token 愿意多等的毫秒数 |
+|---|---:|
+| `speed` | 0.04 |
+| `balanced` | 0.2 |
+| `economy` | 0.8 |
+
+两种方案都按「剩余采集耗时 + 输入 Token × 权重 + 额外请求数 × 一轮请求耗时」比较。图片的估算值低于节点方案的 80% 才切换。首次已花的取树时间不重复计入。固定区域可参考最近 10 秒同窗口、同预算的样本，在快照不可复用时跳过慢采集。已知变化会使样本失效。已发现密码框或截断的节点结果不自动切图。敏感界面请始终用 `strategy="tree"`。
+
+`observe_ms` 是本次本地观察耗时。`estimate` 只在比较两种方式时提供，文本按 UTF-8 每 3 字节约 1 Token 加 60 估算。图片按 macOS 2 倍、Windows 1 倍预估像素，每个 32 × 32 像素分块按 1.5 Token 加总，另加 180 表示元数据，缺少截图耗时样本时按 120 毫秒估算。这些是可校准的选择依据，实际计费以模型服务为准。
 
 > [!NOTE]
-> 登记而不是直接点击，是为了保留可审计性与可重试性：模型说「点 (500, 300)」我们记录成节点，
-> 再由 dispatcher 统一校验。越界的点进 `rejected` 列表，不拖垮同批其余坐标。
+> 坐标登记后仍由执行层校验。普通窗口越界点会进入 `rejected` 列表。使用原图编号时，任一点超出图像范围都会拒绝整批登记，请核对原图尺寸。
 
 > [!TIP]
 > 坐标默认按**全局逻辑坐标**给（与 `list_windows` 的 bounds 同系，无需理解 Retina 缩放）。
-> 若模型习惯按截图像素给（原点窗口左上），传 `pixel=true` 由服务换算。
+> 按图内像素登记时传 `register_points(window_id=9, capture_id="img1", pixel=true, points=[...])`，使用实际返回的编号。原图的坐标信息最多保留 30 秒和最近 8 张，局部图必须带编号。随后可对 `v*` 执行 `act`。
 
 ## Windows 语义通道（UIA）
 
@@ -433,9 +445,9 @@ get_ui_tree(window_id=360, query='label="scroll down"')    # 值带空格用引�
 
 字段可用 `role` / `label` / `value` / `id` / `subrole`；`role` 同时接受标准化角色（`BUTTON`）与原始 AX 角色（`AXButton`）。不支持正则。
 
-三条行为保证：`e*` 编号**原样保留不重排**（重排会让旧句柄静默指到别的元素）；`node_count` 仍是全量（它决定「树多大、要不要转视觉」）；0 命中会附 `note` 指路而不是丢一棵空树回来。
+筛选同一快照时保留原有 `e*` 编号，`node_count` 仍表示采集的节点总数。AX 和 UIA 没有命中时会附上 `note` 给出查询建议。
 
-`query` 优化的是**上下文成本，不是采集耗时**——采集期不剪枝，因为表格 Cell/Row 的文本会被折叠成 label，按角色预判子树里有没有命中会静默漏掉。CDP 通道的节点是扁平列表，只做一层筛选；视觉通道没有树，结果里会写 `query_ignored`。
+首次 `query` 仍需采集节点，后续可在同一份快照中改查其他控件。macOS 仅复用最近一个窗口的 AX 快照，最多 2 秒。界面通知、动作、窗口或采集预算变化、切换会话、超时都会触发重读。无法订阅时每次实读，UIA 和 CDP 也每次实读。看 `cached` 和 `revision` 可判断是否复用，`refresh=true` 可强制重读。CDP 只筛选一层，显式请求图片时会提示 `query_ignored`。
 
 ## 控制返回体积（`max_nodes` / `max_depth` / `text_limit`）
 
@@ -458,8 +470,7 @@ get_ui_tree(window_id=360, text_limit=120)       # 单字段文本截到 120 字
 按它调那一个参数，不要两个一起盲试。
 
 > [!IMPORTANT]
-> 预算是**输出侧**的：收紧它不会减少 IPC 次数，省的是返回体积与上下文 token，不是时间。
-> 想省采集时间只能用 `query`（仍是全量采集）搭配窄化 `window_id`，或直接 `force_vision=true` 换通道。
+> 收紧预算可以控制返回体积，但首次采集仍可能较慢。优先指定窗口，复用快照时保持采集预算一致。
 
 ## 只有 pid 时怎么拿到 window_id
 

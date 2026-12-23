@@ -60,11 +60,11 @@ macOS 上语音转写默认走系统 `Speech.framework`（`COMPUTER_USE_STT_PROV
 
 ## 快 → 慢的选择顺序
 
-1. `permissions` —— 本轮第一次操作前确认辅助功能 / 屏幕录制权限（`ok: true`）。
-2. `list_windows` —— 拿 `window_id`、`pid`、应用名与窗口 bounds。
-3. `get_ui_tree(window_id=..., query="...")` —— 取带 `e*` 编号的节点树。**知道要找什么就传
-   `query`**（大小写无关子串，或 `role=button` / `label=保存` 这类字段限定）。节点上的
-   `actions` 是它支持的动作，照着用。
+1. 首次需要确认权限时可将 `permissions` 与 `list_windows` 放在同一轮，按使用的通道检查权限。
+2. 窗口未知时用 `list_windows` 拿 `window_id`、`pid`、应用名与窗口 bounds。明确的快命令可直接用第 4 步。
+3. 需要定位时用 `get_ui_tree(window_id=..., query="...")`。已知名称优先传 `query`，可组合
+   `role=button label=保存`。默认 `tree` 用缩进表示层级，按节点的 `actions` 操作。
+   需要坐标传 `compact=false` 取 `roots`。已知唯一完整标题和角色可直接用下面的 `act_sequence`。
 4. `quick("...")` —— 固定句式不经过模型直接执行：
 
    - 滚动：`向下滚动三行` / `scroll down 3` / `下一页` / `上一页` / `滚到底` / `滚到顶`
@@ -76,22 +76,24 @@ macOS 上语音转写默认走系统 `Speech.framework`（`COMPUTER_USE_STT_PROV
    - 15 秒内 `再来一次` / `again` / `a little more`（减半）重复上一次滚动
 
    返回 `matched: false` 表示不是快命令：**别再换句式重试**，改用 `act`。
-5. `act_sequence(steps=[...], observe_window_id=...)` —— 连续几步中间不需要看结果时，一次调用做完，
-   并顺手取回新树。每步 `{"element_id": "e3", "action": "press"}` 或 `{"text": "scroll down"}`；
-   某步失败默认立即停止（`stop_on_error: true`）。
+5. 已确定的步骤尽量合并。例子为 `act_sequence(steps=[{"window_id":9,"role":"Button","label":"保存","action":"press"}], observe_window_id=9, observe_query="已保存")`。
+   精确定位仅支持 `press`、`focus`、`set_value`，重名或节点不完整时拒绝执行。也可用
+   `{"element_id":"e3","action":"press"}` 或 `{"text":"scroll down"}`。默认失败即停，核对返回的 `snapshot`。
 6. `act(element_id, action, value=...)` —— 单步动作：`press` / `set_value` / `focus` /
    `increment` / `decrement`（语义通道），`click` / `double_click` / `right_click` / `scroll` /
    `drag` / `type_text` / `key_press`（注入通道）。文本输入优先 `set_value`，需要键盘时再 `type_text`。
-7. `wait_change(window_id=..., timeout=1)` —— 等界面变化；超时不代表失败，直接重取树即可。
+7. 只有预期异步刷新时才需要 `wait_change(window_id=..., timeout=1)`。超时可用 `refresh=true` 重读。
 
 `e*` / `v*` / `c*` 编号 30 秒过期，还会随界面变化失效：遇到 `STALE_ELEMENT`、或者刚做完会改界面的
-动作（点击、提交、跳转）后，都要重新 `get_ui_tree`，不要拿旧编号继续点。
+动作（点击、提交、跳转）后，使用最新的 `snapshot` 或重新 `get_ui_tree`，不要拿旧编号继续点。
 
 ## 需要时
 
-- **看屏幕（视觉兜底）**：`get_ui_tree(window_id=..., force_vision=True)` 返回截图路径与坐标说明；
-  有看图能力就看 `screenshot(window_id=...)`，然后 `register_points(window_id=..., points=[...], pixel=true)`
-  得到 `v*` 编号，再 `act("v1", "click")`。像素到逻辑坐标按返回的 `scale` 换算，不要手算。
+- **选择观察方式**。默认 `balanced` 兼顾耗时、额外模型调用和输入量。只阅读传 `for_action=false`。
+  指定局部范围用 `region=[x,y,width,height]`，相对窗口左上角的逻辑坐标。敏感界面或纯文本模型传 `strategy="tree"`。
+- **看颜色、图标或画布**。支持图片时可用 `get_ui_tree(window_id=..., force_vision=true, region=[...])` 直接取图。
+  已收到图片无需再调 `screenshot`。用 `register_points(window_id=..., capture_id="原图编号", points=[...], pixel=true)`
+  登记图内像素坐标，得到 `v*` 后再用 `act`，不要手算偏移或缩放。
 - **语音输入**：`voice_listen(execute=true)` —— 录音 → 转写 → `quick`。返回 `matched: true` 表示已执行；
   返回 `needs_model: true` 表示这句话不是快命令，**由你**照常规划（不要再调 `voice_listen`）。
   只想转写就传 `execute: false`。没有麦克风时让用户用 CLI：`computer-use-voice listen --file speech.wav`。

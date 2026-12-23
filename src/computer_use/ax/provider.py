@@ -16,6 +16,7 @@ from ..types import (
     ErrorCode,
     Rect,
     Role,
+    Target,
     TreeSnapshot,
     TreeNode,
     WindowInfo,
@@ -186,28 +187,46 @@ def get_attrs(el, attrs: tuple[str, ...] | list[str]) -> dict[str, Any] | None:
     return out
 
 
-def get_bounds(el) -> Rect | None:
-    """AXPosition/AXSize 是 AXValue 包装，必须解包成 CGPoint/CGSize。"""
-    AS = _AS()
-    plat.require_accessibility()
-    import Quartz
-
-    pos = get_attr(el, A_POSITION)
-    size = get_attr(el, A_SIZE)
+def _decode_bounds(pos, size) -> Rect | None:
     if pos is None or size is None:
         return None
-
-    ok_p, pt = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
-    ok_s, sz = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+    AS = _AS()
+    try:
+        ok_p, pt = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+        ok_s, sz = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+    except Exception:
+        return None
     if not (ok_p and ok_s):
         return None
+    return Rect(x=float(pt.x), y=float(pt.y), width=float(sz.width), height=float(sz.height))
 
-    return Rect(
-        x=float(Quartz.CGPointMake(pt.x, pt.y).x),
-        y=float(pt.y),
-        width=float(sz.width),
-        height=float(sz.height),
+
+def validate_target(target: Target) -> None:
+    """操作前只回读目标控件，发现变动就拒绝沿用旧坐标或语义引用。"""
+    attrs = (A_ROLE, A_SUBROLE, A_TITLE, A_DESC, A_ENABLED, A_POSITION, A_SIZE)
+    current = get_attrs(target.native, attrs)
+    if current is None:
+        current = {name: get_attr(target.native, name) for name in attrs}
+    identity = (
+        str(current.get(A_ROLE) or ""),
+        str(current.get(A_SUBROLE) or ""),
+        str(current.get(A_TITLE) or current.get(A_DESC) or ""),
     )
+    enabled = current.get(A_ENABLED)
+    if (identity != target.ax_identity or (enabled is not None and not enabled)
+            or (target.bounds is not None
+                and _decode_bounds(current.get(A_POSITION), current.get(A_SIZE)) != target.bounds)):
+        raise ComputerUseError(
+            ErrorCode.STALE_ELEMENT,
+            f"控件 {target.element_id} 已变化、禁用或不可读",
+            "用 get_ui_tree(refresh=true) 重新定位",
+        )
+
+
+def get_bounds(el) -> Rect | None:
+    """AXPosition/AXSize 是 AXValue 包装，必须解包成 CGPoint/CGSize。"""
+    plat.require_accessibility()
+    return _decode_bounds(get_attr(el, A_POSITION), get_attr(el, A_SIZE))
 
 
 def _label(el, want_value: bool = True) -> tuple[str, str | None]:
@@ -437,20 +456,7 @@ class _Builder:
 
     def _read_bounds(self, el) -> Rect | None:
         """带缓存的 bounds 读取。AXPosition/AXSize 是两次独立 IPC。"""
-        AS = _AS()
-
-        pos = self._a(el, A_POSITION)
-        size = self._a(el, A_SIZE)
-        if pos is None or size is None:
-            return None
-        try:
-            ok_p, pt = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
-            ok_s, sz = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
-        except Exception:
-            return None
-        if not (ok_p and ok_s):
-            return None
-        return Rect(x=float(pt.x), y=float(pt.y), width=float(sz.width), height=float(sz.height))
+        return _decode_bounds(self._a(el, A_POSITION), self._a(el, A_SIZE))
 
     def build_full(self, el, depth: int = 0) -> TreeNode:
         """采集完整 AX 树（不做白名单/透明容器裁剪），供选择逻辑使用。
@@ -491,13 +497,13 @@ class _Builder:
             label = str(desc) if desc else ""
         raw_value = self._a(el, A_VALUE)
         value = str(raw_value) if isinstance(raw_value, (str, int, float)) else None
-        secure = ax_role in _SECURE_ROLES
+        subrole = self._a(el, A_SUBROLE)
+        secure = ax_role in _SECURE_ROLES or str(subrole) in _SECURE_ROLES
         if secure:
             # 密码框一律不给值，也不拿值当「无名叶子存活依据」
             value = None
         enabled = self._a(el, A_ENABLED)
         focused = self._a(el, A_FOCUSED)
-        subrole = self._a(el, A_SUBROLE)
 
         node.role = ROLE_MAP.get(ax_role) or Role.UNKNOWN
         node.label = label
@@ -601,8 +607,8 @@ class _Builder:
         # 2. 未映射到白名单的新角色（SwiftUI / Electron 变体）：只要真有动作就保留，
         #    否则新增控件会在模型眼里凭空消失。
         if not children and not label and value is None:
-            if full.real_role in _SECURE_ROLES:
-                label = full.real_role
+            if full.password:
+                label = full.subrole or full.real_role
             elif (role in _INTERACTIVE_ROLES or role is Role.UNKNOWN) and full.has_action:
                 label = full.real_role or "(unnamed)"
             else:
@@ -634,6 +640,9 @@ class _Builder:
         return TreeNode(
             element_id=eid,
             role=full.role,
+            real_role=full.real_role,
+            subrole=full.subrole,
+            native_label=full.label,
             label=(full.label if keep_label else label) or ("web content (use CDP)" if keep_label else ""),
             value=self._clip(full.value),
             enabled=full.enabled,

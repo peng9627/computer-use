@@ -173,7 +173,7 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 ### 5.2.2 定向查询：只裁输出，不裁采集
 
 树动辄几百节点，模型其实只关心「那个叫保存的按钮在哪」。`get_ui_tree(query=...)`
-把这一步下推到服务端，**省的是上下文 token，不是采集耗时**——这是刻意取舍，原因在下面。
+在服务端筛选。首次读取仍需采集窗口，后续查询在有效的 AX 快照里筛选即可。
 
 语法：自由词（多个即 AND）+ 字段限定 `role=/label=/value=/id=/subrole=`，值可加 `"` `'` `[` `(`
 包裹以容纳空格；大小写无关子串匹配，**不支持正则**（避免调用方给出一条灾难性回溯的表达式）。
@@ -182,7 +182,7 @@ ID 格式：`e<递增序号>`，会话内唯一，**跨刷新不复用**。
 以及命中节点自身命中的子节点。三条必须做对的地方：
 
 1. **编号原样保留，绝不重新编号**。`e*` 是句柄，重排会让调用方手里的旧号静默指到别的元素
-2. **`node_count` 保留全量**。它是判断「树有多大 / 该不该转向视觉」的唯一依据，不能被裁剪结果改写
+2. **`node_count` 保留全量**。决策使用实际输出的精简节点大小，结合采集延迟和额外模型调用次数
 3. **0 命中要显式说明**，附一条 `note` 指路（放宽词、去看 `channel`、或改 `force_vision`），
    而不是返回一棵空树让调用方自己猜
 
@@ -331,13 +331,13 @@ flowchart LR
 
 ### 6.3 视觉节点化：坐标登记而非内建识别
 
-视觉通道**不做文字识别**。OCR 只能给文字，给不出控件语义，对纯图标工具栏、自绘界面、
-地图/画布无能为力；而宿主 agent 的模型本身就是多模态的，把截图交给它即可。
+视觉通道把指定窗口或局部区域的图片交给支持图片输入的模型。纯文本模型使用语义节点。
+语音识别和朗读由独立的语音组件处理，模型无需支持音视频输入或语音合成。
 
 所以本服务只负责两件事：
 
 1. 把截图作为**真正的图像内容**（MCP `Image`）返回，并附 `coordinate_system`：
-   `window_bounds` / `pixel_size` / `scale` / `formula = global = window_origin + pixel / scale`。
+   `window_bounds` / `image_bounds` / `pixel_size` / `scale` / `formula = global = image_bounds.origin + pixel / scale`。
    `get_ui_tree` 降级到视觉时直接返回 `[Image, 元数据]`：图片随结果一次到位，
    模型不需要再调一次 `screenshot`（两跳且容易断）。内部字段 `image_path` 只用于传输，
    工具层把它换成 `Image` 后从元数据里剔除——同时给路径与二进制会让模型困惑该用哪个。
@@ -348,9 +348,9 @@ flowchart LR
 
 - 只给 x/y 时按 `DEFAULT_POINT_RADIUS = 12pt` 造一个小框，点击落点就是那个点
 - 越界框**收缩**进窗口（贴边按钮是常态），完全在窗口外才抛 `OUT_OF_BOUNDS`
-- 单点失败只进 `rejected` 列表，同批其余坐标照常登记
+- 普通窗口越界点进入 `rejected`。使用原图编号时，任一点超出原图范围会整批拒绝
 - 模型自报的 role 不能盲信：非法值退化为 `Role.UNKNOWN`，避免污染危险语义判定
-- `pixel=true` 时才按截图像素换算，两种坐标系绝不混用
+- `pixel=true` 搭配 `capture_id` 直接使用原图坐标与比例，局部图片不允许按整窗重新换算
 
 ### 6.4 安全检查（四道）
 
@@ -596,14 +596,14 @@ flowchart TD
 |---|---|---|
 | `permissions` | 无 | 辅助功能 / 屏幕录制授权状态 |
 | `list_windows` | `include_offscreen?` | `window_id / pid / app / title / bounds` |
-| `get_ui_tree` | `pid?`、`window_id?`、`force_vision?`、`max_dimension?`、`query?`、`max_nodes?`、`max_depth?`、`text_limit?` | 压缩树 + `channel` + `truncated` + `truncated_reason` + `guidance`；视觉降级时为 `[Image, 元数据]` |
+| `get_ui_tree` | `pid?`、`window_id?`、`query?`、`region?`、`strategy?`、`for_action?`、`compact?`、`refresh?`、`force_vision?`、`max_dimension?`、`max_nodes?`、`max_depth?`、`text_limit?` | 默认 `tree`，`compact=false` 返回 `roots`，图片返回 `[Image, 元数据]` |
 | `act` | `element_id`、`action`、`value?`、`allow_risky?`、`verify?`、`quiet?` | 结果 + 通道 + `degraded` + `injected_point` + `change` |
 | `quick` | `text`、`pid?`、`window_id?`、`allow_risky?`、`quiet?`、`verify?` | `matched` + 命中时的意图、动作、窗口与执行结果；未命中不产生副作用 |
 | `act_sequence` | `steps`、`allow_risky?`、`verify?`、`quiet?`、`stop_on_error?`、`observe_window_id?`、`observe_query?` | `ok / executed / total / stopped_early / steps / elapsed_ms`，可选 `snapshot` |
 | `voice_listen` | `max_seconds?`、`language?`、`execute?`、`allow_risky?` | `transcript` + `matched` + 命中时的执行结果；未命中时 `needs_model=true` |
-| `screenshot` | `window_id`、`fmt?`、`max_dimension?` | 路径 + 逻辑 bounds + `scale_check` |
+| `screenshot` | `window_id`、`fmt?`、`max_dimension?` | 图片 + `capture_id` + 逻辑 bounds + `scale_check` |
 | `wait_change` | `pid?`、`window_id?`、`timeout?`、`notifications?` | `registered / timed_out / count / changes` |
-| `register_points` | `window_id`、`points`、`pixel?`、`max_dimension?` | `v*` 编号 + `rejected` |
+| `register_points` | `window_id`、`points`、`pixel?`、`capture_id?`、`max_dimension?` | `v*` 编号 + `rejected` |
 
 每个工具都声明了 `ToolAnnotations`：`permissions` / `list_windows` / `get_ui_tree` 为
 `readOnlyHint + idempotentHint`；`act` / `quick` / `act_sequence` / `voice_listen` 标
@@ -801,7 +801,7 @@ computer-use/
 | vision.capture / coords | 已实现，真机验证（含 `right_click` / `double_click` / `triple_click` / `middle_click` / `scroll` / 多修饰键 / `fmt=png|jpeg|jpg|tiff` 四格式像素尺寸）；中键与三击用 `CGEventTap` 被动监听系统事件流验证（`clickState` 递到 3、`buttonNumber == 2`、无左键混入）；`drag` 已在 macOS 真机验证（文本编辑文档内拖拽选区，305ms，回读 `AXSelectedText` 从空变非空）；`activate` 两条路都验过：同应用两窗口时 z-order `[782,754]→[754,782]` 且前台未变，而对 `AXHelpTag`（`AXRaise`→-25206、`AXFocused`→-25205）如实报 `NOT_QUIET_CAPABLE`——本次修掉了「不检查 AX 返回码、把被拒写入报成 ok」（Windows 侧 `drag` 仍仅单测：沙箱 `SendInput` 全拒 `ERROR_ACCESS_DENIED(5)`，属环境限制；但走查中发现并修掉了两处 Windows 拖拽缺陷：中间帧像素直塞 `MOUSEEVENTF_ABSOLUTE` 的 0..65535 空间（轨迹全塌在屏幕左上角），以及 `ABSOLUTE` 单独使用时只映射主屏、与 `SetCursorPos` 的虚拟桌面坐标混用会把副屏起点搬到主屏边缘）；`fmt` 走白名单（`png/jpeg/jpg/tiff`），脏值在调 screencapture 前就拒绝 |
 | resolver / dispatcher | 已实现，macOS 最近一轮 789 passed / 11 skipped（11 项跳过全是「需要 Windows 与 Windows PowerShell 5.1」的 UIA 集成用例）；Windows 侧此前 700 passed / 6 skipped（6 项跳过全因缺 pyobjc，是 macOS 专属用例）。覆盖降级、焦点等价、幽灵窗口、视觉坐标登记、CDP、CDP 节点动作推断、AXObserver、注入动作、TIFF 像素定位、安静模式、句柄 TTL、审计接线、拖拽端点校验、AX 元素指针动作投影、临时目录回收、死导入扫描、采集停爬等价性、元素身份键、UIA 层级还原与通道分流、UIA 降级来源标记、Windows 侧 CDP 优先级、权限 `ok` 的平台分支、树查询裁剪（AX / CDP / 视觉三通道）、采集预算与截断原因、工具注解、`set_value` 可写性探测、截图硬水位、`type_text` 键盘落点校验、动作三态不降级、截图几何 fail-closed、中键与三击的事件参数与越界拒绝、真机 WPF ScrollPattern 的「可滚才报 / 百分比变化 / 边界不降级」三态、CDP JS 异常上抛、CDP 滚动边界 `AT_EDGE`、降级链失败时保留原动作名、Windows `drag` 中间帧归一化、快命令、批量动作、语音端点与提前转写、OpenAI 兼容 HTTP 环回、技能/插件清单 |
 | mcp_server | 已实现，10 个工具，工具层端到端验证（新增 `quick` / `act_sequence` / `voice_listen`） |
-| 视觉兜底（多模态看图 + register_points） | 已实现，真机验证（AX 优先自动降级） |
+| 节点与按需视觉 | MCP 与独立 Agent 共用 `observe`。按剩余采集耗时、预计额外模型往返和输入量选择节点或图片。macOS 已验证区域裁剪、缩放和原图坐标登记 |
 | CDP 通道 | 已实现，真机验证（example.com 37 节点；`c0` DOM 点击 → 页面真实跳转 iana.org）；`focus` 与 `click` 已分离，`c*` 句柄绑定 `target_id` 并 30s 过期；节点带 `actions`（按角色 + `focusable`/`disabled`/`readonly` 推断，见 §7.5，真机核对 press 真触发监听器、`type_text` 真改 value、禁用控件不报） |
 | AXObserver 变更等待 | 已实现，真机验证（Chrome resize → `AXWindowResized`，注册 6 条，13ms 返回） |
 | 注入后变化校验（`verify`） | 已实现，真机验证（打字 0.00477 / 放大 0.01302 / 静帧 0.0 / 点偏 0.0）；AX 语义动作同样生效 |
@@ -924,9 +924,10 @@ computer-use/
 
 - ~~视觉节点化选型：优先 Vision framework `VNRecognizeTextRequest`（系统自带，无外部依赖）~~
   → 已定为：不内建识别，截图以 MCP `Image` 返回，由宿主 agent 的多模态模型给坐标
-- ~~树缓存失效策略：按窗口订阅 AXObserver，还是按次拉取全量~~
-  → 已定为：不缓存树。`wait_change` 用 AXObserver 阻塞等待，变更后由调用方重读；
-  事件只用于「什么时候读」，不用于「读多少」——增量同步子树的收益抵不上一致性校验的复杂度
+- MCP 与独立 Agent 仅在同一会话、窗口和采集预算下复用最近一棵 AX 树，最长 2 秒。
+  采集前订阅 AXObserver，下一次读取时检查通知。收到变化、执行动作或主动刷新时整棵失效。
+  订阅失败、空树、幽灵窗口、UIA 和 CDP 均不复用。动作前再核对 AX 目标的原生角色、标题、可用状态和位置。
+  `wait_change` 仍可用于异步更新，日常查询无需启动持续轮询或连续截图。
 - ~~是否需要对"点击后界面变化"做一致性校验（操作前后截图 diff），防止无声点偏~~
   → 已定为：做，但**默认关闭、按需 `verify=true`**，且「没变化」只标注不抛错。
   抛错会诱发重复点击危险按钮。实现上用 `sips` 降采样 + 亮度通道比对，不引入图像库；
@@ -1040,7 +1041,7 @@ computer-use/
 
 ### 16.2 批量动作
 
-`act_sequence` 在**一次 MCP 调用**里循环执行，最多 50 步。每步 `{"text": ...}` 调 `quick`，或 `{"element_id", "action", "value"}` 调 `act`；参数与安全检查没有旁路。默认 `stop_on_error=true`，某步未命中或报错就停止并把 `executed / total / stopped_early` 交回；不做回滚，也不自动重试。
+`act_sequence` 在一次 MCP 调用里执行最多 50 步。每步可传 `text` 调 `quick`，或传 `element_id` 和 `action` 调 `act`。对 `press`、`focus`、`set_value`，还可以用 `window_id`、`role` 和完整 `label` 现场匹配唯一可执行控件，再走原有的 `act` 校验。默认 `stop_on_error=true`，失败即停，返回 `executed / total / stopped_early`。已完成的步骤不会回滚或重试。
 
 调用方可传 `observe_window_id` 与 `observe_query`，动作后附带一次新的 `get_ui_tree`，省掉「执行—再看界面」的额外往返。批量只适合同一观察结果下已经确定的连续动作；中间点击会改界面时，后续 `e*` 句柄可能已过期，正确做法是拆段并依靠 `snapshot` 重新规划，而不是靠重试掩盖失效编号。
 
@@ -1061,6 +1062,8 @@ computer-use/
 `Agent.run(text)` 先尝试一次 `quick`。命中或安全层拒绝都立即结束，不再请求模型；只有未命中（或没有前台窗口导致 `WINDOW_NOT_FOUND`）才进入模型循环。循环给模型六个工具：`list_windows`、`get_ui_tree`、`act`、`quick`、`act_sequence`、`wait_change`。工具名、参数都过白名单；`allow_risky` 不在白名单且永远不会传给执行层，模型传了返回 `ARGUMENT_NOT_ALLOWED`。这是“模型可决定做什么、不能替用户放行危险动作”的边界。
 
 默认最多 12 轮，单条工具结果超过 12000 字符就截断并提示用 `query` / `max_nodes` 收窄。工具返回的 `ComputerUseError` 变成结构化结果供模型改路，`LLMError` 则终止并给出服务地址、API Key、模型名或 `/v1` 后缀的可执行提示。`computer-use-agent --text` 和 `voice listen --agent` 都只是这个循环的入口，不另写一套工具逻辑。
+
+默认只有文本工具。显式设置 `COMPUTER_USE_LLM_VISION=1` 后，独立 Agent 增加 `register_points` 和图片参数。同一批工具全部回填后，按 `image_url` 发送一次图片。下一轮起只保留文字。选择图片时，坐标登记可能增加一轮请求。选择节点时，若精简正文已经超过工具返回上限，也为重新查询预留一轮。`model_calls` 统计请求次数，`model_ms` 记录完整请求耗时。
 
 ### 16.5 技能与插件打包
 

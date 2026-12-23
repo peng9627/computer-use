@@ -63,20 +63,21 @@ class Capture:
     geometry_ok: bool = True
     #: ``geometry_ok=False`` 时的成因说明（没完整落屏 / 与所有屏都不相交）。
     geometry_note: str = ""
+    #: 实际成图范围，使用全局逻辑坐标。空值代表整窗。
+    region: Rect | None = None
 
-    #: 截图原点是窗口左上角（CGWindowID 模式），因此逻辑偏差为零。
-    #: 若改用区域截图模式，需在此记录区域 origin。
-    #: 多屏混用时 scale 必须是**窗口所在那块屏**的 scale —— 这里用像素宽度反推，
-    #: 天然满足；若改用屏幕级 scale，跨屏会差一倍。
+    @property
+    def image_bounds(self) -> Rect:
+        return self.region or self.window.bounds
 
     def pixel_to_logical(self, px: float, py: float) -> Point:
-        """窗口内像素坐标 → 全局逻辑坐标。"""
-        return pixel_to_logical(self.window.bounds, self.scale, px, py)
+        """以成图区域的左上角为原点，换算为全局逻辑坐标。"""
+        return pixel_to_logical(self.image_bounds, self.scale, px, py)
 
     def logical_to_pixel(self, x: float, y: float) -> Point:
         return Point(
-            x=(x - self.window.bounds.x) * self.scale,
-            y=(y - self.window.bounds.y) * self.scale,
+            x=(x - self.image_bounds.x) * self.scale,
+            y=(y - self.image_bounds.y) * self.scale,
         )
 
     @property
@@ -86,8 +87,8 @@ class Capture:
     @property
     def native_scale(self) -> float:
         """设备倍率（像素/点）。降采样后仍报告真实设备倍率。"""
-        if self.native_width and self.window.bounds.width > 0:
-            return self.native_width / self.window.bounds.width
+        if self.native_width and self.image_bounds.width > 0:
+            return self.native_width / self.image_bounds.width
         return self.scale
 
     @property
@@ -106,7 +107,7 @@ class Capture:
         d: dict[str, Any] = {
             "path": str(self.path),
             "window_id": self.window.window_id,
-            "bounds": self.window.bounds.to_dict(),
+            "bounds": self.image_bounds.to_dict(),
             "pixel_size": {"width": self.pixel_width, "height": self.pixel_height},
             "scale": round(self.scale, 4),
         }
@@ -432,11 +433,23 @@ def normalize_format(fmt: str | None) -> str:
     return value
 
 
+def region_bounds(window: Rect, region: list[int]) -> Rect:
+    """窗口左上角为原点，越界直接拒绝，不能静默扩大截取范围。"""
+    if not isinstance(region, list) or len(region) != 4 or any(type(v) is not int for v in region):
+        raise ComputerUseError(ErrorCode.UNRESOLVABLE, "region 需要四个整数 [x,y,width,height]")
+    x, y, width, height = region
+    if (min(x, y) < 0 or min(width, height) <= 0
+            or x + width > window.width or y + height > window.height):
+        raise ComputerUseError(ErrorCode.OUT_OF_BOUNDS, "region 超出窗口或尺寸无效")
+    return Rect(window.x + x, window.y + y, width, height)
+
+
 def capture_window(
     window_id: int,
     out_dir: Path | None = None,
     fmt: str = "png",
     max_dimension: int | None = None,
+    *, region: list[int] | None = None,
 ) -> Capture:
     """按窗口 ID 截图。
 
@@ -457,6 +470,7 @@ def capture_window(
     require_screen_recording()
 
     win = get_window(window_id)
+    area = region_bounds(win.bounds, region) if region is not None else None
     # 几何校验必须在截图**之前**做：窗口只有一部分在屏内时，截出来的是屏内
     # 那部分，而 scale 仍按完整逻辑宽算，于是整张图的坐标被系统性放错比例。
     # 这里只标记不报错（截图本身对「读文字」仍可用），由需要坐标的调用方
@@ -467,13 +481,23 @@ def capture_window(
     target_dir.mkdir(parents=True, exist_ok=True)
     # 先清理旧图再截新的：长时间运行的会话里这一步防止磁盘被慢慢吃满。
     prune_shots(target_dir)
-    out = target_dir / f"win{window_id}_{int(time.time() * 1000)}.{fmt}"
+    out = target_dir / f"win{window_id}_{time.time_ns()}.{fmt}"
 
     # 窗口 ID 是 Win32 HWND，若它是输入桌面上的句柄，必须在那个桌面存活期间截图，
     # 否则 GetWindowDC 会失败。所以目标窗口的枚举也在这段里做完（win 已在上面取）。
     started = time.perf_counter()
     try:
-        native = _shoot(window_id, fmt, out, limit)
+        if area is None:
+            native = _shoot(window_id, fmt, out, limit)
+        elif _is_win():
+            _shoot_win(window_id, fmt, out, crop=(win.bounds, area))
+            native = None
+        else:
+            native = _shoot_mac_cg(window_id, fmt, out, limit, crop=(win.bounds, area))
+            if not native:
+                raise ComputerUseError(ErrorCode.INTERNAL, "局部截图失败，未改截整窗")
+        if area is not None and get_window(window_id) != win:
+            raise ComputerUseError(ErrorCode.STALE_ELEMENT, "截图期间窗口已变化，请重新定位")
         pw, ph = _image_size(out)
         if win.bounds.width <= 0 or win.bounds.height <= 0:
             raise ComputerUseError(ErrorCode.WINDOW_NOT_FOUND, f"窗口 {window_id} 尺寸异常")
@@ -486,7 +510,7 @@ def capture_window(
 
     # scale 必须由**输出文件**的宽反推：降采样后它还乘了缩放系数，
     # 用设备倍率会让模型给的像素坐标系统性偏小。
-    scale = pw / win.bounds.width
+    scale = pw / (area or win.bounds).width
     nw, nh = native or (pw, ph)
 
     return Capture(
@@ -501,6 +525,7 @@ def capture_window(
         max_dimension=limit,
         geometry_ok=geometry_ok,
         geometry_note=geometry_note,
+        region=area,
     )
 
 
@@ -571,7 +596,8 @@ def _shoot_mac(
 
 
 def _shoot_mac_cg(
-    window_id: int, fmt: str, out: Path, max_dimension: int = 0
+    window_id: int, fmt: str, out: Path, max_dimension: int = 0,
+    *, crop: tuple[Rect, Rect] | None = None,
 ) -> tuple[int, int] | None:
     """用公开 API 的 CGWindowListCreateImage 直取窗口位图并编码落盘。
 
@@ -617,6 +643,22 @@ def _shoot_mac_cg(
         # 退回子进程让真正的错误（或真正的内容）浮上来。
         return None
 
+    if crop is not None:
+        window, area = crop
+        try:
+            scale = Quartz.CGImageGetWidth(img) / window.width
+            if abs(Quartz.CGImageGetHeight(img) - scale * window.height) > 1:
+                return None
+            rect = Quartz.CGRectMake(
+                (area.x - window.x) * scale, (area.y - window.y) * scale,
+                area.width * scale, area.height * scale,
+            )
+            img = Quartz.CGImageCreateWithImageInRect(img, rect)
+            if img is None:
+                return None
+        except Exception:
+            return None
+
     native: tuple[int, int] | None = None
     try:
         native = (int(Quartz.CGImageGetWidth(img)), int(Quartz.CGImageGetHeight(img)))
@@ -649,7 +691,7 @@ def _shoot_mac_cg(
 
     # 与子进程路径同一条验收标准：文件真的落了、且不是空壳。
     try:
-        if out.stat().st_size < 100:
+        if out.stat().st_size < (33 if crop is not None else 100):
             return None
     except OSError:
         return None
@@ -747,7 +789,7 @@ def _pixel_bgra_to_png(width: int, height: int, bgra: bytes, out: Path) -> None:
     )
 
 
-def _shoot_win(window_id: int, fmt: str, out: Path) -> None:
+def _shoot_win(window_id: int, fmt: str, out: Path, *, crop: tuple[Rect, Rect] | None = None) -> None:
     """Windows 窗口截图：``PrintWindow(PW_RENDERFULLCONTENT)`` → GDI 位图 → PNG。
 
     为何不用全屏截图后裁切：全屏截图会把窗口上方遮挡的其它窗口一起拍进来，
@@ -853,9 +895,19 @@ def _shoot_win(window_id: int, fmt: str, out: Path) -> None:
             f"Windows 截图不支持 {fmt}，仅支持 png",
             "改用 fmt=png",
         )
+    if crop is not None:
+        window, area = crop
+        if bounds != window:
+            raise ComputerUseError(ErrorCode.STALE_ELEMENT, "截图前窗口已移动")
+        left, top = int(area.x - window.x), int(area.y - window.y)
+        stride = width * 4
+        width, height = int(area.width), int(area.height)
+        data = b"".join(data[start:start + width * 4] for start in
+                        range(top * stride + left * 4, (top + height) * stride + left * 4, stride))
     _pixel_bgra_to_png(width, height, data, out)
 
-    if not out.exists() or out.stat().st_size < 100:
+    # 小块纯色区域生成的有效 PNG 也可能小于 100 字节，之后仍会读图头核对尺寸。
+    if not out.exists() or out.stat().st_size < (33 if crop is not None else 100):
         raise ComputerUseError(
             ErrorCode.INTERNAL, "截图输出为空", "窗口可能位于另一张桌面或被系统保护"
         )
@@ -888,10 +940,11 @@ def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
     与 ``geometry_ok`` 分工：这里只判比例是否自洽，那里判窗口是否完整落屏。
     两者都会让 scale 失真，任一失败都不能拿这张图换算。
     """
-    if cap.window.bounds.height <= 0 or cap.window.bounds.width <= 0:
+    bounds = getattr(cap, "region", None) or cap.window.bounds
+    if bounds.height <= 0 or bounds.width <= 0:
         return False, "窗口尺寸异常"
     s_w = cap.scale
-    s_h = cap.pixel_height / cap.window.bounds.height
+    s_h = cap.pixel_height / bounds.height
 
     # 两条判据分开算、一次报全。
     #
@@ -901,7 +954,7 @@ def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
     # 后者就是真机那次 ``screencapture -l`` 把窗口边缘一起拍进来的情形，
     # 结果 ``scale`` 偏大、每个像素对应的逻辑距离被系统性缩小。所以补一条
     # **按像素**的判据，用高向 scale（没被横向补边污染）反推宽度应当多少像素。
-    expected_w = cap.window.bounds.width * s_h
+    expected_w = bounds.width * s_h
     slack = max(_SCALE_PIXEL_SLACK, expected_w * _SCALE_PIXEL_SLACK_FRACTION)
     drift = cap.pixel_width - expected_w
     drift_bad = abs(drift) > slack
@@ -910,8 +963,8 @@ def verify_scale(cap: Capture, tolerance: float = 0.05) -> tuple[bool, str]:
         parts = []
         if drift_bad:
             parts.append(
-                f"截图宽度 {cap.pixel_width}px 与窗口逻辑宽 "
-                f"{cap.window.bounds.width:.0f}pt × 倍率 {s_h:.3f} 相差 {drift:+.1f}px"
+                f"截图宽度 {cap.pixel_width}px 与图像范围逻辑宽 "
+                f"{bounds.width:.0f}pt × 倍率 {s_h:.3f} 相差 {drift:+.1f}px"
                 f"（允许 ±{slack:.1f}）"
             )
         if aspect_bad:

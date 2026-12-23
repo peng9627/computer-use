@@ -20,10 +20,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..types import ComputerUseError, ErrorCode
+from ..types import ComputerUseError, ErrorCode, TreeSnapshot
 
 #: 常用的可订阅通知。名字就是 AX 的字符串常量，避免各版本常量缺失导致的 ImportError。
 NOTIFICATIONS: tuple[str, ...] = (
@@ -122,9 +123,11 @@ class Observer:
         self._refs: list[Any] = []  # 保持回调与元素的强引用，否则会被回收
         self._observer = None
 
+        events = self._events
+
         def _callback(observer, element, notification, info):
             # 只入队，不做任何 IPC：回调跑在 AX 分发线程上
-            self._events.append(Change(notification=str(notification), element=element))
+            events.append(Change(notification=str(notification), element=element))
 
         # 三份引用都要留住：包装函数 / 闭包（PyCapsule）/ 元素
         _raw = _wrap_callback(_callback)
@@ -205,7 +208,8 @@ class Observer:
 
     def drain(self) -> list[Change]:
         """取走已累积的事件（非阻塞）。"""
-        out, self._events = self._events, []
+        out = list(self._events)
+        self._events.clear()
         return out
 
     # -- 生命周期 --------------------------------------------------------
@@ -219,6 +223,71 @@ class Observer:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+class SnapshotCache:
+    """只复用最近一次窗口采集。通知由系统排队，下一次读取时才处理。"""
+
+    MAX_AGE = 2.0
+
+    def __init__(self) -> None:
+        self.revision = 0
+        self._observer: Observer | None = None
+        self._key: tuple | None = None
+        self._snapshot: TreeSnapshot | None = None
+        self._expires = 0.0
+
+    def available(self) -> bool:
+        return self._snapshot is not None and time.monotonic() < self._expires
+
+    def can_use_history(self) -> bool:
+        # 快照到期后，排队的变更通知仍能说明上次估计的界面内容已过时。
+        return not self.available() and (self._observer is None or self._unchanged())
+
+    def invalidate(self) -> None:
+        self._snapshot = self._key = None
+        if self._observer is not None:
+            self._observer.close()
+            self._observer = None
+
+    def _unchanged(self) -> bool:
+        if self._observer is None:
+            return False
+        try:
+            changes, timed_out = self._observer.run(timeout=0.001)
+            return timed_out and not changes
+        except Exception:
+            return False
+
+    def read(
+        self, pid: int, key: tuple, refresh: bool, load: Callable[[], TreeSnapshot],
+    ) -> tuple[TreeSnapshot, bool]:
+        if (not refresh and self._key == key and self.available() and self._unchanged()
+                and self._snapshot is not None):
+            return self._snapshot, True
+
+        self.invalidate()
+        try:
+            # 先订阅，保证遍历期间的变化也会让下次查询重新采集。
+            self._observer = Observer(pid, NOTIFICATIONS + ("AXFocusedWindowChanged",))
+            if not self._observer.add_app():
+                self.invalidate()
+        except Exception:
+            # 部分应用支持读树却不支持订阅。此时每次实读，不能把无通知当作没变化。
+            self.invalidate()
+        try:
+            snap = load()
+        except Exception:
+            self.invalidate()
+            raise
+        self.revision += 1
+        if self._observer and snap.roots and snap.ghost_window is None:
+            self._snapshot = snap
+            self._key = key
+            self._expires = time.monotonic() + self.MAX_AGE
+        else:
+            self.invalidate()
+        return snap, False
 
 
 def wait_change(

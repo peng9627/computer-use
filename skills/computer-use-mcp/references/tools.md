@@ -1,18 +1,18 @@
 # computer-use-mcp MCP 工具参考
 
-所有工具都返回 JSON；出错时是 `{"error": "<ErrorCode>", "message": "...", "hint": "..."}`。
+结果以 JSON 返回，视觉结果另附图片。错误形如 `{"error": "<ErrorCode>", "message": "...", "hint": "..."}`。
 
 | 工具 | 作用 | 关键参数 |
 |---|---|---|
 | `permissions` | 检查辅助功能 / 屏幕录制权限 | 无 |
 | `list_windows` | 列出窗口（window_id、pid、app、title、bounds） | `include_offscreen` |
-| `get_ui_tree` | 取界面树（AX / UIA / CDP / 视觉兜底） | `pid`、`window_id`、`query`、`max_nodes`、`max_depth`、`text_limit`、`max_dimension`、`force_vision` |
+| `get_ui_tree` | 取节点或按需返回图像 | `pid`、`window_id`、`query`、`region`、`compact`、`refresh`、`strategy`、`for_action`、`max_nodes`、`max_depth`、`text_limit`、`max_dimension`、`force_vision` |
 | `act` | 对 `e*` / `v*` / `c*` 节点执行一个动作 | `element_id`、`action`、`value`、`verify`、`quiet`、`allow_risky` |
 | `quick` | 本地快命令：命中固定句式就不经过模型直接执行 | `text`、`pid`、`window_id`、`verify`、`quiet`、`allow_risky` |
-| `act_sequence` | 一次调用顺序执行多步（每步仍是 quick 或 act） | `steps`、`stop_on_error`、`observe_window_id`、`observe_query`、`verify`、`quiet`、`allow_risky` |
+| `act_sequence` | 合并精确定位、动作和复查 | `steps`、`stop_on_error`、`observe_window_id`、`observe_query`、`verify`、`quiet`、`allow_risky` |
 | `screenshot` | 截取窗口并直接返回图像内容 | `window_id`、`fmt`、`max_dimension` |
 | `wait_change` | 等界面变更通知 | `pid`、`window_id`、`timeout`、`notifications` |
-| `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`max_dimension` |
+| `register_points` | 登记模型看图给出的坐标，返回 `v*` 编号 | `window_id`、`points`、`pixel`、`capture_id`、`max_dimension` |
 | `voice_listen` | 录一句话 → 转写 → 本地快命令 | `max_seconds`、`language`、`execute`、`allow_risky` |
 | `voice_next` | 等当前会话悬浮语音窗的下一句转写，供同一会话连续接收语音 | `wait_seconds` |
 | `voice_speak` | 用本机系统 TTS 朗读一段文字 | `text` |
@@ -24,9 +24,16 @@
 
 - `query` 只保留命中节点及祖先链，编号不变；`role=button` / `label=保存` 可组合。
 - `max_nodes` / `max_depth` / `text_limit` 是采集硬上限，被裁时返回 `truncated` 与 `truncated_reason`。
-- 节点字段：`element_id`、`role`、`label`、`value`、`bounds`、`actions`、`channel`（ax / uia / cdp / vision）。
+- 默认返回带缩进的 `tree`。需要含 `id`、`role`、`label`、`value`、`bounds`、`actions` 的 `roots` 时传 `compact=false`。
+- AX 树可在同一窗口复用最多 2 秒。查看 `cached` 和 `revision` 判断是否复用，传 `refresh=true` 强制重新采集。
+- `balanced` 综合耗时、额外模型请求与输入量，`speed` 偏速度，`economy` 偏节约，`tree` 禁图。只阅读传 `for_action=false`。
+- `region=[x,y,width,height]` 按窗口内逻辑坐标限定范围。需要图片时传 `force_vision=true`，默认长边上限 1280。
 - CDP 节点 `c*` 的 bounds 是页面 CSS 像素，`act` 走 DOM 层。
-- 视觉通道返回截图与坐标换算（`scale`、`pixel_size`、`bounds`），用 `register_points` 登记后 act。
+- 视觉结果已附图。登记原图像素时传 `register_points(window_id=..., capture_id=..., pixel=true, points=[...])`，以图像左上角为原点，随后对 `v*` 调用 `act`。
+
+## act_sequence
+
+已知唯一控件时用 `{"window_id":9,"role":"Button","label":"保存","action":"press"}` 作一步，支持 `press`、`focus`、`set_value`。标题必须完整。传 `observe_window_id` 和可选的 `observe_query` 直接取回新节点。复查失败先确认界面状态，避免重放已执行的动作。
 
 ## act 的动作
 
