@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import user_config_dir
-from .stt import SttError, pcm16_to_wav
+from .stt import SttError, clean_transcript, pcm16_to_wav
 
 if os.name == "posix":
     import fcntl
@@ -436,7 +436,7 @@ class MacOSSpeechClient:
                     "macOS Speech 辅助程序返回缺少 text",
                     "检查辅助程序版本，或把 SAY_PILOT_STT_PROVIDER 改回 api",
                 )
-            return text.strip()
+            return clean_transcript(text)
         finally:
             if path is not None:
                 try:

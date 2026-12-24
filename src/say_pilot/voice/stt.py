@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import struct
 import urllib.error
@@ -27,6 +28,41 @@ from ..plugin_config import ConfigError, load_config
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8178/v1"
 STT_PROVIDERS = ("api", "macos_native", "auto")
+
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^>]*?\|>")
+_NOISE_TAG_RE = re.compile(
+    r"(?:\[|【|（|\()\s*(?:"
+    r"background\s+noise|background\s+music|blank[\s_-]*audio|"
+    r"throat[\s_-]*clearing|noise|silence|music|applause|laughter|"
+    r"cough(?:ing)?|sigh(?:ing)?|yawn(?:ing)?|breath(?:ing)?|sniff(?:ing)?|"
+    r"inaudible|unintelligible|crosstalk|wind(?: noise)?|keyboard(?: typing| clicks?)?|typing|"
+    r"背景噪声|背景噪音|背景音乐|空白音频|白噪音|环境音|打喷嚏|吸鼻子|吞口水|"
+    r"风声|风噪声?|键盘敲击声|敲击键盘声|鼠标点击声|提示音|"
+    r"噪音|噪声|杂音|静音|无声|音乐|笑声|掌声|咳嗽声?|清嗓子|咔嚓声?|"
+    r"呼吸声|喘气声|叹气声?|哈欠声?|喷嚏声?|打字声|键盘声|敲击声|翻页声|"
+    r"水声|耳鸣|口哨声?|咕噜声?|沙沙声?|滋滋声?|嗡嗡声?|嘶声|嘘声"
+    r")\s*(?:\]|】|）|\))",
+    re.IGNORECASE,
+)
+_NON_SPEECH_RE = re.compile(
+    r"咳嗽|清嗓子|咔嚓+|咕噜+|沙沙+|滋滋+|嗡嗡+|呼噜+|"
+    r"哈欠|叹气|喘气|呼吸|吸气|呼气|吸鼻子|吞口水|吞咽|"
+    r"[咳咔嘶嘘噗喘嗯啊哦呃额唔唉哎诶哈呵嘿嘛呐]"
+)
+
+
+def clean_transcript(text: str) -> str:
+    """去掉识别结果里的特殊 token 与噪音标签，丢弃纯噪音或语气词。"""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = _SPECIAL_TOKEN_RE.sub(" ", text)
+    cleaned = _NOISE_TAG_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t,，、;；:：")
+    compact = re.sub(r"[\W_]+", "", cleaned, flags=re.UNICODE)
+    # 仅在副本中逐个移除语气词，避免长串重复音后接正文时反复回溯。
+    if not _NON_SPEECH_RE.sub("", compact):
+        return ""
+    return cleaned
 
 
 def normalize_provider(value: str) -> str:
@@ -169,25 +205,25 @@ class TranscriptionClient:
 
     def transcribe(self, pcm: bytes, sample_rate: int = 16000,
                    language: str | None = None) -> str:
+        self.last_provider = None
         if not pcm:
             return ""
         provider = self._effective_provider()
+        self.last_provider = provider
         if provider == "api":
             text = self._transcribe_api(pcm, sample_rate, language)
-            self.last_provider = "api"
-            return text
+            return clean_transcript(text)
         native_language = language or self.config.language or None
         native_error: SttError | None = None
         try:
             text = self._native_client().transcribe(pcm, sample_rate, native_language)
-            self.last_provider = "macos_native"
-            return text
+            return clean_transcript(text)
         except SttError as exc:
             native_error = exc
         try:
-            text = self._transcribe_api(pcm, sample_rate, language)
             self.last_provider = "api_fallback"
-            return text
+            text = self._transcribe_api(pcm, sample_rate, language)
+            return clean_transcript(text)
         except SttError as api_error:
             raise SttError(
                 f"macOS Speech 转写失败：{native_error}；API 回退也失败：{api_error}",
@@ -253,6 +289,7 @@ __all__ = [
     "SttConfig",
     "SttError",
     "TranscriptionClient",
+    "clean_transcript",
     "normalize_provider",
     "pcm16_to_wav",
 ]

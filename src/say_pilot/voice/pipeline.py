@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 
-from . import barge_in
+from . import barge_in, echo
+from .capture import ContinuousRecorder
 from .endpoint import EndpointDetector, EndpointEvent
-from .stt import TranscriptionClient
+from .stt import TranscriptionClient, clean_transcript
 
 
 class VoiceSession:
@@ -29,7 +30,9 @@ class VoiceSession:
         self.language = language
         self.early = early
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="say-pilot-stt")
+        self._early_slot = Lock()
         self._early: tuple[bytes, Future[str]] | None = None
+        self._recorder: ContinuousRecorder | None = None
         warm_up = getattr(self.stt, "warm_up", None)
         if callable(warm_up):
             warm_up()
@@ -37,6 +40,17 @@ class VoiceSession:
     def new_detector(self, *, max_ms: int = 15000) -> EndpointDetector:
         self._early = None
         return EndpointDetector(self.sample_rate, max_ms=max_ms, on_end=self._finish_recording)
+
+    def next_recording(
+        self, *, max_seconds: float, device: int | str | None, stop_event: Event,
+    ) -> tuple[bytes, str] | None:
+        """普通录音回退时复用输入流，直到当前连续监听会话关闭。"""
+        if self._recorder is None:
+            self._recorder = ContinuousRecorder(
+                max_ms=int(max_seconds * 1000), sample_rate=self.sample_rate,
+                device=device, stop_event=stop_event, should_pause=echo.is_speaking,
+            )
+        return self._recorder.next_utterance()
 
     def _finish_recording(self, event: EndpointEvent) -> None:
         # 同步录音返回完整音频。仅在停顿后没有续说时，把缓存绑定到含尾部静音的本句。
@@ -48,7 +62,18 @@ class VoiceSession:
     def prepare(self, pcm: bytes) -> Future[str] | None:
         if not self.early or not pcm:
             return None
-        return self._pool.submit(self.stt.transcribe, pcm, self.sample_rate, self.language)
+        # 串行识别器上一个提前任务未结束时不再排队，避免最终一句等一串过期结果。
+        if not self._early_slot.acquire(blocking=False):
+            return None
+        try:
+            future = self._pool.submit(
+                self.stt.transcribe, pcm, self.sample_rate, self.language
+            )
+        except RuntimeError:
+            self._early_slot.release()
+            return None
+        future.add_done_callback(lambda _future: self._early_slot.release())
+        return future
 
     def on_pause(self, pcm: bytes) -> None:
         """单次同步录音沿用本地缓存，严格比对完整音频。"""
@@ -64,12 +89,14 @@ class VoiceSession:
             early = cached[1]
         if early is not None:
             try:
-                return early.result().strip()
+                return clean_transcript(early.result())
             except Exception:  # noqa: BLE001 - 提前转写失败要回退到完整转写
                 pass
-        return self.stt.transcribe(pcm, self.sample_rate, self.language).strip()
+        return clean_transcript(self.stt.transcribe(pcm, self.sample_rate, self.language))
 
     def close(self) -> None:
+        if self._recorder is not None:
+            self._recorder.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -77,7 +104,7 @@ def dispatch_transcript(cu, text: str, *, allow_risky: bool = False) -> dict:
     """把一句话交给本地快命令；未命中时标记 ``needs_model`` 让调用方交给模型。"""
     from ..types import SayPilotError
 
-    text = text.strip()
+    text = clean_transcript(text)
     if not text:
         return {"transcript": text, "matched": False, "needs_model": False, "ok": False,
                 "hint": "没有识别到语音内容"}
@@ -104,12 +131,17 @@ def process_pcm(
     session_key: str | None = None,
     release_barge_in: bool = True,
     generation: int | None = None,
+    stop_event: Event | None = None,
 ) -> dict:
     """把已经采到的一句话转写并交给本地快命令；全双工与旧录音路径共用。"""
+    if stop_event is not None and stop_event.is_set():
+        return {"ok": False, "error": "CANCELLED", "cancelled": True}
     version = barge_in.generation(session_key) if generation is None else generation
     if version != barge_in.generation(session_key):
         return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
     text = session.transcribe(pcm)
+    if stop_event is not None and stop_event.is_set():
+        return {"ok": False, "error": "CANCELLED", "cancelled": True}
     if version != barge_in.generation(session_key):
         return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
     if text.strip() and release_barge_in:
@@ -123,7 +155,7 @@ def process_pcm(
             "needs_model": True,
             "capture_reason": reason,
         }
-    with barge_in.task(session_key, expected=version):
+    with barge_in.task(session_key, expected=version, stop_event=stop_event):
         if barge_in.cancelled():
             return {"ok": False, "error": "VOICE_INTERRUPTED", "interrupted": True}
         out = dispatch_transcript(cu, text, allow_risky=allow_risky)
@@ -140,23 +172,33 @@ def listen_once(
     execute: bool = True,
     allow_risky: bool = False,
     stop_event: Event | None = None,
+    continuous: bool = False,
     session_key: str | None = None,
     release_barge_in: bool = True,
 ) -> dict:
     """录一句话并处理：转写 → 本地快命令（未命中则标记 needs_model）。"""
     from .capture import record_utterance
-    from . import echo
 
     own = session is None
     version = barge_in.generation(session_key)
     session = session or VoiceSession(TranscriptionClient())
     try:
-        detector = session.new_detector(max_ms=int(max_seconds * 1000))
-        pcm, reason = record_utterance(
-            detector, sample_rate=session.sample_rate, device=device,
-            on_pause=session.on_pause, stop_event=stop_event,
-            should_pause=echo.is_speaking,
-        )
+        if continuous and stop_event is not None:
+            recording = session.next_recording(
+                max_seconds=max_seconds, device=device, stop_event=stop_event,
+            )
+            if stop_event.is_set():
+                return {"ok": False, "error": "CANCELLED", "cancelled": True}
+            if recording is None:
+                return {"ok": False, "error": "NO_SPEECH"}
+            pcm, reason = recording
+        else:
+            detector = session.new_detector(max_ms=int(max_seconds * 1000))
+            pcm, reason = record_utterance(
+                detector, sample_rate=session.sample_rate, device=device,
+                on_pause=session.on_pause, stop_event=stop_event,
+                should_pause=echo.is_speaking,
+            )
         if reason == "cancelled":
             return {"ok": False, "error": "CANCELLED", "cancelled": True, "reason": reason}
         if reason == "muted":
@@ -167,7 +209,7 @@ def listen_once(
         return process_pcm(
             cu, session, pcm, reason=reason, execute=execute, allow_risky=allow_risky,
             session_key=session_key, release_barge_in=release_barge_in,
-            generation=version,
+            generation=version, stop_event=stop_event,
         )
     finally:
         if own:

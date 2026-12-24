@@ -3,7 +3,7 @@
 ``macos_audio_helper`` 把麦克风采集与 TTS 播放挂在同一个 AVAudioEngine 下并开启
 系统 VoiceProcessingIO，这里负责把采集到的 16 kHz PCM 持续喂给端点检测器：
 
-* 朗读期间冻结环境底噪，结合 WebRTC VAD 和短时能量变化确认插话。
+* 朗读期间冻结环境底噪，结合 WebRTC VAD、基音和短时能量变化确认插话。
 * 用户整句话继续留在检测器里，说完后作为一条完整语音交给上层转写。
 * 本会话的 TTS 进程通过 Unix socket 把合成好的音频交给监听进程播放；若监听器
   不存在或启动失败，调用方回退旧的 ``say/afplay`` 链路。
@@ -33,10 +33,14 @@ from typing import Any, Callable
 
 from ..plugin_config import ConfigError, config_path, load_config
 from . import barge_in, echo, macos_audio
-from .endpoint import EndpointDetector, EndpointEvent
+from .capture import MAX_PENDING_UTTERANCES, MicError
+from .endpoint import (
+    CONTINUOUS_END_SILENCE_MS, CONTINUOUS_MAX_SECONDS, EndpointDetector, EndpointEvent,
+    frame_level, has_pitch, is_tonal,
+)
 
 DEFAULT_SESSION_KEY = "default"
-CONFIRM_MS = 80
+CONFIRM_MS = 160
 _BARGE_FRAME_MS = 20
 _BARGE_BASELINE_MS = 2000
 _BARGE_MARGIN_DB = 9.0
@@ -276,13 +280,13 @@ class BargeInGate:
         self._recent: deque[float] = deque(maxlen=max(1, baseline_ms // frame_ms))
         self._carry = b""
         self._required = math.ceil(self.confirm_ms / frame_ms)
-        self._votes: deque[float | None] = deque(maxlen=self._required + 1)
+        self._votes: deque[tuple[float, bool, bool] | None] = deque(maxlen=self._required + 1)
         try:
             import webrtcvad
         except ImportError:
             self._vad = None
         else:
-            self._vad = webrtcvad.Vad(2)
+            self._vad = webrtcvad.Vad(1)
         self._baseline_db: float | None = None
         self._armed = False
 
@@ -292,7 +296,11 @@ class BargeInGate:
 
     @property
     def has_candidate(self) -> bool:
-        return any(level is not None for level in self._votes)
+        return any(vote is not None for vote in self._votes)
+
+    @property
+    def voiced_frame(self) -> bool:
+        return bool(self._votes and self._votes[-1] is not None)
 
     @property
     def threshold_db(self) -> float:
@@ -316,15 +324,6 @@ class BargeInGate:
         self._votes.clear()
         self._carry = b""
 
-    @staticmethod
-    def _frame_level(frame: bytes) -> float:
-        count = len(frame) // 2
-        if count == 0:
-            return -120.0
-        samples = struct.unpack(f"<{count}h", frame)
-        power = sum(sample * sample for sample in samples) / count
-        return 20.0 * math.log10(max(math.sqrt(power) / 32768.0, 1e-9))
-
     def feed(self, pcm: bytes) -> bool:
         """每个窗口容许一个短缺口，缺口本身不计入人声时长。"""
         data = self._carry + pcm if self._carry else pcm
@@ -334,23 +333,37 @@ class BargeInGate:
         while len(data) - offset >= size:
             frame = data[offset:offset + size]
             offset += size
-            level = self._frame_level(frame)
+            samples = struct.unpack(f"<{size // 2}h", frame)
+            level = frame_level(samples)
             if not self._armed:
                 self._recent.append(level)
                 continue
             speech = self._vad is None or self._vad.is_speech(frame, self.sample_rate)
-            voiced = speech and level > self.threshold_db
-            self._votes.append(level if voiced else None)
-            if not voiced:
+            if level <= self.threshold_db or is_tonal(samples, self.sample_rate):
+                self._votes.append(None)
                 continue
-            levels = [value for value in self._votes if value is not None]
-            # WebRTC 对稳定单音的起始几帧也可能给出人声判断。
-            if len(levels) >= self._required and (
-                self._required == 1 or max(levels) - min(levels) >= 1.0
-            ):
-                triggered = True
-                self._votes.clear()
-                break
+            pitched = has_pitch(samples, self.sample_rate)
+            # 轻声时 VAD 偶尔提前收尾，最多允许两帧有谐波的延续音补足窗口。
+            if not speech and not (pitched and self.has_candidate):
+                self._votes.append(None)
+                continue
+            self._votes.append((level, pitched, speech))
+            votes = [vote for vote in self._votes if vote is not None]
+            if len(votes) < self._required:
+                continue
+            if sum(vote[2] for vote in votes) < self._required - min(2, self._required // 4):
+                continue
+            if sum(vote[1] for vote in votes) < min(3, self._required):
+                continue
+            # 一个突发尖峰叠加稳定背景音也会拉大极差，长窗口去掉两端各一帧。
+            levels = sorted(vote[0] for vote in votes)
+            if len(levels) >= 6:
+                levels = levels[1:-1]
+            if self._required > 1 and levels[-1] - levels[0] < 1.0:
+                continue
+            triggered = True
+            self._votes.clear()
+            break
         self._carry = data[offset:]
         return triggered
 
@@ -362,7 +375,7 @@ class FullDuplexListener:
         self,
         session_key: str | None = None,
         *,
-        max_ms: int = 15000,
+        max_ms: int = int(CONTINUOUS_MAX_SECONDS * 1000),
         confirm_ms: int = CONFIRM_MS,
         on_pause: Callable[[bytes], Future[str] | None] | None = None,
     ) -> None:
@@ -373,7 +386,7 @@ class FullDuplexListener:
         self.error: str | None = None
         self.error_hint: str | None = None
         self._detector = EndpointDetector(
-            16000, max_ms=self.max_ms
+            16000, max_ms=self.max_ms, end_silence_ms=CONTINUOUS_END_SILENCE_MS,
         )
         self._barge_gate = BargeInGate(confirm_ms=max(1, int(confirm_ms)))
         self._work_gate = BargeInGate(confirm_ms=max(1, int(confirm_ms)))
@@ -382,9 +395,11 @@ class FullDuplexListener:
         self._interrupted_utterance = False
         self._candidate: deque[bytes] = deque(maxlen=math.ceil(confirm_ms / _BARGE_FRAME_MS) + 3)
         self._partial = b""
+        self._continuation_ms = 0
         self._tail_until = 0.0
         self._playback_id: str | None = None
-        self._utterances: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._utterances: queue.Queue[dict[str, Any] | None] = queue.Queue(MAX_PENDING_UTTERANCES)
+        self._overflow: MicError | None = None
         self._pending: dict[str, dict[str, Any]] = {}
         self._pending_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -426,18 +441,24 @@ class FullDuplexListener:
         except macos_audio.AudioHelperError as exc:
             raise FullDuplexError(str(exc), exc.hint) from exc
 
+        if self._stop_event.is_set():
+            raise FullDuplexError("已暂停语音监听")
         sock = socket_path(self.session_key)
         self._bind_socket(sock)
         try:
             barge_in.register_listener(self.session_key)
-            self._proc = subprocess.Popen(
-                [str(executable), "--parent-pid", str(os.getpid())],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                env=dict(os.environ),
-            )
+            with self._write_lock:
+                if self._stop_event.is_set():
+                    self._cleanup_socket()
+                    raise FullDuplexError("已暂停语音监听")
+                self._proc = subprocess.Popen(
+                    [str(executable), "--parent-pid", str(os.getpid())],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    env=dict(os.environ),
+                )
         except OSError as exc:
             self._cleanup_socket()
             raise FullDuplexError(f"无法启动 macOS 音频辅助程序：{exc}") from exc
@@ -463,15 +484,21 @@ class FullDuplexListener:
             self.stop()
             raise FullDuplexError(message, hint)
 
+    def request_stop(self) -> None:
+        """立即通知采集端退出，进程回收留给监听线程。"""
+        with self._write_lock:
+            if not self._stop_event.is_set():
+                self._stop_event.set()
+                self._ready_event.set()
+                self._send_command_locked({"cmd": "quit"})
+
     def stop(self) -> None:
         if self._stopped:
             return
         self._stopped = True
-        self._stop_event.set()
+        self.request_stop()
         proc = self._proc
         if proc is not None and proc.poll() is None:
-            with self._write_lock:
-                self._send_command_locked({"cmd": "quit"})
             try:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
@@ -488,7 +515,7 @@ class FullDuplexListener:
                         pass
         self._cleanup_socket()
         self._wake_pending("LISTENER_STOPPED", "全双工监听已停止")
-        self._utterances.put(None)
+        self._enqueue(None)
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=0.5)
@@ -502,7 +529,21 @@ class FullDuplexListener:
                     except OSError:
                         pass
 
+    def _enqueue(self, item: dict[str, Any] | None) -> None:
+        # 音频线程也负责播放响应，积压时不能阻塞停播和退出。
+        try:
+            self._utterances.put_nowait(item)
+        except queue.Full:
+            if item is not None:
+                self._overflow = MicError("待转写语音过多，已暂停录音", "检查转写服务响应速度后重新监听")
+                self.error = str(self._overflow)
+                self._wake_pending("TRANSCRIPTION_OVERFLOW", self.error)
+                with self._write_lock:
+                    self._send_command_locked({"cmd": "quit"})
+
     def next_utterance(self, timeout: float | None = 0.5) -> dict[str, Any] | None:
+        if self._overflow is not None:
+            raise self._overflow
         try:
             return self._utterances.get(timeout=timeout)
         except queue.Empty:
@@ -747,7 +788,7 @@ class FullDuplexListener:
                 continue
             self.error = "全双工麦克风音频流中断，回退旧录音链路"
             self._wake_pending("AUDIO_INPUT_STALLED", self.error)
-            self._utterances.put(None)
+            self._enqueue(None)
             with self._write_lock:
                 self._send_command_locked({"cmd": "quit"})
             return
@@ -759,7 +800,7 @@ class FullDuplexListener:
             self.error_hint = "检查麦克风权限与音频设备；已自动回退旧的录音链路"
         self._ready_event.set()
         self._wake_pending("HELPER_EXITED", self.error or "音频辅助程序已退出")
-        self._utterances.put(None)
+        self._enqueue(None)
 
     def _wake_pending(self, code: str, message: str) -> None:
         with self._pending_lock:
@@ -783,15 +824,17 @@ class FullDuplexListener:
                     pcm = base64.b64decode(encoded)
                 except (ValueError, TypeError):
                     return
-                if pcm and len(pcm) % 2 == 0 and not self.error:
+                if pcm and len(pcm) % 2 == 0 and not self.error and not self._stop_event.is_set():
                     self._last_audio_at = time.monotonic()
                     self._feed_audio(pcm)
         elif event == "playback_started":
-            self._consume_events(self._detector.flush())
-            self._detector.reset()
+            # 播放有可能恰好从用户说到一半时开始。保留当前整句和不足一帧的起音，
+            # 只让播放开始后的音频参与这次插话确认。
+            if not self._detector.active:
+                self._detector.reset()
             self._work_gate.disarm()
-            self._candidate.clear()
-            self._partial = b""
+            self._discard_candidates()
+            self._continuation_ms = self._barge_gate.confirm_ms if self._detector.speaking else 0
             self._tail_until = 0.0
             self._playback_id = str(message.get("id") or "")
             self._playing = True
@@ -819,7 +862,7 @@ class FullDuplexListener:
             self.error_hint = str(hint) if hint else None
             self._ready_event.set()
             self._wake_pending("HELPER_FATAL", self.error)
-            self._utterances.put(None)
+            self._enqueue(None)
         elif event == "status":
             self._playing = bool(message.get("playing"))
 
@@ -841,13 +884,23 @@ class FullDuplexListener:
         except OSError:
             self.error = "无法保存打断状态，回退普通录音。请检查配置目录写权限和磁盘空间"
             self._wake_pending("INTERRUPT_STATE_FAILED", self.error)
-            self._utterances.put(None)
+            self._enqueue(None)
             return False
         return True
 
+    def _discard_candidates(self) -> None:
+        # 仍在等上一句结束时，未确认的播放帧只计静音时间，不把回声交给识别器。
+        if self._candidate and self._detector.active:
+            self._consume_events(self._detector.feed(bytes(sum(map(len, self._candidate)))))
+        self._candidate.clear()
+
     def _feed_audio(self, pcm: bytes) -> None:
         # 只允许本会话自己的朗读走 AEC 持续收音；其他会话或旧链路朗读时丢弃输入。
-        if not self._interrupted_utterance and echo.should_suppress(self.session_key):
+        if echo.should_suppress(self.session_key):
+            if self._interrupted_utterance:
+                # 已经确认的插话不能丢，也不能混入未经回声消除处理的直放音频。
+                self._consume_events(self._detector.feed(bytes(len(pcm))))
+                return
             if not self._suppressing:
                 self._suppressing = True
                 self._detector.reset()
@@ -856,6 +909,7 @@ class FullDuplexListener:
                     self._barge_gate.arm()
                 self._candidate.clear()
                 self._partial = b""
+                self._continuation_ms = 0
             return
         if self._suppressing:
             self._suppressing = False
@@ -868,7 +922,7 @@ class FullDuplexListener:
             if elapsed >= grace:
                 self._tail_until = 0.0
                 self._barge_gate.disarm()
-                self._candidate.clear()
+                self._discard_candidates()
         data = self._partial + pcm
         size = 16000 * _BARGE_FRAME_MS // 1000 * 2
         offset = 0
@@ -878,17 +932,35 @@ class FullDuplexListener:
             playback = self._barge_gate.armed
             if playback:
                 # 未确认的播放残响不能进入提前转写或最终转写。
-                self._candidate.append(frame)
-                if not self._barge_gate.feed(frame):
+                if self._detector.active and len(self._candidate) == self._candidate.maxlen:
+                    self._consume_events(self._detector.feed(bytes(size)))
+                confirmed = self._barge_gate.feed(frame)
+                # 播放前已经在发音的句子可连续收尾。停播仍需完整的新证据。
+                if self._continuation_ms > 0 and self._barge_gate.voiced_frame and not confirmed:
+                    self._continuation_ms -= _BARGE_FRAME_MS
+                    self._consume_events(self._detector.feed(frame))
                     continue
-                if not self._barge_in(from_voice=True):
-                    return
+                self._continuation_ms = 0
+                self._candidate.append(frame)
+                if not confirmed:
+                    if self._detector.active and not self._barge_gate.has_candidate:
+                        self._discard_candidates()
+                    continue
+                if self._playing or barge_in.busy(self.session_key):
+                    if not self._barge_in(from_voice=True):
+                        return
+                else:
+                    # 播放结束后的保护期只过滤残响，空闲时开口不取消任何操作。
+                    self._barge_gate.disarm()
+                    self._tail_until = 0.0
+                    self._generation = barge_in.generation(self.session_key)
                 frame = b"".join(self._candidate)
                 self._candidate.clear()
-            else:
-                self._barge_gate.feed(frame)
             events = self._detector.feed(frame)
             if not playback:
+                # 朗读可能在用户说话中途开始，不能把这句的音量当成环境底噪。
+                if not self._detector.active and not events:
+                    self._barge_gate.feed(frame)
                 if any(event.kind == "speech_start" for event in events):
                     self._generation = barge_in.generation(self.session_key)
                     if barge_in.busy(self.session_key):
@@ -898,7 +970,7 @@ class FullDuplexListener:
                         return
                 if not self._detector.active:
                     self._work_gate.disarm()
-            if self._interrupted_utterance:
+            if playback or self._interrupted_utterance:
                 self._detector.accept_interruption()
             self._consume_events(events)
         self._partial = data[offset:]
@@ -917,7 +989,7 @@ class FullDuplexListener:
                     except Exception:  # noqa: BLE001 - 提前转写失败不影响最终转写
                         pass
             elif event.kind == "end":
-                self._utterances.put({
+                self._enqueue({
                     "pcm": event.pcm or b"",
                     "reason": event.reason or "silence",
                     "early": self._early if event.reuse_pause else None,

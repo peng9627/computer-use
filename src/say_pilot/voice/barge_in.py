@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
 
 from ..plugin_config import config_path
 from ..types import ErrorCode, SayPilotError
@@ -20,7 +21,7 @@ if os.name == "posix":
 DEFAULT_SESSION_KEY = "default"
 TTL_SECONDS = 30.0
 _KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_task: ContextVar[tuple[str, int] | None] = ContextVar("voice_task", default=None)
+_task: ContextVar[tuple[str, int, Event | None] | None] = ContextVar("voice_task", default=None)
 
 
 def _session_key(session_key: str | None) -> str:
@@ -99,7 +100,7 @@ def busy(session_key: str | None) -> bool:
 
 
 @contextmanager
-def task(session_key: str | None, *, expected: int | None = None):
+def task(session_key: str | None, *, expected: int | None = None, stop_event: Event | None = None):
     key = _session_key(session_key)
     parent = _task.get()
     if parent and parent[0] == key:
@@ -116,7 +117,7 @@ def task(session_key: str | None, *, expected: int | None = None):
                 guard.close()
             guard = None
     initial = version if expected is None else expected
-    handle = _task.set((key, -1 if paused else initial))
+    handle = _task.set((key, -1 if paused else initial, stop_event))
     try:
         yield
     finally:
@@ -129,6 +130,8 @@ def cancelled() -> bool:
     current = _task.get()
     if current is None:
         return False
+    if current[2] is not None and current[2].is_set():
+        return True
     version, paused = _state(current[0])
     return paused or current[1] != version
 

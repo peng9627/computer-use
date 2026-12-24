@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import math
+import random
 import struct
 import sys
 import threading
 import types
+
+import pytest
+
+from voice_samples import voiced_frame
 
 from say_pilot.voice import capture
 from say_pilot.voice.endpoint import EndpointDetector
@@ -26,7 +31,7 @@ def speech(ms: int) -> bytes:
     frames = ms // 20
     for i in range(frames):
         amp = 14000 if i % 2 == 0 else 5000
-        out += _sine(20, amp)
+        out += voiced_frame(amp)
     return bytes(out)
 
 
@@ -90,6 +95,38 @@ def test_recording_reuses_pause_only_when_no_speech_follows():
         session.close()
 
 
+def test_voice_session_does_not_queue_early_while_one_is_running():
+    import time
+    from say_pilot.voice.pipeline import VoiceSession
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class Slow:
+        def transcribe(self, pcm, rate, language):
+            started.set()
+            release.wait(1.0)
+            return "完成"
+
+    session = VoiceSession(Slow())
+    try:
+        first = session.prepare(b"a" * 320)
+        assert first is not None
+        assert started.wait(1.0)
+        assert session.prepare(b"b" * 640) is None
+        release.set()
+        assert first.result(timeout=1.0) == "完成"
+        for _ in range(50):
+            following = session.prepare(b"c" * 960)
+            if following is not None:
+                break
+            time.sleep(0.01)
+        assert following is not None
+    finally:
+        release.set()
+        session.close()
+
+
 def test_short_click_is_discarded():
     det = EndpointDetector()
     events = feed_all(det, silence(200) + _sine(80, 12000) + silence(1200))
@@ -113,6 +150,52 @@ def test_steady_background_noise_escapes():
     assert ends and ends[0].reason == "noise"
 
 
+def test_tones_and_broadband_noise_do_not_reach_transcription():
+    rng = random.Random(42)
+    broadband = struct.pack("<32000h", *(rng.randint(-5000, 5000) for _ in range(32000)))
+    for audio in [_sine(3600, 700, 1000), broadband, (_sine(100, 4500) + _sine(220, 8000)) * 6]:
+        detector = EndpointDetector()
+        events = detector.feed(audio + silence(1200)) + detector.flush()
+        assert not any(event.kind in ("pause", "end") for event in events)
+
+
+def test_isolated_impulse_does_not_extend_a_finished_sentence():
+    for pulse in (speech(20), _sine(20, 4500, 1000)):
+        detector = EndpointDetector(end_silence_ms=1100, max_ms=30000)
+        user = speech(420)
+        events = detector.feed(user + silence(1000) + pulse + silence(80))
+        assert events[-1].kind == "end" and user in events[-1].pcm
+
+
+def test_unvoiced_consonant_at_sentence_boundary_keeps_the_next_word():
+    rng = random.Random(11)
+    consonant = struct.pack("<960h", *(rng.randint(-3000, 3000) for _ in range(960)))
+    user = speech(420) + silence(1080) + consonant + speech(300)
+    events = EndpointDetector(end_silence_ms=1100).feed(user + silence(1200))
+    ends = [event for event in events if event.kind == "end"]
+    assert len(ends) == 1 and user in ends[0].pcm
+
+
+def test_steady_harmonic_background_cannot_hold_the_microphone_open():
+    steady = voiced_frame(2300) * 143
+    for user in (b"", speech(420)):
+        detector = EndpointDetector(end_silence_ms=1100)
+        events = detector.feed(user + steady + silence(1200))
+        ends = [event for event in events if event.kind == "end"]
+        assert len(ends) == int(bool(user))
+        if user:
+            assert user in ends[0].pcm and steady[:640 * 20] not in ends[0].pcm
+        assert not detector.active
+
+
+def test_noise_after_speech_keeps_only_the_original_sentence():
+    user = speech(420)
+    tone = _sine(3600, 700, 1000)
+    events = EndpointDetector(end_silence_ms=1100).feed(user + tone)
+    ends = [event for event in events if event.kind == "end"]
+    assert len(ends) == 1 and user in ends[0].pcm and tone[:640] not in ends[0].pcm
+
+
 def test_quiet_room_noise_never_starts_speech():
     det = EndpointDetector()
     events = feed_all(det, _sine(1500, 90))
@@ -129,6 +212,22 @@ def test_flush_ends_active_utterance_only():
     out = det.flush()
     assert len(out) == 1 and out[0].kind == "end" and out[0].reason == "flush"
     assert not det.active
+
+
+def test_backlog_stops_recording_without_blocking_the_audio_thread(monkeypatch):
+    def overflow(*args, on_utterance, **kwargs):
+        for _ in range(capture.MAX_PENDING_UTTERANCES + 1):
+            on_utterance(b"test", "silence")
+
+    monkeypatch.setattr(capture, "record_utterance", overflow)
+    recorder = capture.ContinuousRecorder(
+        max_ms=30000, stop_event=threading.Event(), should_pause=lambda: False,
+    )
+    recorder._thread.join(timeout=1)
+    assert not recorder._thread.is_alive()
+    with pytest.raises(capture.MicError, match="待转写"):
+        recorder.next_utterance(0)
+    recorder.stop()
 
 
 def test_record_utterance_stops_when_room_stays_silent(monkeypatch):

@@ -7,14 +7,17 @@
 from __future__ import annotations
 
 import array
+import queue
 import time
 import wave
-from threading import Event
+from itertools import count
+from threading import Event, Thread
 from typing import Callable
 
-from .endpoint import EndpointDetector
+from .endpoint import CONTINUOUS_END_SILENCE_MS, EndpointDetector
 
 DEFAULT_SAMPLE_RATE = 16000
+MAX_PENDING_UTTERANCES = 8
 _INSTALL_HINT = "pip install 'say-pilot[voice]'（或 pip install sounddevice）"
 
 
@@ -57,6 +60,7 @@ def record_utterance(
     on_pause: Callable[[bytes], None] | None = None,
     stop_event: Event | None = None,
     should_pause: Callable[[], bool] | None = None,
+    on_utterance: Callable[[bytes, str], None] | None = None,
 ) -> tuple[bytes, str]:
     """录一句话直到端点检测结束，返回 ``(pcm, reason)``。
 
@@ -64,6 +68,7 @@ def record_utterance(
     ``stop_event`` 被置位时立即关闭输入流并返回 ``cancelled``，不提交这次录音。
     ``should_pause`` 返回 True 表示本机正在朗读（TTS 回声窗口）：开口前等待它结束，
     录音过程中命中则丢弃这段并返回 ``muted``。
+    提供 ``on_utterance`` 时保持同一输入流，每句完成后回调，单句上限从开口时计算。
     """
     if stop_event is not None and stop_event.is_set():
         return b"", "cancelled"
@@ -94,7 +99,8 @@ def record_utterance(
     try:
         with stream:
             max_frames = max(1, det.max_ms // det.frame_ms)
-            for _ in range(max_frames):
+            frames = count() if on_utterance is not None else range(max_frames)
+            for _ in frames:
                 if stop_event is not None and stop_event.is_set():
                     return b"", "cancelled"
                 if should_pause is not None and should_pause():
@@ -108,7 +114,9 @@ def record_utterance(
                     if event.kind == "pause" and on_pause is not None:
                         on_pause(event.pcm or det.utterance_pcm())
                     elif event.kind == "end":
-                        return event.pcm or b"", event.reason or "silence"
+                        if on_utterance is None:
+                            return event.pcm or b"", event.reason or "silence"
+                        on_utterance(event.pcm or b"", event.reason or "silence")
             events = det.flush()
             if events:
                 return events[0].pcm or b"", "max_duration"
@@ -118,6 +126,67 @@ def record_utterance(
         if events:
             return events[0].pcm or b"", "flush"
         return b"", "cancelled"
+
+
+class ContinuousRecorder:
+    """普通录音在独立线程持续读麦克风，转写或投递上一句时也能接收下一句。"""
+
+    def __init__(
+        self, *, max_ms: int, should_pause: Callable[[], bool], stop_event: Event,
+        sample_rate: int = DEFAULT_SAMPLE_RATE, device: int | str | None = None,
+    ) -> None:
+        self._stop = stop_event
+        self._items: queue.Queue[tuple[bytes, str]] = queue.Queue(maxsize=MAX_PENDING_UTTERANCES)
+        self._error: MicError | None = None
+        self._thread = Thread(
+            target=self._read, args=(sample_rate, max_ms, device, should_pause),
+            name="say-pilot-mic", daemon=True,
+        )
+        self._thread.start()
+
+    def _submit(self, pcm: bytes, reason: str) -> None:
+        try:
+            self._items.put_nowait((pcm, reason))
+        except queue.Full:
+            raise MicError("待转写语音过多，已暂停录音", "检查转写服务响应速度后重新监听") from None
+
+    def _read(
+        self, sample_rate: int, max_ms: int, device: int | str | None,
+        should_pause: Callable[[], bool],
+    ) -> None:
+        try:
+            while not self._stop.is_set():
+                detector = EndpointDetector(
+                    sample_rate, max_ms=max_ms, end_silence_ms=CONTINUOUS_END_SILENCE_MS,
+                )
+                pcm, reason = record_utterance(
+                    detector, sample_rate=sample_rate, device=device, stop_event=self._stop,
+                    should_pause=should_pause, on_utterance=self._submit,
+                )
+                if reason == "cancelled":
+                    return
+                if pcm and reason != "muted":
+                    self._submit(pcm, reason)
+        except MicError as exc:
+            self._error = exc
+        except Exception as exc:  # noqa: BLE001 - 将底层设备读取错误交还监听主循环
+            self._error = MicError(f"读取麦克风失败：{exc}")
+
+    def next_utterance(self, timeout: float = 0.25) -> tuple[bytes, str] | None:
+        if self._error is not None and self._items.full():
+            raise self._error
+        try:
+            return self._items.get(timeout=timeout)
+        except queue.Empty:
+            if self._error is not None:
+                raise self._error
+            if not self._thread.is_alive():
+                return b"", "cancelled"
+            return None
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
 
 
 def read_wav(path: str) -> tuple[bytes, int]:
@@ -159,6 +228,7 @@ def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 
 
 __all__ = [
+    "ContinuousRecorder",
     "DEFAULT_SAMPLE_RATE",
     "MicError",
     "list_input_devices",
