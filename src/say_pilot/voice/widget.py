@@ -18,6 +18,7 @@ from typing import Any, Callable
 from ..plugin_config import ConfigError, config_path
 from .capture import MicError
 from . import barge_in, full_duplex, inbox
+from .endpoint import CONTINUOUS_MAX_SECONDS
 from .pipeline import VoiceSession, listen_once, process_pcm
 from .stt import SttConfig, SttError, TranscriptionClient
 
@@ -46,7 +47,7 @@ class VoiceLoop:
         self,
         cu: Any,
         *,
-        max_seconds: float = 15.0,
+        max_seconds: float = CONTINUOUS_MAX_SECONDS,
         language: str | None = None,
         execute: bool = False,
         on_event: EventCallback | None = None,
@@ -65,6 +66,7 @@ class VoiceLoop:
         self._listen = listen_fn or listen_once
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._listener: full_duplex.FullDuplexListener | None = None
         self._lock = threading.Lock()
         self._session_id: str | None = None
 
@@ -94,7 +96,11 @@ class VoiceLoop:
             return True
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._lock:
+            self._stop_event.set()
+            listener = self._listener
+        if listener is not None:
+            listener.request_stop()
 
     def wait(self, timeout: float | None = None) -> None:
         thread = self._thread
@@ -114,15 +120,21 @@ class VoiceLoop:
             session = VoiceSession(
                 TranscriptionClient(config), language=self.language, early=False
             )
+            if stop_event.is_set():
+                return
             if self.full_duplex and not self._custom_listen:
                 candidate = full_duplex.FullDuplexListener(
                     session_key=self.session_key,
                     max_ms=int(self.max_seconds * 1000),
                 )
+                self._listener = candidate
                 try:
+                    if stop_event.is_set():
+                        return
                     candidate.start()
                     listener = candidate
                 except full_duplex.FullDuplexError:
+                    self._listener = None
                     try:
                         candidate.stop()
                     except Exception:  # noqa: BLE001 - 回退旧链路前尽力清理
@@ -135,6 +147,7 @@ class VoiceLoop:
                         break
                     if item is None:
                         if listener.error or not listener.running:
+                            self._listener = None
                             try:
                                 listener.stop()
                             except Exception:  # noqa: BLE001
@@ -151,7 +164,7 @@ class VoiceLoop:
                         execute=self.execute, allow_risky=False,
                         session_key=self.session_key,
                         release_barge_in=self.execute,
-                        generation=version,
+                        generation=version, stop_event=stop_event,
                     )
                     if item.get("barge_in") and not str(result.get("transcript") or "").strip():
                         barge_in.release(self.session_key, generation=version)
@@ -160,6 +173,7 @@ class VoiceLoop:
                     if not self._custom_listen:
                         listen_kwargs["session_key"] = self.session_key
                         listen_kwargs["release_barge_in"] = self.execute
+                        listen_kwargs["continuous"] = True
                     result = self._listen(
                         self.cu, session=session, max_seconds=self.max_seconds,
                         execute=self.execute, allow_risky=False, stop_event=stop_event,
@@ -192,6 +206,7 @@ class VoiceLoop:
             if not stop_event.is_set():
                 self._emit({"type": "error", "message": f"语音监听异常：{e}", "hint": None})
         finally:
+            self._listener = None
             if listener is not None:
                 try:
                     listener.stop()
@@ -216,7 +231,7 @@ class FloatingVoiceWidget:
         self,
         cu: Any,
         *,
-        max_seconds: float = 15.0,
+        max_seconds: float = CONTINUOUS_MAX_SECONDS,
         language: str | None = None,
         execute: bool = False,
         managed: bool = False,

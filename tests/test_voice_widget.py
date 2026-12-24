@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import queue
 import threading
+from unittest.mock import Mock
+
+import pytest
 
 from say_pilot.voice import capture as voice_capture
 from say_pilot.voice import inbox
@@ -62,6 +65,63 @@ def test_listen_once_does_not_transcribe_when_cancelled(monkeypatch):
     out = listen_once(object(), session=session, stop_event=threading.Event())
 
     assert out == {"ok": False, "error": "CANCELLED", "cancelled": True, "reason": "cancelled"}
+
+
+@pytest.mark.parametrize("stage", ["warm_up", "prepare_helper"])
+def test_pause_during_setup_does_not_start_microphone(monkeypatch, stage):
+    from say_pilot.voice import full_duplex, stt
+
+    preparing, resume = threading.Event(), threading.Event()
+    launch = Mock(side_effect=AssertionError("暂停后不得启动采集进程"))
+
+    def delay():
+        preparing.set()
+        resume.wait(2)
+        return "offline-helper"
+
+    monkeypatch.setattr(stt.TranscriptionClient, "warm_up", lambda self: delay() if stage == "warm_up" else None)
+    monkeypatch.setattr(full_duplex.macos_audio, "ensure_helper", delay)
+    monkeypatch.setattr(full_duplex.sys, "platform", "darwin")
+    monkeypatch.setattr(full_duplex.subprocess, "Popen", launch)
+    loop = VoiceLoop(Mock(), full_duplex=True)
+    try:
+        assert loop.start() and preparing.wait(2)
+        loop.stop()
+    finally:
+        resume.set()
+        loop.wait(2)
+    assert launch.call_count == 0
+
+
+@pytest.mark.parametrize("duplex", [False, True])
+def test_pause_during_transcription_stops_capture_and_prevents_dispatch(monkeypatch, duplex):
+    from say_pilot.voice import full_duplex, pipeline, stt
+
+    transcribing, resume = threading.Event(), threading.Event()
+    listener = Mock()
+    listener.next_utterance.return_value = {"pcm": b"test"}
+    monkeypatch.setattr(full_duplex, "FullDuplexListener", lambda **kwargs: listener)
+    monkeypatch.setattr(pipeline.VoiceSession, "next_recording", lambda *args, **kwargs: (b"test", "silence"))
+    monkeypatch.setenv("SAY_PILOT_STT_PROVIDER", "api")
+
+    def transcribe(*args):
+        transcribing.set()
+        resume.wait(2)
+        return "向下滚动"
+
+    monkeypatch.setattr(stt.TranscriptionClient, "transcribe", transcribe)
+    pilot = Mock()
+    loop = VoiceLoop(pilot, execute=True, full_duplex=duplex)
+    try:
+        assert loop.start() and transcribing.wait(2)
+        loop.stop()
+        if duplex:
+            listener.request_stop.assert_called_once()
+    finally:
+        resume.set()
+        loop.wait(2)
+    pilot.quick.assert_not_called()
+    assert not any(event["type"] == "transcript" for event in inbox.read_events())
 
 
 def test_widget_close_also_stops_auto_listening(monkeypatch):

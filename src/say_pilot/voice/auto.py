@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import ConfigError, config_path
-from . import barge_in, echo
+from . import barge_in
+from .endpoint import CONTINUOUS_MAX_SECONDS
 from .session import session_key_for
+from .stt import clean_transcript
 
 _STATE_FILENAME = "voice-auto.json"
 _LOG_FILENAME = "voice-auto.log"
@@ -35,7 +37,11 @@ _STOP_PHRASES = (
     "stop listening", "stop voice", "stop the listening", "exit voice",
     "stop voice input",
 )
-_NORMALIZE_RE = re.compile(r"[\s\W_]+")
+_STOP_COMMAND = re.compile(
+    r"(?:请你?|麻烦你?|please)?(?:现在)?(?:"
+    + "|".join(phrase.replace(" ", "") for phrase in _STOP_PHRASES)
+    + r")(?:吧|now)?(?:谢谢|please)?"
+)
 _VOICE_REPLY_HINT = (
     "\n\n（这条消息来自语音监听：回答时请先调用 voice_speak 朗读简短口头版，再给文字回复。）"
 )
@@ -232,7 +238,7 @@ def format_voice_message(text: str) -> str:
 
 
 def deliver(text: str, thread_id: str, *, voice_reply: bool = True) -> dict[str, Any]:
-    content = str(text or "").strip()
+    content = clean_transcript(str(text or ""))
     if not content:
         return {"ok": False, "error": "EMPTY_TEXT", "message": "没有可发送的语音文本"}
     message = format_voice_message(content) if voice_reply else content
@@ -263,13 +269,9 @@ def deliver(text: str, thread_id: str, *, voice_reply: bool = True) -> dict[str,
 
 
 def is_stop_phrase(text: str) -> bool:
-    normalized = _NORMALIZE_RE.sub("", str(text or "").lower())
-    if not normalized:
-        return False
-    for phrase in _STOP_PHRASES:
-        if _NORMALIZE_RE.sub("", phrase.lower()) in normalized:
-            return True
-    return False
+    # 保留引号和问号，避免把讨论口令、否定句或提问当作关闭指令。
+    normalized = re.sub(r"[\s,，。.!！]+", "", str(text or "").lower())
+    return _STOP_COMMAND.fullmatch(normalized) is not None
 
 
 def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
@@ -691,7 +693,7 @@ def run_auto(
     thread_id: str,
     *,
     language: str | None = None,
-    max_seconds: float = 15.0,
+    max_seconds: float = CONTINUOUS_MAX_SECONDS,
     device: int | str | None = None,
     parent_pid: int | None = None,
     handle_signals: bool = True,
@@ -699,7 +701,7 @@ def run_auto(
     project: str | None = None,
     full_duplex: bool = False,
 ) -> dict[str, Any]:
-    from .capture import MicError, record_utterance
+    from .capture import MicError
     from .pipeline import VoiceSession
     from .stt import SttConfig, SttError, TranscriptionClient
 
@@ -734,9 +736,12 @@ def run_auto(
     listener: Any = None
     failed = False
     try:
+        # 连续监听一句只识别一次：原生 Speech 识别串行执行，中途停顿触发的
+        # 提前转写会占住识别器，让最终结果排队等待数秒。
         session = VoiceSession(
             TranscriptionClient(SttConfig.from_env(language=language)),
             language=language,
+            early=False,
         )
         if full_duplex and device is None:
             from .full_duplex import FullDuplexError, FullDuplexListener
@@ -744,7 +749,6 @@ def run_auto(
             candidate = FullDuplexListener(
                 session_key=key,
                 max_ms=int(max_seconds * 1000),
-                on_pause=session.prepare,
             )
             try:
                 candidate.start()
@@ -795,33 +799,19 @@ def run_auto(
                         barge_in.release(key, generation=version)
                     continue
             else:
-                detector = session.new_detector(max_ms=int(max_seconds * 1000))
-                try:
-                    pcm, reason = record_utterance(
-                        detector, sample_rate=session.sample_rate, device=device,
-                        on_pause=session.on_pause, stop_event=stop_event,
-                        should_pause=echo.is_speaking,
-                    )
-                except MicError as exc:
-                    state.update(
-                        status="error", error="MIC_ERROR", message=str(exc),
-                        hint=getattr(exc, "hint", None), updated_at=time.time(),
-                    )
-                    failed = True
-                    break
+                recording = session.next_recording(
+                    max_seconds=max_seconds, device=device, stop_event=stop_event,
+                )
+                if recording is None:
+                    continue
+                pcm, reason = recording
                 if stop_event.is_set() or reason == "cancelled":
                     break
-                if reason == "muted":
-                    continue
                 if not pcm:
                     continue
-            if version != barge_in.generation(key):
-                continue
+            # 完成采集的用户消息按录音顺序投递。版本号只控制旧动作失效和解除暂停。
             try:
-                if listener is not None:
-                    text = session.transcribe(pcm, early=item.get("early")).strip()
-                else:
-                    text = session.transcribe(pcm).strip()
+                text = clean_transcript(session.transcribe(pcm))
             except SttError as exc:
                 if interrupted:
                     barge_in.release(key, generation=version)
@@ -837,9 +827,13 @@ def run_auto(
                 time.sleep(0.3)
                 continue
             state["stt_provider"] = getattr(session.stt, "last_provider", None)
-            if not text or version != barge_in.generation(key):
+            previous_error = state.pop("last_error", None)
+            if not text:
                 if interrupted:
                     barge_in.release(key, generation=version)
+                if previous_error:
+                    state["updated_at"] = time.time()
+                    write_state(state, key)
                 continue
             # 转写期间用户点了停止（或关窗）：这句话不再投递，避免停下之后又冒出一条语音回复。
             if stop_event.is_set() or stop_requested_since(started_at):
@@ -863,7 +857,7 @@ def run_auto(
                 state["first_transcript"] = text
             state["updated_at"] = time.time()
             state["last_result"] = result
-            if interrupted or result.get("ok"):
+            if interrupted:
                 barge_in.release(key, generation=version)
             if result.get("ok"):
                 state["delivered"] = int(state.get("delivered") or 0) + 1
@@ -874,9 +868,10 @@ def run_auto(
                 state["message"] = result.get("message")
                 state["hint"] = result.get("hint")
             write_state(state, key)
-    except (ConfigError, SttError) as exc:
+    except (ConfigError, SttError, MicError) as exc:
         state.update(
-            status="error", error=type(exc).__name__, message=str(exc),
+            status="error", error="MIC_ERROR" if isinstance(exc, MicError) else type(exc).__name__,
+            message=str(exc),
             hint=getattr(exc, "hint", None), updated_at=time.time(),
         )
         failed = True

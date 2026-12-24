@@ -27,6 +27,7 @@ from .capture import (
     resample_pcm16,
     sounddevice_available,
 )
+from .endpoint import CONTINUOUS_MAX_SECONDS
 from .pipeline import VoiceSession, dispatch_transcript, listen_once
 from .session import session_key_for
 from .stt import SttConfig, SttError, TranscriptionClient
@@ -266,7 +267,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="列出输入设备")
 
     widget = sub.add_parser("widget", help="打开悬浮按钮：手动开始 / 暂停连续语音输入")
-    widget.add_argument("--seconds", type=float, default=15.0, help="单句最长监听秒数（默认 15）")
+    widget.add_argument("--seconds", type=float, default=CONTINUOUS_MAX_SECONDS,
+                        help="单句最长监听秒数（默认 %(default)g）")
     widget.add_argument("--language", help="转写语言，如 zh / en")
     widget.add_argument(
         "--execute", action="store_true",
@@ -280,7 +282,8 @@ def _build_parser() -> argparse.ArgumentParser:
     auto = sub.add_parser("auto", help="后台连续监听：每句话送进当前 Codex 会话")
     auto.add_argument("--thread", required=True, help="目标会话 id（Codex thread uuid）")
     auto.add_argument("--language", help="转写语言，如 zh / en")
-    auto.add_argument("--seconds", type=float, default=15.0, help="单句最长秒数（默认 15）")
+    auto.add_argument("--seconds", type=float, default=CONTINUOUS_MAX_SECONDS,
+                      help="单句最长秒数（默认 %(default)g）")
     auto.add_argument("--device", help="输入设备序号或名称（先看 devices 子命令）")
     auto.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)
     auto.add_argument("--session-key", help=argparse.SUPPRESS)

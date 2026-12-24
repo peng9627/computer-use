@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
+import threading
+from types import SimpleNamespace
+
 import pytest
+from voice_samples import voiced_frame
 
 from say_pilot.voice import auto, barge_in, full_duplex
 from say_pilot.voice import capture as voice_capture
@@ -20,12 +25,17 @@ def isolated_config(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text", [
     "停止监听", "请停止监听", "停止监听！", "退出语音", "关闭监听",
     "stop listening", "Stop Listening now", "stop voice", "别听了",
+    "麻烦你，现在停止监听吧，谢谢。", "请你停止收音", "Please stop voice input now.",
 ])
 def test_stop_phrases_are_recognized(text):
     assert auto.is_stop_phrase(text) is True
 
 
-@pytest.mark.parametrize("text", ["打开浏览器", "停止播放音乐", "scroll down", ""])
+@pytest.mark.parametrize("text", [
+    "打开浏览器", "停止播放音乐", "scroll down", "",
+    "不要停止监听", "你刚才为什么停止监听了", "解释一下停止监听的用法", "停止监听？",
+    "“停止监听”", "停止监听之后再打开网页", "don't stop listening", "stop voiceover",
+])
 def test_normal_speech_is_not_a_stop_phrase(text):
     assert auto.is_stop_phrase(text) is False
 
@@ -159,16 +169,21 @@ def test_stop_terminates_running_daemon_and_updates_state(monkeypatch):
     assert auto.read_state()["status"] == "stopped"
 
 
+def _record_phrases(number):
+    def record(detector, *, on_utterance, **kwargs):
+        for _ in range(number):
+            on_utterance(b"\x01\x00" * 100, "silence")
+        return b"", "cancelled"
+
+    return record
+
+
 def test_run_auto_delivers_speech_and_stops_on_voice_command(monkeypatch):
     auto.write_state({})
     monkeypatch.setattr(auto, "deliver", lambda text, tid: {"ok": True, "queued": True})
     transcripts = iter(["请打开浏览器", "停止监听"])
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
-                    stop_event=None, should_pause=None):
-        return b"\x01\x00" * 100, "silence"
-
-    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(2))
     monkeypatch.setattr(
         voice_stt.TranscriptionClient, "transcribe",
         lambda self, pcm, sample_rate=16000, language=None: next(transcripts),
@@ -178,6 +193,88 @@ def test_run_auto_delivers_speech_and_stops_on_voice_command(monkeypatch):
 
     assert state["status"] == "stopped" and state["stop_reason"] == "voice_command"
     assert state["delivered"] == 1 and state["last_transcript"] == "停止监听"
+
+
+def test_recording_continues_during_slow_transcription(monkeypatch):
+    first_started = threading.Event()
+    second_captured = threading.Event()
+    closed = threading.Event()
+    streams, received, delivered = [], [], []
+    quiet = bytes(640)
+    first = [voiced_frame(8200), voiced_frame(5200)] * 10
+    second = [voiced_frame(6100), voiced_frame(4100)] * 10
+
+    def frames():
+        # 等待开口的时间不能占用单句上限，第二句必须在第一句转写完成前录下。
+        yield from [quiet] * 95
+        yield from first
+        yield from [quiet] * 60
+        assert first_started.wait(2)
+        yield from second
+        yield from [quiet] * 60
+        second_captured.set()
+        while True:
+            closed.wait(0.01)
+            yield quiet
+
+    class Stream:
+        def __init__(self, **kwargs):
+            streams.append(self)
+            self.frames = frames()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed.set()
+
+        def read(self, count):
+            return next(self.frames), False
+
+    def transcribe(self, pcm, *args):
+        received.append(pcm)
+        if len(received) == 1:
+            first_started.set()
+            assert second_captured.wait(2)
+            return "第一句"
+        return "停止监听"
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(RawInputStream=Stream))
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", transcribe)
+    monkeypatch.setattr(auto, "deliver", lambda text, tid: delivered.append(text) or {"ok": True})
+    state = auto.run_auto("thread-1", max_seconds=2.0, handle_signals=False)
+    assert state["stop_reason"] == "voice_command" and delivered == ["第一句"]
+    assert len(streams) == 1 and closed.is_set()
+    assert len(received) == 2
+    assert b"".join(first) in received[0] and b"".join(second) in received[1]
+
+
+@pytest.mark.parametrize("during", ["queued", "transcribing"])
+def test_completed_input_survives_later_noise_interrupt(monkeypatch, during):
+    key = "alpha"
+    items = iter([b"first", b"noise", b"stop"])
+    delivered = []
+
+    def read(listener, timeout):
+        pcm = next(items)
+        version = barge_in.generation(key)
+        if pcm == b"first" and during == "queued":
+            barge_in.arm(key)
+        return {"pcm": pcm, "generation": version, "barge_in": pcm == b"noise"}
+
+    def transcribe(self, pcm, *args):
+        if pcm == b"first" and during == "transcribing":
+            barge_in.arm(key)
+        if pcm == b"noise":
+            assert barge_in.active(key)
+        return {b"first": "保留第一句", b"noise": "[noise]", b"stop": "停止监听"}[pcm]
+
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "start", lambda self: None)
+    monkeypatch.setattr(full_duplex.FullDuplexListener, "next_utterance", read)
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", transcribe)
+    monkeypatch.setattr(auto, "deliver", lambda text, tid: delivered.append(text) or {"ok": True})
+    auto.run_auto("thread", handle_signals=False, session_key=key, full_duplex=True)
+    assert delivered == ["保留第一句"] and not barge_in.active(key)
 
 
 @pytest.mark.parametrize("mode", ["empty", "stt_error", "delivery_error", "stop", "new_interrupt"])
@@ -210,7 +307,8 @@ def test_auto_recovers_after_interrupted_utterance(monkeypatch, mode):
     monkeypatch.setattr(full_duplex.FullDuplexListener, "next_utterance", read)
     monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", transcribe)
     monkeypatch.setattr(auto, "deliver", deliver)
-    auto.run_auto("thread", handle_signals=False, session_key="alpha", full_duplex=True)
+    state = auto.run_auto("thread", handle_signals=False, session_key="alpha", full_duplex=True)
+    assert not state.get("last_error")
     assert barge_in.active("alpha") is (mode == "new_interrupt")
 
 
@@ -227,7 +325,7 @@ def test_auto_stalled_input_switches_to_legacy_capture(monkeypatch):
 
     monkeypatch.setattr(full_duplex.FullDuplexListener, "start", lambda self: None)
     monkeypatch.setattr(full_duplex.FullDuplexListener, "next_utterance", stalled)
-    monkeypatch.setattr(voice_capture, "record_utterance", lambda *args, **kwargs: (b"stop", "silence"))
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(1))
     monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", lambda *args: "停止监听")
     state = auto.run_auto("thread", handle_signals=False, full_duplex=True)
     assert not state["full_duplex"] and state["stop_reason"] == "voice_command"
@@ -332,11 +430,7 @@ def test_run_auto_keeps_state_in_the_scoped_file_after_delivery(monkeypatch):
     monkeypatch.setattr(auto, "deliver", lambda text, tid: {"ok": True, "queued": True})
     transcripts = iter(["请打开浏览器", "停止监听"])
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
-                    stop_event=None, should_pause=None):
-        return b"\x01\x00" * 100, "silence"
-
-    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(2))
     monkeypatch.setattr(
         voice_stt.TranscriptionClient, "transcribe",
         lambda self, pcm, sample_rate=16000, language=None: next(transcripts),
@@ -405,15 +499,11 @@ def test_run_auto_does_not_deliver_when_stopped_during_transcription(monkeypatch
         lambda text, tid: delivered.append(text) or {"ok": True, "queued": True},
     )
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
-                    stop_event=None, should_pause=None):
-        return b"\x01\x00" * 100, "silence"
-
     def fake_transcribe(self, pcm, sample_rate=16000, language=None):
         auto.request_stop_all()
         return "请打开浏览器"
 
-    monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(1))
     monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", fake_transcribe)
 
     state = auto.run_auto("thread-1", handle_signals=False)
@@ -435,12 +525,12 @@ def test_run_auto_skips_muted_audio_and_passes_echo_guard(monkeypatch):
         auto.request_stop_all()
         return {"ok": True, "queued": True}
 
-    def fake_record(detector, *, sample_rate=16000, device=None, on_pause=None,
-                    stop_event=None, should_pause=None):
+    def fake_record(detector, *, should_pause, on_utterance, **kwargs):
         guards.append(should_pause)
         if len(guards) == 1:
             return b"", "muted"
-        return b"\x01\x00" * 100, "silence"
+        on_utterance(b"\x01\x00" * 100, "silence")
+        return b"", "cancelled"
 
     monkeypatch.setattr(auto, "deliver", fake_deliver)
     monkeypatch.setattr(voice_capture, "record_utterance", fake_record)
@@ -454,3 +544,57 @@ def test_run_auto_skips_muted_audio_and_passes_echo_guard(monkeypatch):
     assert guards[0] is echo.is_speaking
     assert delivered == ["请打开浏览器"]
     assert state["delivered"] == 1
+
+
+def test_run_auto_disables_speculative_early_transcription(monkeypatch):
+    from say_pilot.voice import pipeline
+
+    auto.write_state({})
+    seen = {}
+    original = pipeline.VoiceSession
+
+    class SpySession(original):
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "VoiceSession", SpySession)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(1))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: "停止监听",
+    )
+
+    state = auto.run_auto("thread-1", handle_signals=False)
+
+    assert seen.get("early") is False
+    assert state["stop_reason"] == "voice_command"
+
+
+def test_run_auto_ignores_noise_transcripts_and_delivers_clean_command(monkeypatch):
+    auto.write_state({})
+    delivered = []
+    transcripts = iter([
+        "<|speaker:0|> [noise]",
+        "<|speaker:0|> [咳嗽声]咳咳。[清嗓子]嗯。[咔嚓声]",
+        "<|speaker:0|> [咳嗽声] 打开浏览器",
+    ])
+
+    def fake_deliver(text, tid):
+        delivered.append(text)
+        auto.request_stop_all()
+        return {"ok": True, "queued": True}
+
+    monkeypatch.setattr(auto, "deliver", fake_deliver)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(3))
+    monkeypatch.setattr(
+        voice_stt.TranscriptionClient, "transcribe",
+        lambda self, pcm, sample_rate=16000, language=None: next(transcripts),
+    )
+
+    state = auto.run_auto("thread-1", handle_signals=False)
+
+    assert delivered == ["打开浏览器"]
+    assert state["delivered"] == 1
+    assert state["last_transcript"] == "打开浏览器"
+    assert state["first_transcript"] == "打开浏览器"
