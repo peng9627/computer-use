@@ -130,11 +130,13 @@ say-pilot-voice widget --execute
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 按 TTS 配置朗读答案（默认 macOS `say` / Windows `System.Speech`，也可走 OpenAI 兼容语音接口）。
 
-MCP 工具 `voice_speak(text=...)` 按 TTS 配置朗读宿主准备好的回答。悬浮面板按 `threadId` 区分会话，每行显示项目名、首次语音文字和状态。「打断朗读」只停止该行的播放，`voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`。关闭某行只停止该会话，关闭整个面板会停止全部会话。`say-pilot-voice widget` 可单独启动悬浮窗。
+MCP 工具 `voice_speak(text=...)` 按 TTS 配置朗读宿主准备好的回答。返回的 `tts.provider` 是配置值，`tts.engine` 是实际使用的引擎，`tts.playback` 表示播放路径。回退时可查看 `tts.fallback_reason`。悬浮面板按 `threadId` 区分会话，每行显示项目名、首次语音文字和状态。「打断朗读」只停止该行的播放，`voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`。关闭某行只停止该会话，关闭整个面板会停止全部会话。`say-pilot-voice widget` 可单独启动悬浮窗。
 
-悬浮窗提供「开始监听 / 暂停监听」开关：运行时持续监听并在每句结束后转写，静音阶段只做本地端点检测、不请求 STT；暂停会立即关闭麦克风。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`；组件本身从不调用 LLM。每个会话的转写队列相互隔离；在同一个 agent 会话里，用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句；转写会作为工具结果进入当前会话，由宿主自己的模型继续处理，MCP 不会伪造一条用户聊天消息。没有新语音时的等待不会调用 LLM。
+悬浮窗和后台自动监听默认在停顿 1.1 秒后断句，单句从开口算起最长 30 秒。临近断句时如果你又开口，系统最多多等 80 毫秒，以保留下一段的起音。每句结束后转写一次，同时继续采集下一句。自动监听按录制顺序发送，后续插话不会清掉前一句。队列最多暂存 8 句，超限会报错并停止采集，未处理的语音会丢弃。静音时只在本地检测语音，转写结果中的噪声标签会被过滤。单次 `voice_listen` 仍按 800 毫秒静音断句，默认录音上限为 15 秒。
 
-在 Codex 里用 `@say-pilot` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`say-pilot-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息，再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附加语音回复提示，要求宿主先调用 `voice_speak` 朗读简短口头回答。设置 `SAY_PILOT_VOICE_REPLY_HINT = "off"` 可去掉该提示。说“停止监听 / 退出语音”时守护进程自己退出，也可以调 `voice_auto_stop()`（只停当前会话）；`voice_auto_status()` 查看当前会话状态。每个会话的状态文件为 `~/.config/say-pilot/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
+悬浮窗提供「开始监听 / 暂停监听」开关，暂停时关闭麦克风，并阻止还在转写的指令触发新动作。默认把转写复制到剪贴板，手动 `--execute` 才会把命中的本地快命令交给 `quick`。组件本身从不调用 LLM。每个会话的转写队列相互隔离。用户明确要求连续语音监听时，agent 可以循环调用 `voice_next(wait_seconds=...)` 读取当前会话队列里的下一句。转写作为工具结果进入当前会话，由宿主自己的模型继续处理。等待新语音时不会调用 LLM。
+
+在 Codex 里用 `@say-pilot` 提及本技能就会自动进入连续语音监听：agent 第一步调用 `voice_auto_start()`，后台守护进程（`say-pilot-voice auto --thread <id>`）持续录音 → 转写，每句话用 `codex queue` 写成当前会话的一条用户消息，再用 `codex://threads/wake/<id>` 唤醒桌面端派发。消息不附加 `[语音]` 标签，默认附加语音回复提示，要求宿主先调用 `voice_speak` 朗读简短口头回答。设置 `SAY_PILOT_VOICE_REPLY_HINT = "off"` 可去掉该提示。单独说“停止监听”或“退出语音”可以结束监听。“不要停止监听”和“怎么停止监听？”不会触发退出。也可以调用 `voice_auto_stop()` 停止当前会话，用 `voice_auto_status()` 查看状态。每个会话的状态文件为 `~/.config/say-pilot/voice-auto-<session-key>.json`，日志为 `voice-auto-<session-key>.log`；队列为 `voice-inbox-<session-key>.jsonl`。守护进程随 MCP 进程退出而退出，静音时不请求 STT，也不调用 LLM。
 
 转写端点和朗读音色放在插件自己的用户级配置文件里，不绑定 Codex，也不依赖某个 agent 的私有配置。默认路径是：
 
@@ -170,7 +172,7 @@ SAY_PILOT_VOICE_FULL_DUPLEX = "auto"
 | `SAY_PILOT_STT_API_KEY` | 云端转写密钥；本地 whisper.cpp 可不填 |
 | `SAY_PILOT_STT_MODEL` | 转写模型名，默认 `whisper-1` |
 | `SAY_PILOT_STT_LANGUAGE` | `zh`、`en` 等语言代码；留空自动识别 |
-| `SAY_PILOT_TTS_PROVIDER` | `system`（默认，本机 `say` / `System.Speech`）、`api`（OpenAI 兼容 `POST {BASE_URL}/audio/speech`）或 `auto`（系统优先，系统合成失败时尝试 API，打断或全双工播放请求已发出时不重试） |
+| `SAY_PILOT_TTS_PROVIDER` | `system`（默认，本机 `say` / `System.Speech`）、`api`（OpenAI 兼容 `POST {BASE_URL}/audio/speech`）或 `auto`（本机优先，只有播放前合成或启动失败才尝试 API。已开始播放、已提交全双工请求、播放超时或被打断后不重播） |
 | `SAY_PILOT_TTS_VOICE` | 系统 TTS 音色名；留空使用操作系统默认音色。`provider = "api"` 且未设置 `SAY_PILOT_TTS_API_VOICE` 时，也作为 API 音色 |
 | `SAY_PILOT_TTS_API_VOICE` | API 音色名，默认 `alloy`；`auto` 回退到 API 时优先用它，避免把系统音色名（如 `Tingting`）发给第三方接口 |
 | `SAY_PILOT_TTS_BASE_URL` | API TTS 服务根地址，默认 `https://api.openai.com/v1`，通常带 `/v1`；请求发往 `{BASE_URL}/audio/speech` |
@@ -181,9 +183,11 @@ SAY_PILOT_VOICE_FULL_DUPLEX = "auto"
 
 语音输入和朗读可以分别配置。例如，使用 macOS 原生识别时，可以把 `SAY_PILOT_TTS_PROVIDER` 设为 `api`，再配置表中的服务地址、模型、音色和密钥。API 合成只发送待朗读的文本和合成参数，按服务商规则计费。macOS 全双工监听可用时，系统 `say -o` 生成的 AIFF 和 API 返回的 WAV 都交给同一台 `AVAudioEngine` 播放。没有可用监听器时，macOS 直接调用 `say` 或 `afplay`，Windows 使用 `System.Speech` 或 `SoundPlayer`。
 
-macOS 默认尝试全双工。首次启动需要 Xcode Command Line Tools 的 `clang` 编译 `macos_audio_helper.m`，并需要为 SayPilot Audio Helper 授予麦克风权限。引擎开启系统回声消除，关闭自动增益，保持系统输入和输出音量不变。检测器结合 WebRTC VAD 和音量变化，在最近 5 帧中确认 4 帧有效人声后打断，每帧 20 毫秒。确认后的短指令也会进入转写。手动点击「打断朗读」只停声音，语音插话还会取消同会话内正在执行的旧操作。
+macOS 默认尝试全双工。首次启动需要 Xcode Command Line Tools 的 `clang` 编译 `macos_audio_helper.m`，并需要为 SayPilot Audio Helper 授予麦克风权限。引擎开启系统回声消除，关闭自动增益，保持系统输入和输出音量不变。
 
-用 `voice_auto_status()` 查看 `full_duplex` 和 `full_duplex_error`。编译或授权失败、设备配置变化、采集缓冲区溢出或连续约 3 秒没有音频数据时，会尝试回退普通录音。普通录音在播报期间暂停，恢复全双工需排除原因并重启监听。命令行可用同一个 `--thread <id>` 启动 `auto`、查询 `auto-status` 或执行 `auto-stop`。
+如果你说到一半时播报开始，系统会保留已录的部分和紧接着的尾音。检测器结合 WebRTC VAD、基音和音量变化判断插话，默认要求最近 9 帧中至少有 8 帧有效人声，每帧 20 毫秒。单频提示音和短促噪声会被过滤。播完后还有 400 毫秒的回声保护，期间确认的短指令也会进入转写。手动点击「打断朗读」只停声音，语音插话还会取消同会话内正在执行的旧操作。
+
+用 `voice_auto_status()` 查看 `full_duplex` 和 `full_duplex_error`。编译或授权失败、设备配置变化、采集缓冲区溢出或连续约 3 秒没有音频数据时，会尝试回退普通录音。普通录音在实际播放和尾音期间暂停，等待本机或 API 合成时仍能收音。恢复全双工需排除原因并重启监听。命令行可用同一个 `--thread <id>` 启动 `auto`、查询 `auto-status` 或执行 `auto-stop`。
 
 macOS 的 `macos_native` / `auto` 通过系统 `Speech.framework` 转写，不依赖 ChatGPT 账号或第三方 API Key。首次使用会把包内的 Objective-C 辅助程序编译到 `~/.config/say-pilot/macos-speech-helper/say-pilot-speech-helper.app`（需要 Xcode Command Line Tools 中的 `clang`），并请求一次“语音识别”权限；授权后该独立 helper 会复用同一个 bundle identifier。系统 Speech 是否使用离线模型取决于本机语言资源，资源不完整时由系统服务处理；原生识别失败会自动回退到 `SAY_PILOT_STT_BASE_URL` 配置的 OpenAI 兼容接口。`say-pilot-voice check` 的 `stt_native` 字段会显示 helper 路径、授权状态与语言支持。
 
@@ -269,7 +273,7 @@ codex plugin add say-pilot@say-pilot
 
 本轮仍未迁移 Electron/Swift 桌面壳、常驻屏幕流、图形审批界面、workflow 录制或随包分发的语音模型。快命令能省去模型往返，批量调用能减少工具往返，提前转写能缩短句尾等待。仓库尚无统一硬件环境下的延迟基准。
 
-自动化测试覆盖模拟音频、原生缓冲区、播放完成回调、会话隔离和协作式取消。80 毫秒是最短人声确认窗口。扬声器外放时的回声、真人插话到停声的总延迟，以及不同麦克风和耳机组合的表现都需要在目标设备实测。已经发出的键鼠事件无法撤回，外部宿主的推理也无法由 MCP 强制终止。验证范围见 [DESIGN.md §16](./DESIGN.md)。
+自动化测试覆盖模拟音频、原生缓冲区、播放完成回调、会话隔离和协作式取消。默认确认插话至少需要 160 毫秒的有效人声。扬声器外放时的回声、真人插话到停声的总延迟，以及不同麦克风和耳机组合的表现都需要在目标设备实测。插话会取消内置 Agent 正在等待的模型请求，但断开连接不保证服务端停止计算。已发出的键鼠事件无法撤回，MCP 也无法强制终止外部宿主的推理。验证范围见 [DESIGN.md §16](./DESIGN.md)。
 
 ## 需要的系统授权
 

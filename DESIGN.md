@@ -1047,11 +1047,15 @@ say-pilot/
 
 ### 16.3 语音链路
 
-录一分钟音频并不会让说话更快。这里的优化点在尾部：`EndpointDetector` 以 20ms 帧运行，在待机时只用轻量 EMA 学习底噪；阈值取 `max(-46 dBFS, noise_floor + 12 dB)`，保留 240ms 预卷，连续语音 300ms 后发一次带当前 PCM 的 `pause`，结尾静音 800ms 才发 `end`。不到 200ms 的短促声被丢弃；默认 15 秒是说话后的上限，`record_utterance` 同时按总帧数执行同一预算，因此一直没人说话也会以 `no_speech` 返回，而不会永久阻塞。持续 1200ms 且整窗极差不超过 2 dB 的声音被判为稳态噪声（风扇一类）并退出，避免一直等不到静音。
+`EndpointDetector` 每 20 毫秒处理一帧，待机时用指数移动平均学习底噪。阈值取 `max(-46 dBFS, noise_floor + 12 dB)`，保留开口前 240 毫秒的录音。有效语音停顿 300 毫秒后发出带当前 PCM 的 `pause`。普通录音丢弃不足 200 毫秒的短促声。持续 1200 毫秒且整窗音量极差不超过 2 dB 时按稳态噪声结束录音，避免一直等不到静音。
 
-`VoiceSession` 在收到 `pause` 时把当前 PCM 交给单线程后台任务提前转写。最终音频若与那次停顿长度完全一致，直接取结果；如果用户又说了话（长度变化），或提前转写失败，就对完整音频重转。长度比较是廉价的保守条件，不需要比较音频哈希，也不会错用不完整文本去执行。
+单次监听以 800 毫秒静音断句，默认录音预算 15 秒，包含等待开口的时间。`VoiceSession` 在停顿处提前转写，同一时间最多运行一个提前请求。停顿后没有续说且缓存对应本句时复用结果。续说或提前转写失败时，用完整音频重新转写。
 
-API 转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`say-pilot.conf` 可改到任意兼容服务。macOS/Linux 的默认位置是 `~/.config/say-pilot/say-pilot.conf`（Linux 遵循 `XDG_CONFIG_HOME`），Windows 位于 `%APPDATA%\say-pilot\say-pilot.conf`，`SAY_PILOT_CONFIG` 可覆盖路径。文件用 TOML 顶层键值语法，只接受 `SAY_PILOT_STT_*`、`SAY_PILOT_TTS_PROVIDER`、`SAY_PILOT_TTS_VOICE`、`SAY_PILOT_TTS_API_VOICE`、`SAY_PILOT_TTS_BASE_URL`、`SAY_PILOT_TTS_API_KEY`、`SAY_PILOT_TTS_MODEL`、`SAY_PILOT_VOICE_FULL_DUPLEX` 与 `SAY_PILOT_VOICE_REPLY_HINT`；解析失败时报告路径和位置，不回显可能包含密钥的内容。优先级为显式参数 → 同名环境变量 → 配置文件 → 默认值。`SttConfig.public_dict()` 只暴露是否设置了 key，`describe_config()` 只返回路径和存在状态。普通录音用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 的 `SAY_PILOT_TTS_PROVIDER` 支持 `system`（默认：macOS `say`、Windows `System.Speech`）、`api`（OpenAI 兼容 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，返回的 WAV 在 macOS 全双工可用时由原生监听器播放，其他情况下由 `afplay` / `SoundPlayer` 播放，只把待朗读文本发给 TTS 接口，不调用 LLM）与 `auto`（系统优先，系统合成失败可回退 API，打断或已提交全双工播放请求时不重播）。系统音色 `SAY_PILOT_TTS_VOICE` 留空时用系统默认音色，Windows 音色名经环境变量传给 PowerShell，避免命令行转义注入；API 音色由 `SAY_PILOT_TTS_API_VOICE` 指定（默认 `alloy`，`provider=api` 且未设时沿用 `SAY_PILOT_TTS_VOICE`），密钥只以 Bearer 头发送，`public_dict()` 只暴露 `api_key_set`。
+连续监听以 1100 毫秒静音断句，默认从开口起单句最长 30 秒。每句结束后转写一次，避免多次停顿产生的请求占用串行识别器。全双工监听在原生消息读取线程持续采集，普通录音用独立线程复用同一输入流。两条路径在转写和投递期间都继续采集，最多暂存 8 句。队列溢出时停止采集并报告错误，未处理的积压语音会丢弃。普通录音只在实际播放和尾音期间避开外放，等待合成时仍能收音。
+
+普通语句默认需累计 200 毫秒有效声音，其中至少 40 毫秒有基音。单频提示音按静音处理，孤立尖峰不会重置断句计时。临近句尾出现新起音时最多多等 80 毫秒，给清辅音之后的元音留出时间。连续 1.2 秒音量极差小于 1 dB 的稳定背景声会从句尾剔除。识别和投递时过滤特殊标记、噪声标签及只含语气词的结果。
+
+API 转写走 `/audio/transcriptions` multipart，只依赖标准库。默认端点是本机 whisper.cpp `http://127.0.0.1:8178/v1`；`say-pilot.conf` 可改到任意兼容服务。macOS/Linux 的默认位置是 `~/.config/say-pilot/say-pilot.conf`（Linux 遵循 `XDG_CONFIG_HOME`），Windows 位于 `%APPDATA%\say-pilot\say-pilot.conf`，`SAY_PILOT_CONFIG` 可覆盖路径。文件用 TOML 顶层键值语法，只接受 `SAY_PILOT_STT_*`、`SAY_PILOT_TTS_PROVIDER`、`SAY_PILOT_TTS_VOICE`、`SAY_PILOT_TTS_API_VOICE`、`SAY_PILOT_TTS_BASE_URL`、`SAY_PILOT_TTS_API_KEY`、`SAY_PILOT_TTS_MODEL`、`SAY_PILOT_VOICE_FULL_DUPLEX` 与 `SAY_PILOT_VOICE_REPLY_HINT`；解析失败时报告路径和位置，不回显可能包含密钥的内容。优先级为显式参数 → 同名环境变量 → 配置文件 → 默认值。`SttConfig.public_dict()` 只暴露是否设置了 key，`describe_config()` 只返回路径和存在状态。普通录音用可选依赖 `sounddevice`，固定转成 16kHz 单声道 PCM16；`read_wav` 允许离线输入 WAV 并重采样，便于无麦克风环境排查。TTS 的 `SAY_PILOT_TTS_PROVIDER` 支持 `system`（默认：macOS `say`、Windows `System.Speech`）、`api`（OpenAI 兼容 `POST {SAY_PILOT_TTS_BASE_URL}/audio/speech`，返回的 WAV 在 macOS 全双工可用时由原生监听器播放，其他情况下由 `afplay` / `SoundPlayer` 播放，只把待朗读文本发给 TTS 接口，不调用 LLM）与 `auto`（本机优先，限播放前失败时回退 API）。系统音色 `SAY_PILOT_TTS_VOICE` 留空时用系统默认音色，Windows 音色名经环境变量传给 PowerShell，避免命令行转义注入；API 音色由 `SAY_PILOT_TTS_API_VOICE` 指定（默认 `alloy`，`provider=api` 且未设时沿用 `SAY_PILOT_TTS_VOICE`），密钥只以 Bearer 头发送，`public_dict()` 只暴露 `api_key_set`。
 
 `voice_listen` 只做录音、转写和 `quick`。命中就按快命令执行；未命中设置 `needs_model=true` 返回文本，让当前宿主 agent 用自己的模型规划。`execute=false` 仅转写，不触碰桌面。`MicError` 映射为 `PLATFORM_UNSUPPORTED`，`SttError` 映射为 `INTERNAL`，两者保留可执行的 `hint`。`say-pilot-voice` 是同一链路的 CLI，并可用 `--agent` 接上下一节的模型循环。
 
@@ -1091,10 +1095,16 @@ Claude Code 插件采用标准根布局：`.claude-plugin/plugin.json` 描述插
 
 原生辅助程序 `voice/macos_audio_helper.m` 用同一个 `AVAudioEngine` 采集麦克风和播放 TTS。输入节点开启 `VoiceProcessingIO` 做回声消除与降噪，关闭自动增益，系统输入和输出音量保持不变。`AVAudioSinkNode` 只复制到预分配的 16 个槽位并合并通知，每个槽位最多容纳 4096 帧。串行采集队列负责转换为 16 kHz 单声道 PCM16，每 20 毫秒发送一帧。设备配置变化、输入格式异常、缓冲区溢出和约 3 秒无数据都会触发普通录音回退。静音帧也属于有效数据。
 
-系统 TTS 用 `say -o` 合成 AIFF，API TTS 返回 WAV。播放器通过本机会话套接字接收文件路径，在最后一块音频收到 `AVAudioPlayerNodeCompletionDataPlayedBack` 时报告完成。停止时递增播放代号，丢弃迟到的回调。监听器已接收请求或播放结果未知时，`auto` 不会改用另一个提供方重播。各次朗读的回声窗口独立保存，面板逐行打断只影响该会话。
+系统 TTS 用 `say -o` 合成 AIFF，API TTS 返回 WAV。播放器通过本机会话套接字接收文件路径，在最后一块音频收到 `AVAudioPlayerNodeCompletionDataPlayedBack` 时报告完成。停止时递增播放代号，丢弃迟到的回调。`auto` 优先本机，仅在确认尚未播放且合成或启动失败时尝试 API。直放进程已经运行、播放超时、全双工请求已提交或用户已打断时都不重播。`voice_speak` 的 `tts.provider` 保留配置值，`engine` 和 `actual_provider` 记录实际引擎，`voice`、`playback`、`elapsed_ms` 记录音色、播放路径和耗时，发生回退时还会返回 `fallback_reason`。
 
-播放开始前先结算上一句，随后把候选音频保留在短缓冲区中。人声门槛取播放前最近 2 秒音量的第 20 百分位加 9 dB，限制在 −42 到 −24 dBFS 之间。默认用 WebRTC VAD 模式 2，在最近 5 帧里确认 4 帧超过门槛的人声，且有效帧的音量极差至少 1 dB。加载不到 VAD 时降级到音量和变化幅度判断。正常播完或手动停止后继续过滤 400 毫秒的尾音。如果此时已检测到候选人声，最多再等一个确认窗口，避免截掉短指令的开头。未确认的片段不会触发转写，确认后保留起音并允许这句话短于普通录音的 200 毫秒门槛。提前转写结果随本句入队，停顿后续说会重新转写完整录音。
+各次朗读独立记录回声窗口，合成期间可以取消，但不抑制输入。全双工监听避开其他会话的播放与所有直放音频，已确认的插话在此期间按静音推进断句。面板逐行打断只影响该会话。
 
-每次插话递增会话代号并暂停新动作。正在执行的批次、单次动作、等待操作和内置 Agent 在检查点比对代号，旧代号即使在解除暂停后仍然失效。无播报时通过同会话的任务锁识别正在进行的操作，空闲连说不会互相取消。已按下的修饰键、鼠标按键和滚动手势会收尾。自动模式经 `codex queue` 入队，唤醒失败时在 `last_result` 中保留 `queued=true` 和 `woke=false`。手动模式由 `voice_next` 消费，只有匹配的代号可以解锁。空转写、识别或投递失败、停止监听会清理本轮暂停，异常退出时有 30 秒超时保护。
+播放开始时保留正在说的句子和不足一帧的音频，重新确认播放期间的人声。只在空闲时采集环境音量，用最近 2 秒空闲帧的第 20 百分位加 9 dB 作为门槛，限制在 −42 到 −24 dBFS 之间。播放期间冻结门槛，避免把正在说话的音量当成底噪。
 
-已经发给系统的事件无法撤回，内置 Agent 会丢弃过期模型结果。MCP 无法强停外部模型推理，也无法判断宿主恢复后新发起的独立工具调用是否沿用了旧计划。宿主收到 `VOICE_INTERRUPTED` 或 `barge_in=true` 后应停止原计划，按新输入重新规划。离线测试使用模拟播放器、音频帧和进程协议，外放回声抑制、多人同时说话、设备切换及实际停声延迟仍需实机验收。
+默认使用 WebRTC VAD 模式 1。最近 9 帧中至少 8 帧有效，共 160 毫秒。有效帧须超过音量门槛并排除单频音。其中至少 6 帧通过 VAD，轻声延续时允许至多 2 帧以基音证据补足。至少 3 帧需有约 80～400 Hz 的周期性，去掉最高和最低各一帧后音量极差至少 1 dB。加载不到 VAD 时仍检查音量、周期性和起伏。候选音频先留在短缓冲区，确认后连同起音交给端点检测器，允许本句短于普通录音的 200 毫秒门槛。播放前已在发音的句子可以连续收尾，打断仍要求播放开始后的新证据。其余未确认的播放帧只按静音推进上一句的结束计时。
+
+正常播完或手动停止后继续过滤 400 毫秒的尾音。如果此时已检测到候选人声，最多再等一个确认窗口，避免截掉短指令的开头。保护期内确认的人声会进入转写，空闲时不会触发新的取消。
+
+每次插话递增会话代号并暂停新动作。正在执行的批次、单次动作、等待操作和内置 Agent 在检查点比对代号，旧代号即使在解除暂停后仍然失效。无播报时通过同会话的任务锁识别正在进行的操作，空闲连说不会互相取消。已按下的修饰键、鼠标按键和滚动手势会收尾。自动模式按录制顺序转写并经 `codex queue` 投递，后续插话不会丢弃已录完的前一句。唤醒失败时在 `last_result` 中保留 `queued=true` 和 `woke=false`。手动模式由 `voice_next` 消费。只有匹配的代号可以解锁。悬浮窗暂停时立即通知采集端退出，并在转写前后和动作检查点核对停止信号。空转写、识别或投递失败、停止监听会清理本轮暂停，异常退出时有 30 秒超时保护。
+
+已经发给系统的事件无法撤回。内置 Agent 在等待模型响应时约每 30 毫秒检查一次取消状态，插话后取消本地 HTTP 请求并丢弃过期结果。断开连接不保证服务端停止计算或计费。MCP 无法强停外部宿主的模型推理，也无法判断宿主恢复后新发起的独立工具调用是否沿用了旧计划。宿主收到 `VOICE_INTERRUPTED` 或 `barge_in=true` 后应停止原计划，按新输入重新规划。离线测试使用模拟播放器、音频帧和进程协议，外放回声抑制、多人同时说话、设备切换及实际停声延迟仍需实机验收。
