@@ -56,6 +56,14 @@ def test_scoped_interrupt_leaves_concurrent_playback_and_tail_intact():
     assert echo.interrupted_since(second, owner="beta") and not echo.is_speaking()
 
 
+def test_own_tail_does_not_override_another_live_player():
+    with echo.speaking(owner="alpha"):
+        pass
+    with echo.speaking(owner="beta"):
+        assert echo.should_suppress("alpha")
+        assert not echo.should_suppress("beta")
+
+
 def test_late_finish_cannot_shorten_another_window():
     with echo.speaking(owner="alpha"):
         with echo.speaking(owner="alpha"):

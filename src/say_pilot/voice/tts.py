@@ -117,12 +117,55 @@ class TtsConfig:
 _INTERRUPT_POLL_SECONDS = 0.05
 _SPEAK_TIMEOUT_SECONDS = 60.0
 
+
+class _PlaybackFailed(Exception):
+    """播放可能已有声音，失败也不能切换引擎从头重播。"""
+
+
 last_error: str = ""
 last_error_hint: str = ""
 
 _CURRENT_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "say_pilot_tts_session", default=None,
 )
+
+
+@dataclass
+class SpeechReport:
+    config: TtsConfig
+    engine: str = ""
+    playback: str = ""
+    interrupted: bool = False
+    fallback_reason: str = ""
+    elapsed_ms: int = 0
+    error: str = ""
+    hint: str = ""
+
+    def public_dict(self) -> dict[str, object]:
+        info = self.config.public_dict()
+        if self.engine:
+            info.update(engine=self.engine, actual_provider=self.engine, elapsed_ms=self.elapsed_ms)
+            if self.engine == "api":
+                info["voice"] = self.config.effective_api_voice()
+        if self.playback:
+            info["playback"] = self.playback
+        if self.fallback_reason:
+            info["fallback_reason"] = self.fallback_reason
+        return info
+
+
+_REPORT: contextvars.ContextVar[SpeechReport] = contextvars.ContextVar("say_pilot_tts_report")
+
+
+@contextmanager
+def track_speech(config: TtsConfig) -> Iterator[SpeechReport]:
+    """把本次请求的配置、实际引擎和错误隔离在当前调用中。"""
+    report = SpeechReport(config)
+    previous = _REPORT.set(report)
+    try:
+        yield report
+    finally:
+        _REPORT.reset(previous)
 
 
 @contextmanager
@@ -169,8 +212,11 @@ def _run_until_done(
     *,
     started: float,
     env: dict[str, str] | None = None,
+    synthesize_only: bool = False,
 ) -> bool:
     """运行朗读进程；started 之后收到打断请求就立刻终止它。"""
+    if _interrupted(started) or (not synthesize_only and not echo.set_playback("direct")):
+        return False
     try:
         proc = subprocess.Popen(
             cmd,
@@ -178,33 +224,65 @@ def _run_until_done(
             stderr=subprocess.DEVNULL,
             env=env,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
+        if not synthesize_only:
+            echo.set_playback("pending")
         return False
-    deadline = time.time() + _SPEAK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + _SPEAK_TIMEOUT_SECONDS
+    if not synthesize_only:
+        _REPORT.get().playback = "direct"
+    running = False
     try:
         while True:
             code = proc.poll()
+            if _interrupted(started):
+                return False
             if code is not None:
+                if code and not synthesize_only:
+                    if running:
+                        raise _PlaybackFailed(f"朗读进程异常退出（退出码 {code}）")
+                    _REPORT.get().playback = ""
+                    echo.set_playback("pending")
                 return code == 0
-            if _interrupted(started) or time.time() >= deadline:
-                _stop_process(proc)
+            running = True
+            if time.monotonic() >= deadline:
+                if not synthesize_only:
+                    raise _PlaybackFailed("朗读播放超时，已停止播放")
                 return False
             time.sleep(_INTERRUPT_POLL_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if not synthesize_only:
+            raise _PlaybackFailed("无法确认朗读进程的播放状态") from exc
+        raise
     finally:
         if proc.poll() is None:
             _stop_process(proc)
 
 
-def _finish_listener_result(result: dict, started: float) -> bool:
+def _request_playback(
+    path: str | Path, session_key: str | None, started: float,
+) -> bool | None:
     """把全双工播放结果转换成 TTS 的布尔返回值与错误提示。"""
-    global last_error, last_error_hint
+    report = _REPORT.get()
+    if not echo.set_playback("duplex"):
+        return False
+    report.playback = "full_duplex"
+    try:
+        result = full_duplex.request_speak(path, session_key=session_key, started=started)
+    except OSError as exc:
+        raise _PlaybackFailed("无法确认全双工朗读的播放状态") from exc
+    if result is None:
+        report.playback = ""
+        return None if echo.set_playback("pending") else False
     if result.get("ok") and not result.get("interrupted"):
         return True
     if result.get("interrupted") or _interrupted(started):
+        report.interrupted = True
+        echo.set_playback("pending")
         return False
-    last_error = str(result.get("message") or "全双工音频播放失败")
+    report.error = str(result.get("message") or "全双工音频播放失败")
     hint = result.get("hint")
-    last_error_hint = str(hint) if hint else "检查麦克风与扬声器权限，或把 SAY_PILOT_VOICE_FULL_DUPLEX 设为 off"
+    report.hint = str(hint) if hint else "检查麦克风与扬声器权限，或把 SAY_PILOT_VOICE_FULL_DUPLEX 设为 off"
     return False
 
 
@@ -212,37 +290,35 @@ def _speak_system_via_listener(
     exe: str, content: str, voice: str | None, started: float, session_key: str | None,
 ) -> bool | None:
     """先用 say 合成 AIFF，再交给全双工监听器统一播放与打断。"""
-    global last_error, last_error_hint
+    report = _REPORT.get()
     with tempfile.TemporaryDirectory(prefix="say-pilot-say-") as tmp:
         audio_path = Path(tmp) / "speech.aiff"
         cmd = [exe, "-o", str(audio_path)] + (["-v", voice] if voice else []) + [content]
-        if not _run_until_done(cmd, started=started):
+        if not _run_until_done(cmd, started=started, synthesize_only=True):
             if _interrupted(started):
                 return False
-            if not last_error:
-                last_error = "系统 TTS（say）合成失败"
-                last_error_hint = (
+            if not report.error:
+                report.error = "系统 TTS（say）合成失败"
+                report.hint = (
                     "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
                     "（say -v '?' 可查看）"
                 )
             return None
         if _interrupted(started):
             return False
-        result = full_duplex.request_speak(
-            audio_path, session_key=session_key, started=started
-        )
+        result = _request_playback(audio_path, session_key, started)
         if result is not None:
-            return _finish_listener_result(result, started)
+            return result
         # 监听器刚好退出：回退旧的直接朗读路径。
         direct = [exe] + (["-v", voice] if voice else []) + [content]
         ok = _run_until_done(direct, started=started)
-        if not ok and not last_error and not _interrupted(started):
-            last_error = "系统 TTS（say）朗读失败"
-            last_error_hint = (
+        if not ok and not report.error and not _interrupted(started):
+            report.error = "系统 TTS（say）朗读失败"
+            report.hint = (
                 "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
                 "（say -v '?' 可查看）"
             )
-        return ok
+        return True if ok else None
 
 
 def _speak_system(
@@ -250,14 +326,14 @@ def _speak_system(
     session_key: str | None = None,
 ) -> bool | None:
     """True 表示已播完，False 表示禁止重播，只有 None 允许 auto 回退。"""
-    global last_error, last_error_hint
+    report = _REPORT.get()
     voice = (config.voice or "").strip() or None
     try:
         if sys.platform == "darwin":
             exe = shutil.which("say")
             if not exe:
-                last_error = "找不到 macOS 的 say 命令"
-                last_error_hint = (
+                report.error = "找不到 macOS 的 say 命令"
+                report.hint = (
                     "确认系统自带的 /usr/bin/say 可用，"
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
@@ -268,9 +344,9 @@ def _speak_system(
                 )
             cmd = [exe] + (["-v", voice] if voice else []) + [content]
             ok = _run_until_done(cmd, started=started)
-            if not ok and not last_error and not _interrupted(started):
-                last_error = "系统 TTS（say）朗读失败"
-                last_error_hint = (
+            if not ok and not report.error and not _interrupted(started):
+                report.error = "系统 TTS（say）朗读失败"
+                report.hint = (
                     "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色"
                     "（say -v '?' 可查看）"
                 )
@@ -278,8 +354,8 @@ def _speak_system(
         if sys.platform == "win32":
             ps = shutil.which("powershell") or shutil.which("pwsh")
             if not ps:
-                last_error = "找不到 PowerShell，无法调用 System.Speech"
-                last_error_hint = (
+                report.error = "找不到 PowerShell，无法调用 System.Speech"
+                report.hint = (
                     "确认 Windows PowerShell 可用，"
                     "或把 SAY_PILOT_TTS_PROVIDER 设为 api"
                 )
@@ -303,19 +379,19 @@ def _speak_system(
                 started=started,
                 env=env,
             )
-            if not ok and not last_error and not _interrupted(started):
-                last_error = "系统 TTS（System.Speech）朗读失败"
-                last_error_hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
+            if not ok and not report.error and not _interrupted(started):
+                report.error = "系统 TTS（System.Speech）朗读失败"
+                report.hint = "检查 SAY_PILOT_TTS_VOICE 是否是有效的系统音色名"
             return True if ok else None
-        last_error = f"当前平台（{sys.platform}）不支持系统 TTS"
-        last_error_hint = (
+        report.error = f"当前平台（{sys.platform}）不支持系统 TTS"
+        report.hint = (
             "macOS 使用 say，Windows 使用 System.Speech；"
             "其他平台请把 SAY_PILOT_TTS_PROVIDER 设为 api"
         )
         return None
     except (OSError, subprocess.SubprocessError) as exc:
-        last_error = f"系统 TTS 启动失败：{exc}"
-        last_error_hint = "确认系统 TTS 命令可用，或把 SAY_PILOT_TTS_PROVIDER 设为 api"
+        report.error = f"系统 TTS 启动失败：{exc}"
+        report.hint = "确认系统 TTS 命令可用，或把 SAY_PILOT_TTS_PROVIDER 设为 api"
         return None
 
 
@@ -323,7 +399,7 @@ def _play_audio(
     audio: bytes, *, started: float, session_key: str | None = None,
 ) -> bool:
     """把 API 返回的 WAV 写到临时文件并用系统播放器朗读，结束后删除。"""
-    global last_error, last_error_hint
+    report = _REPORT.get()
     fd = -1
     path = ""
     try:
@@ -334,22 +410,20 @@ def _play_audio(
             handle.write(audio)
         if sys.platform == "darwin":
             if full_duplex.listener_available(session_key):
-                result = full_duplex.request_speak(
-                    path, session_key=session_key, started=started
-                )
+                result = _request_playback(path, session_key, started)
                 if result is not None:
-                    return _finish_listener_result(result, started)
+                    return result
             exe = shutil.which("afplay")
             if not exe:
-                last_error = "找不到 macOS 的 afplay，无法播放 API TTS 音频"
-                last_error_hint = "确认系统自带的 /usr/bin/afplay 可用"
+                report.error = "找不到 macOS 的 afplay，无法播放 API TTS 音频"
+                report.hint = "确认系统自带的 /usr/bin/afplay 可用"
                 return False
             return _run_until_done([exe, path], started=started)
         if sys.platform == "win32":
             ps = shutil.which("powershell") or shutil.which("pwsh")
             if not ps:
-                last_error = "找不到 PowerShell，无法播放 API TTS 音频"
-                last_error_hint = "Windows 需要 PowerShell 的 System.Media.SoundPlayer"
+                report.error = "找不到 PowerShell，无法播放 API TTS 音频"
+                report.hint = "Windows 需要 PowerShell 的 System.Media.SoundPlayer"
                 return False
             script = (
                 "Add-Type -AssemblyName System.Media; "
@@ -362,13 +436,13 @@ def _play_audio(
                 started=started,
                 env=env,
             )
-        last_error = f"当前平台（{sys.platform}）不支持 API TTS 音频播放"
-        last_error_hint = (
+        report.error = f"当前平台（{sys.platform}）不支持 API TTS 音频播放"
+        report.hint = (
             "API TTS 音频播放目前支持 macOS（afplay）和 Windows（PowerShell SoundPlayer）"
         )
         return False
     except OSError as exc:
-        last_error = f"写入或播放 TTS 临时音频失败：{exc}"
+        report.error = f"写入或播放 TTS 临时音频失败：{exc}"
         return False
     finally:
         if fd >= 0:
@@ -388,7 +462,7 @@ def _speak_api(
     session_key: str | None = None,
 ) -> bool:
     """调用 OpenAI 兼容 POST /audio/speech 并播放返回的音频。"""
-    global last_error, last_error_hint
+    report = _REPORT.get()
     if _interrupted(started):
         return False
     payload = json.dumps(
@@ -418,38 +492,38 @@ def _speak_api(
             detail = exc.read(300).decode("utf-8", "replace").strip()
         except Exception:  # noqa: BLE001 - 读错误正文失败不应盖住状态码
             pass
-        last_error = f"TTS 服务返回 HTTP {exc.code}" + (f"：{detail}" if detail else "")
+        report.error = f"TTS 服务返回 HTTP {exc.code}" + (f"：{detail}" if detail else "")
         if exc.code in (401, 403):
-            last_error_hint = (
+            report.hint = (
                 "检查 SAY_PILOT_TTS_API_KEY 是否有效，"
                 "以及它是否属于 SAY_PILOT_TTS_BASE_URL 对应的服务"
             )
         elif exc.code == 404:
-            last_error_hint = (
+            report.hint = (
                 "检查 SAY_PILOT_TTS_BASE_URL 是否指向支持 OpenAI 兼容 "
                 "/audio/speech 的地址（通常带 /v1）"
             )
         else:
-            last_error_hint = (
+            report.hint = (
                 "检查 SAY_PILOT_TTS_MODEL、SAY_PILOT_TTS_API_VOICE 与服务配额"
             )
         return False
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        last_error = f"连不上 TTS 服务 {config.base_url}：{exc}"
-        last_error_hint = (
+        report.error = f"连不上 TTS 服务 {config.base_url}：{exc}"
+        report.hint = (
             "确认 TTS 服务已启动，并检查 SAY_PILOT_TTS_BASE_URL 与 "
             "SAY_PILOT_TTS_API_KEY"
         )
         return False
     if not audio:
-        last_error = "TTS 服务返回了空音频"
-        last_error_hint = "确认服务实现了 OpenAI 兼容的 POST /audio/speech（response_format=wav）"
+        report.error = "TTS 服务返回了空音频"
+        report.hint = "确认服务实现了 OpenAI 兼容的 POST /audio/speech（response_format=wav）"
         return False
     if _interrupted(started):
         return False
     ok = _play_audio(audio, started=started, session_key=session_key)
-    if not ok and not last_error and not _interrupted(started):
-        last_error = "API TTS 音频播放失败"
+    if not ok and not report.interrupted and not report.error and not _interrupted(started):
+        report.error = "API TTS 音频播放失败"
     return ok
 
 
@@ -467,43 +541,65 @@ def speak(
     content = text.strip()
     if not content:
         return False
+    report = _REPORT.get(None)
+    if config is None and report is not None:
+        config = report.config
     if config is None:
         try:
             config = TtsConfig.from_env(voice=voice)
         except ConfigError:
             config = TtsConfig(voice=(voice or "").strip())
-    elif voice is not None:
+    elif voice is not None and voice.strip() != config.voice:
         config = replace(config, voice=voice.strip())
     provider = (config.provider or "system").strip().lower()
     if provider not in TTS_PROVIDERS:
         last_error = f"不支持的 TTS provider：{provider}"
         last_error_hint = "SAY_PILOT_TTS_PROVIDER 只能是 system、api 或 auto"
         return False
-    # API 请求（timeout_s）可能先于播放发生，保证静音窗口覆盖整个等待与播放过程。
-    max_seconds = None if provider == "system" else max(
-        5.0, config.timeout_s
-    ) + 2 * _SPEAK_TIMEOUT_SECONDS + 5.0
-    # 朗读全程写入跨进程静音窗口，让后台连续监听暂停采集、丢弃当前这句。
+    # 合成期间可被取消，但不暂停收音。只有即将播放时才启用回声保护。
+    max_seconds = max(5.0, config.timeout_s) + 2 * _SPEAK_TIMEOUT_SECONDS + 5.0
     key = full_duplex.normalize_session_key(
         session_key if session_key is not None else current_session_key()
     )
     owner = key or full_duplex.DEFAULT_SESSION_KEY
+    if report is None:
+        report = SpeechReport(config)
+    else:
+        report.config = config
+        report.interrupted = False
+        report.playback = report.fallback_reason = ""
+        report.error = report.hint = ""
+    report.engine = "api" if provider == "api" else "system"
+    previous = _REPORT.set(report)
+    began = time.monotonic()
     try:
-        with session_scope(key), echo.speaking(max_seconds=max_seconds, owner=owner) as started:
+        with session_scope(key), echo.speaking(
+            max_seconds=max_seconds, owner=owner, pending=True,
+        ) as started:
             if provider == "api":
                 ok = _speak_api(content, config, started, session_key=key)
             else:
                 result = _speak_system(content, config, started, session_key=key)
                 ok = result is True
-                if provider == "auto" and result is None and not _interrupted(started):
+                if (provider == "auto" and result is None and not report.playback
+                        and not _interrupted(started)):
+                    report.engine = "api"
+                    report.fallback_reason = "system_failed_before_playback"
+                    report.error = report.hint = ""
                     ok = _speak_api(content, config, started, session_key=key)
-    except OSError:
-        last_error = "无法读写朗读状态或临时音频文件"
-        last_error_hint = "检查配置目录和临时目录的写入权限及磁盘空间"
+    except _PlaybackFailed as exc:
+        report.error = str(exc)
+        report.hint = "请检查播放器和音频设备。为避免重复朗读，本次不会自动重播"
         return False
-    if ok:
-        last_error = ""
-        last_error_hint = ""
+    except OSError:
+        report.error = "无法读写朗读状态或临时音频文件"
+        report.hint = "检查配置目录和临时目录的写入权限及磁盘空间"
+        return False
+    finally:
+        report.elapsed_ms = round((time.monotonic() - began) * 1000)
+        _REPORT.reset(previous)
+        # 保留直接调用 speak 的旧错误接口，MCP 使用各自的请求结果。
+        last_error, last_error_hint = report.error, report.hint
     return ok
 
 
@@ -516,5 +612,6 @@ __all__ = [
     "normalize_provider",
     "current_session_key",
     "session_scope",
+    "track_speech",
     "speak",
 ]

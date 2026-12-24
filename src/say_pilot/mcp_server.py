@@ -1537,28 +1537,30 @@ class SayPilot:
         started = time.time()
         voice_tts.last_error = ""
         voice_tts.last_error_hint = ""
-        with voice_tts.session_scope(self.session_key):
+        with voice_tts.session_scope(self.session_key), voice_tts.track_speech(config) as report:
             barge_in.check()
             spoken = voice_tts.speak(content, voice=config.voice)
         from_voice = barge_in.cancelled()
         if not spoken or from_voice:
-            if from_voice or echo.interrupted_since(started, owner=self.session_key or barge_in.DEFAULT_SESSION_KEY):
+            if from_voice or report.interrupted or echo.interrupted_since(
+                started, owner=self.session_key or barge_in.DEFAULT_SESSION_KEY,
+            ):
                 out = {
                     "ok": True,
                     "spoken": False,
                     "interrupted": True,
                     "barge_in": from_voice,
-                    "tts": config.public_dict(),
+                    "tts": report.public_dict(),
                     "chars": len(content),
                 }
                 if from_voice:
                     out["hint"] = "用户已语音插话，停止旧任务并等待新的语音指令"
                 return out
-            detail = getattr(voice_tts, "last_error", "")
+            detail = report.error if report.engine else voice_tts.last_error
             raise SayPilotError(
                 ErrorCode.PLATFORM_UNSUPPORTED,
                 "TTS 朗读失败" + (f"：{detail}" if detail else ""),
-                getattr(voice_tts, "last_error_hint", "")
+                (report.hint if report.engine else voice_tts.last_error_hint)
                 or (
                     "确认系统具备 say（macOS）或 System.Speech（Windows）；"
                     "云端或第三方接口设置 SAY_PILOT_TTS_PROVIDER = \"api\"，"
@@ -1569,7 +1571,7 @@ class SayPilot:
         return {
             "ok": True,
             "spoken": True,
-            "tts": config.public_dict(),
+            "tts": report.public_dict(),
             "chars": len(content),
         }
 

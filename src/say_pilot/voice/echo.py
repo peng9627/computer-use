@@ -8,7 +8,9 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Literal
 
 from ..plugin_config import config_path
 from ._state import updating, write_atomic
@@ -17,6 +19,7 @@ _SPEAK_FILENAME = "voice-speaking.json"
 _INTERRUPT_FILENAME = "voice-interrupt.json"
 TAIL_SECONDS = 0.4
 MAX_SPEAK_SECONDS = 65.0
+_CURRENT_WINDOW: ContextVar[str | None] = ContextVar("voice_echo_window", default=None)
 
 
 def speaking_path() -> Path:
@@ -73,8 +76,12 @@ def _windows(now: float | None = None) -> dict:
     return {key: item for key, item in windows.items() if _active(item, current)}
 
 
+def _audible(now: float | None = None) -> list[dict]:
+    return [item for item in _windows(now).values() if item.get("playback") != "pending"]
+
+
 def is_speaking(now: float | None = None) -> bool:
-    return bool(_windows(now))
+    return bool(_audible(now))
 
 
 def speaking_owner() -> str | None:
@@ -84,12 +91,35 @@ def speaking_owner() -> str | None:
 
 def is_speaking_for(owner: str | None) -> bool:
     """当前朗读是否属于指定会话；用于全双工只对自身播放关闭回声保护。"""
-    return any(item.get("owner") == owner for item in _windows().values())
+    return any(item.get("owner") == owner for item in _audible())
 
 
 def should_suppress(owner: str) -> bool:
-    windows = _windows()
-    return bool(windows) and all(item.get("owner") != owner for item in windows.values())
+    windows = _audible()
+    # 直放没有接入监听器的回声消除，即使同一会话也要避开。
+    for item in windows:
+        if item.get("playback") == "direct":
+            return True
+        if item.get("pid") and item.get("owner") != owner:
+            return True
+    return bool(windows) and all(item.get("owner") != owner for item in windows)
+
+
+def set_playback(mode: Literal["pending", "direct", "duplex"]) -> bool:
+    """切换当前请求的播放状态，已被打断的窗口不得重新激活。"""
+    key = _CURRENT_WINDOW.get()
+    if key is None:
+        return False
+    with updating(speaking_path()):
+        now = time.time()
+        windows = _windows(now)
+        if key not in windows:
+            return False
+        item = windows[key]
+        item["playback"] = mode
+        item["until"] = max(item["until"], now + MAX_SPEAK_SECONDS)
+        write_atomic(speaking_path(), {"windows": windows})
+        return True
 
 
 def interrupt(owner: str | None = None) -> float:
@@ -127,29 +157,36 @@ def interrupted_since(started: float, *, owner: str | None = None) -> bool:
 
 
 @contextmanager
-def speaking(*, max_seconds: float | None = None, owner: str | None = None) -> Iterator[float]:
+def speaking(
+    *, max_seconds: float | None = None, owner: str | None = None, pending: bool = False,
+) -> Iterator[float]:
     window = MAX_SPEAK_SECONDS if max_seconds is None else float(max_seconds)
     key = uuid.uuid4().hex
     with updating(speaking_path()):
         started = time.time()
         windows = _windows(started)
         windows[key] = {"pid": os.getpid(), "started_at": started,
-                        "until": started + window, "owner": owner}
+                        "until": started + window, "owner": owner,
+                        "playback": "pending" if pending else "duplex"}
         write_atomic(speaking_path(), {"windows": windows})
+    previous = _CURRENT_WINDOW.set(key)
     try:
         yield started
     finally:
+        _CURRENT_WINDOW.reset(previous)
         with updating(speaking_path()):
             windows = _windows()
             if key in windows:
-                # 已打断的窗口已被移除。正常完成时仅延长自己的尾音。
-                windows[key] = {"started_at": started, "owner": owner,
-                                "until": time.time() + TAIL_SECONDS}
+                item = windows.pop(key)
+                if item.get("playback") != "pending":
+                    item.pop("pid", None)
+                    item["until"] = time.time() + TAIL_SECONDS
+                    windows[key] = item
                 write_atomic(speaking_path(), {"windows": windows})
 
 
 __all__ = [
     "MAX_SPEAK_SECONDS", "TAIL_SECONDS", "interrupt", "interrupt_path",
     "interrupted_since", "is_speaking", "speaking", "speaking_path",
-    "is_speaking_for", "speaking_owner", "should_suppress",
+    "is_speaking_for", "speaking_owner", "should_suppress", "set_playback",
 ]
