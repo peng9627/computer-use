@@ -125,6 +125,61 @@ def test_chat_sends_json_and_parses_tool_calls_over_real_http():
     assert payload["tools"] == tools and payload["tool_choice"] == "auto"
 
 
+@pytest.mark.parametrize("headers_sent", [False, True])
+def test_voice_interrupt_closes_pending_agent_request(tmp_path, monkeypatch, headers_sent):
+    from say_pilot.agent.loop import Agent
+    from say_pilot.voice import barge_in
+
+    monkeypatch.setenv("SAY_PILOT_CONFIG", str(tmp_path / "say-pilot.conf"))
+    waiting, disconnected = threading.Event(), threading.Event()
+    barge_in.register_listener("alpha")
+
+    class SlowServer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if headers_sent:
+                self.send_response(200)
+                self.send_header("Content-Length", "999")
+                self.end_headers()
+                self.wfile.write(b"{")
+            waiting.set()
+            self.connection.settimeout(3)
+            try:
+                if not self.connection.recv(1):
+                    disconnected.set()
+            except ConnectionResetError:
+                disconnected.set()
+            except TimeoutError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowServer) as server:
+        server_thread = threading.Thread(target=server.handle_request, daemon=True)
+        server_thread.start()
+        host, port = server.server_address
+        client = OpenAICompatibleClient(LLMConfig(base_url=f"http://{host}:{port}", timeout_s=3))
+        cu = SimpleNamespace(session_key="alpha", quick=lambda text: {"matched": False})
+        results = []
+        worker = threading.Thread(target=lambda: results.append(Agent(cu, client).run("测试")))
+        worker.start()
+        try:
+            assert waiting.wait(3)
+            barge_in.arm("beta")
+            assert not disconnected.wait(0.1)
+            barge_in.arm("alpha")
+            barge_in.release("alpha")
+            worker.join(timeout=0.7)
+            assert not worker.is_alive()
+            assert disconnected.wait(0.5)
+            assert results[0]["error"] == "VOICE_INTERRUPTED"
+            assert not results[0]["tool_calls"] and not barge_in.busy("alpha")
+        finally:
+            worker.join(timeout=4)
+            server_thread.join(timeout=1)
+
+
 def test_agent_posts_synthetic_image_in_only_one_http_request(tmp_path):
     from say_pilot.agent.loop import Agent
     from say_pilot.vision.capture import _pixel_bgra_to_png
@@ -161,14 +216,16 @@ def test_agent_posts_synthetic_image_in_only_one_http_request(tmp_path):
     assert all(b"prompt_tokens" not in body for body in bodies)
 
 
-def test_real_http_401_maps_to_actionable_api_key_error():
+@pytest.mark.parametrize("interruptible", [False, True])
+def test_real_http_401_maps_to_actionable_api_key_error(interruptible):
     with _loopback_server() as (base, _requests):
         client = OpenAICompatibleClient(LLMConfig(
             base_url=base + "/v1/unauthorized", api_key="bad-key", model="third-party-model",
             timeout_s=5,
         ))
         with pytest.raises(LLMError) as exc_info:
-            client.chat([{"role": "user", "content": "hi"}])
+            client.chat([{"role": "user", "content": "hi"}],
+                        cancelled=(lambda: False) if interruptible else None)
 
     assert "401" in str(exc_info.value)
     assert "SAY_PILOT_LLM_API_KEY" in (exc_info.value.hint or "")

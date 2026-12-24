@@ -1,4 +1,4 @@
-"""OpenAI 兼容 Chat Completions 客户端（仅标准库，不需要账号登录）。
+"""OpenAI 兼容 Chat Completions 客户端，内置 Agent 可在插话时取消网络请求。
 
 只要求服务实现 ``POST {base_url}/chat/completions`` 与 function calling：
 OpenAI、DeepSeek、通义千问 DashScope 兼容模式、Moonshot/Kimi、OpenRouter、
@@ -19,12 +19,15 @@ SiliconFlow、Gemini 的 OpenAI 兼容端点、Ollama、vLLM、LM Studio 等都�
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from concurrent.futures import wait
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,6 +149,50 @@ def _http_hint(status: int) -> str:
     return "检查服务商状态与 SAY_PILOT_LLM_* 配置"
 
 
+async def _post_async(request: urllib.request.Request, timeout: float) -> bytes:
+    # 复用 MCP 已安装的异步 HTTP 客户端，兼容使用原包名的早期版本。
+    try:
+        import httpx2 as http
+    except ModuleNotFoundError:
+        import httpx as http
+
+    try:
+        async with http.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async with client.stream(
+                "POST", request.full_url, content=request.data, headers=dict(request.header_items()),
+            ) as response:
+                if response.is_success:
+                    return await response.aread()
+                detail = bytearray()
+                async for chunk in response.aiter_bytes():
+                    detail.extend(chunk[:300 - len(detail)])
+                    if len(detail) >= 300:
+                        break
+                raise urllib.error.HTTPError(
+                    request.full_url, response.status_code, response.reason_phrase,
+                    response.headers, io.BytesIO(detail),
+                )
+    except (http.HTTPError, http.InvalidURL) as exc:
+        raise urllib.error.URLError(type(exc).__name__) from exc
+
+
+def _post_interruptible(
+    request: urllib.request.Request, timeout: float, cancelled: Callable[[], bool],
+) -> bytes:
+    from anyio.from_thread import start_blocking_portal
+
+    # 在原任务上下文检查版本。退出时等待异步请求和连接回收，不遗留后台读取。
+    with start_blocking_portal() as portal:
+        if cancelled():
+            raise LLMError("模型请求已取消")
+        future = portal.start_task_soon(_post_async, request, timeout)
+        while not wait([future], timeout=0.03).done:
+            if cancelled():
+                future.cancel()
+                raise LLMError("模型请求已取消")
+        return future.result()
+
+
 class OpenAICompatibleClient:
     """最小 Chat Completions 客户端（非流式，支持 tools）。"""
 
@@ -158,6 +205,7 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]] | None = None,
         *,
         temperature: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """发一轮 chat 请求，返回 ``choices[0].message``（含 content / tool_calls）。"""
         cfg = self.config
@@ -177,8 +225,11 @@ class OpenAICompatibleClient:
         if cfg.api_key:
             request.add_header("Authorization", f"Bearer {cfg.api_key}")
         try:
-            with urllib.request.urlopen(request, timeout=cfg.timeout_s) as resp:
-                raw = resp.read()
+            if cancelled is not None:
+                raw = _post_interruptible(request, cfg.timeout_s, cancelled)
+            else:
+                with urllib.request.urlopen(request, timeout=cfg.timeout_s) as resp:
+                    raw = resp.read()
         except urllib.error.HTTPError as e:
             detail = ""
             try:

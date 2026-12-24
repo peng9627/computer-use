@@ -295,7 +295,10 @@ class Agent:
             if barge_in.cancelled():
                 return interrupted()
             try:
-                message = self.client.chat(request, tools=tools)
+                if isinstance(self.client, OpenAICompatibleClient):
+                    message = self.client.chat(request, tools=tools, cancelled=barge_in.cancelled)
+                else:
+                    message = self.client.chat(request, tools=tools)
             except LLMError as e:
                 model_ms.append(round((time.perf_counter() - before) * 1000, 1))
                 if barge_in.cancelled():
