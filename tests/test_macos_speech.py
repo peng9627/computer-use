@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +15,11 @@ import pytest
 
 from say_pilot.voice import macos_speech
 from say_pilot.voice.stt import SttConfig, SttError, TranscriptionClient
+
+
+@pytest.fixture(autouse=True)
+def isolated_speech_helper_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAY_PILOT_SPEECH_HELPER_DIR", str(tmp_path / "speech-helper"))
 
 
 def test_native_unavailable_on_windows(monkeypatch):
@@ -115,6 +125,103 @@ def test_run_helper_invokes_open_with_stdout_stderr_files(monkeypatch, tmp_path)
     assert payload["ok"] is True and payload["text"] == "你好"
     assert seen["cmd"][:5] == ["/usr/bin/open", "-n", "-W", "-a", str(app)]
     assert "--args" in seen["cmd"]
+
+
+def test_concurrent_transcriptions_serialize_speech_helper_calls(monkeypatch, tmp_path):
+    monkeypatch.setattr(macos_speech.sys, "platform", "darwin")
+    monkeypatch.setattr(macos_speech, "ensure_helper", lambda: tmp_path / "Helper.app")
+    monkeypatch.setattr(macos_speech.shutil, "which", lambda name: "/usr/bin/open")
+
+    guard = threading.Lock()
+    active = 0
+    peak = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_run(cmd, **kwargs):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        entered.set()
+        release.wait(timeout=1.0)
+        out = Path(cmd[cmd.index("--stdout") + 1])
+        out.write_text('{"ok":true,"text":"并发成功"}\n', encoding="utf-8")
+        with guard:
+            active -= 1
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(macos_speech.subprocess, "run", fake_run)
+    client = macos_speech.MacOSSpeechClient(timeout_s=2.0)
+    results = []
+    errors = []
+
+    def transcribe() -> None:
+        try:
+            results.append(client.transcribe(b"\x00\x01" * 80, 16000, "zh"))
+        except Exception as exc:  # noqa: BLE001 - 测试需要拿到线程内异常
+            errors.append(exc)
+
+    first = threading.Thread(target=transcribe)
+    first.start()
+    assert entered.wait(timeout=1.0)
+    second = threading.Thread(target=transcribe)
+    second.start()
+    time.sleep(0.15)
+    release.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors
+    assert results == ["并发成功", "并发成功"]
+    assert peak == 1
+
+
+def test_macos_transcribe_retries_once_after_busy_error(monkeypatch):
+    monkeypatch.setattr(macos_speech.sys, "platform", "darwin")
+    monkeypatch.setattr(macos_speech.time, "sleep", lambda _seconds: None)
+    responses = iter([
+        {"ok": False, "error": "RECOGNITION_FAILED",
+         "message": "macOS 语音识别失败：(kAFAssistantErrorDomain error 209.)"},
+        {"ok": True, "text": "重试成功"},
+    ])
+    calls = []
+
+    def fake_run(args, timeout_s):
+        calls.append(args)
+        return next(responses)
+
+    monkeypatch.setattr(macos_speech, "_run_helper", fake_run)
+    assert macos_speech.MacOSSpeechClient(timeout_s=2.0).transcribe(
+        b"\x00\x01" * 80, 16000, "zh"
+    ) == "重试成功"
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="文件锁仅在 POSIX 平台启用")
+def test_helper_lock_blocks_another_process():
+    lock_path = macos_speech.helper_root() / ".helper-call.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    code = (
+        "import fcntl, time\n"
+        f"guard = open({str(lock_path)!r}, 'a')\n"
+        "fcntl.flock(guard, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "time.sleep(0.35)\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "locked"
+        started = time.monotonic()
+        with macos_speech._serialized_helper_call():
+            elapsed = time.monotonic() - started
+    finally:
+        process.wait(timeout=3.0)
+    assert elapsed >= 0.2
 
 
 def test_native_status_normalizes_authorization(monkeypatch):

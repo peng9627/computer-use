@@ -20,11 +20,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from ..plugin_config import user_config_dir
 from .stt import SttError, pcm16_to_wav
+
+if os.name == "posix":
+    import fcntl
 
 APP_NAME = "say-pilot-speech-helper.app"
 EXECUTABLE_NAME = "say-pilot-speech-helper"
@@ -156,6 +161,7 @@ def _compile_helper() -> Path:
 
 
 _compile_lock = threading.Lock()
+_helper_call_lock = threading.Lock()
 
 
 def ensure_helper() -> Path:
@@ -223,7 +229,41 @@ def _read_helper_payload(stdout_path: Path, stderr_path: Path) -> dict[str, Any]
     }
 
 
+@contextmanager
+def _serialized_helper_call():
+    """同一时刻只运行一个 Speech helper，避免系统识别服务返回并发错误 209。"""
+    with _helper_call_lock:
+        if os.name != "posix":
+            yield
+            return
+        guard = None
+        try:
+            root = helper_root()
+            root.mkdir(parents=True, exist_ok=True)
+            guard = (root / ".helper-call.lock").open("a")
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        except OSError as exc:
+            if guard is not None:
+                guard.close()
+            raise SttError(
+                f"无法锁定 macOS Speech 辅助程序：{exc}",
+                "检查 ~/.config/say-pilot 的写入权限；或稍后重试",
+            ) from exc
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            finally:
+                guard.close()
+
+
 def _run_helper(args: list[str], *, timeout_s: float) -> dict[str, Any]:
+    with _serialized_helper_call():
+        return _run_helper_process(args, timeout_s=timeout_s)
+
+
+def _run_helper_process(args: list[str], *, timeout_s: float) -> dict[str, Any]:
     app = ensure_helper()
     open_bin = shutil.which("open")
     if not open_bin:
@@ -374,13 +414,22 @@ class MacOSSpeechClient:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
                 handle.write(pcm16_to_wav(pcm, sample_rate))
                 path = Path(handle.name)
+            command = ["transcribe", str(path), _locale_identifier(language or ""),
+                       f"{self.timeout_s:.1f}"]
             payload = _run_helper(
-                ["transcribe", str(path), _locale_identifier(language or ""),
-                 f"{self.timeout_s:.1f}"],
+                command,
                 timeout_s=self.timeout_s + 20.0,
             )
             if not payload.get("ok"):
-                raise _error_from_payload(payload)
+                error = _error_from_payload(payload)
+                message = str(error).lower()
+                if "error 209" in message or "retry" in message:
+                    time.sleep(0.15)
+                    payload = _run_helper(command, timeout_s=self.timeout_s + 20.0)
+                    if not payload.get("ok"):
+                        raise _error_from_payload(payload)
+                else:
+                    raise error
             text = payload.get("text")
             if not isinstance(text, str):
                 raise SttError(
