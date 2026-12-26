@@ -6,10 +6,26 @@
 
 #import <Foundation/Foundation.h>
 #import <Speech/Speech.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
 
 static BOOL gDone = NO;
 static NSString *gText = nil;
 static NSString *gError = nil;
+static dispatch_source_t parentWatch;
+
+// open -W 通过系统启动独立应用，监听进程退出时需要主动结束识别。
+static void watchParent(pid_t pid) {
+    if (pid <= 1) { return; }
+    parentWatch = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid, DISPATCH_PROC_EXIT,
+                                         dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    if (parentWatch) {
+        dispatch_source_set_event_handler(parentWatch, ^{ _exit(0); });
+        dispatch_resume(parentWatch);
+    }
+    if (kill(pid, 0) != 0 && errno == ESRCH) { _exit(0); }
+}
 
 static void emitJSON(NSDictionary *payload) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
@@ -115,6 +131,10 @@ static SFSpeechRecognizerAuthorizationStatus requestAuthorizationSync(void) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
+        if (args.count >= 4 && [args[args.count - 2] isEqualToString:@"--parent-pid"]) {
+            watchParent(args.lastObject.intValue);
+            args = [args subarrayWithRange:NSMakeRange(0, args.count - 2)];
+        }
         NSString *mode = args.count > 1 ? args[1] : @"status";
 
         if ([mode isEqualToString:@"status"]) {

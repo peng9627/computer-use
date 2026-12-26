@@ -6,7 +6,9 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 
+from say_pilot.voice import registry
 from say_pilot.voice.widget_host import VoiceWidgetHost, widget_activity_middleware
 
 
@@ -196,3 +198,66 @@ def test_host_passes_session_identity_to_widget_command():
     assert "--session-key" in command
     assert command[command.index("--session-key") + 1] == "alpha123"
     assert command[command.index("--session-label") + 1] == "say-pilot"
+
+
+def test_closed_session_stays_dismissed_and_reopens_with_new_owner():
+    registry.register("alpha", "thread-a", "旧项目", pid=42)
+    registry.mark_closed("alpha")
+    registry.write_panel_pid(os.getpid())
+    host = VoiceWidgetHost(panel=True, popen=lambda *args, **kwargs: FakeProc())
+    args = {"session_key": "alpha", "thread_id": "thread-a", "project": "新项目"}
+    assert host.ensure_started(**args).get("dismissed")
+    assert host.ensure_started(**args, reopen=True)["running"]
+    entry = registry.read_entry("alpha")
+    assert not entry["closed"] and entry["pid"] == os.getpid() and entry["project"] == "新项目"
+
+
+def test_closed_panel_ignores_calls_in_unrelated_threads():
+    registry.mark_panel_closed()
+    host = VoiceWidgetHost(panel=True, popen=lambda *args, **kwargs: FakeProc())
+    assert host.ensure_started(session_key="alpha", thread_id="thread-a")["dismissed"]
+    assert not registry.entries()
+
+
+def test_host_leaves_shared_panel_to_finish_its_own_cleanup():
+    host = VoiceWidgetHost(panel=True)
+    proc = FakeProc()
+    host._process = proc
+    registry.write_panel_pid(os.getpid())
+    host.ensure_started(session_key="alpha", thread_id="thread-a")
+    host.stop()
+    assert not registry.entries()
+    assert proc.poll() is None
+
+
+def test_shared_panel_is_reaped_without_further_tool_calls(tmp_path):
+    children = []
+    signal_file = tmp_path / "done"
+
+    def spawn(command, **kwargs):
+        child = subprocess.Popen(command, **kwargs)
+        children.append(child)
+        return child
+
+    command = [
+        sys.executable, "-B", "-c",
+        "import os, sys, time, pathlib\n"
+        "from say_pilot.voice import registry\n"
+        "registry.write_panel_pid(os.getpid())\n"
+        "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)\n",
+        str(signal_file),
+    ]
+    host = VoiceWidgetHost(panel=True, command=command, popen=spawn)
+    try:
+        assert host.ensure_started(session_key="alpha", thread_id="thread-a")["running"]
+        assert registry.panel_pid() == children[0].pid
+        signal_file.touch()
+        deadline = time.monotonic() + 2
+        while children[0].returncode is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert children[0].returncode == 0
+    finally:
+        signal_file.touch(exist_ok=True)
+        for child in children:
+            child.wait(timeout=3)
+        host.stop()

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import socket
 import stat
 import struct
 import sys
@@ -295,6 +296,18 @@ def test_noise_bursts_do_not_interrupt_or_contaminate_later_speech(without_vad):
     item = listener.next_utterance(0)
     assert item and item["barge_in"] and user in item["pcm"] and noise[:640] not in item["pcm"]
     listener.stop()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 全双工套接字")
+def test_cleanup_removes_only_refused_socket():
+    path = full_duplex.socket_path("stale")
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        server.listen()
+        full_duplex.cleanup_stale_socket("stale")
+        assert path.exists()
+    full_duplex.cleanup_stale_socket("stale")
+    assert not path.exists()
 
 
 def test_echo_owner_kept_during_playback_and_tail():

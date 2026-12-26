@@ -125,6 +125,7 @@ def test_run_helper_invokes_open_with_stdout_stderr_files(monkeypatch, tmp_path)
     assert payload["ok"] is True and payload["text"] == "你好"
     assert seen["cmd"][:5] == ["/usr/bin/open", "-n", "-W", "-a", str(app)]
     assert "--args" in seen["cmd"]
+    assert seen["cmd"][-2:] == ["--parent-pid", str(os.getpid())]
 
 
 def test_concurrent_transcriptions_serialize_speech_helper_calls(monkeypatch, tmp_path):

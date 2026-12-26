@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +146,18 @@ def test_start_spawns_detached_daemon_and_reports_listening(monkeypatch):
     assert calls["kwargs"]["stdin"] is auto.subprocess.DEVNULL
 
 
+def test_panel_can_close_during_listener_startup(monkeypatch):
+    monkeypatch.setattr(auto.subprocess, "Popen", lambda *args, **kwargs: _FakeProc(622))
+    alive = {622}
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: alive.discard(pid))
+    result = auto.start("thread-a", session_key="alpha", wait_until_ready=False)
+    assert result["running"] and result["status"] == "starting"
+    assert auto.read_state("alpha")["pid"] == 622
+    assert auto.stop("alpha", thread_id="thread-a")["stopped"]
+    assert not alive
+
+
 def test_start_returns_already_running_for_same_thread(monkeypatch):
     auto.write_state({"pid": 777, "thread_id": "thread-1", "status": "listening", "delivered": 2})
     monkeypatch.setattr(auto, "pid_alive", lambda pid: True)
@@ -159,11 +173,25 @@ def test_status_marks_stale_listening_state_as_stopped(monkeypatch):
     assert auto.read_state()["status"] == "stopped"
 
 
+def test_stale_status_does_not_overwrite_restarted_listener(monkeypatch):
+    auto.write_state({"pid": 101, "thread_id": "thread-a", "status": "listening"}, "alpha")
+
+    def check(pid):
+        if pid == 101:
+            auto.write_state({"pid": 102, "thread_id": "thread-a", "status": "starting"}, "alpha")
+        return pid == 102
+
+    monkeypatch.setattr(auto, "pid_alive", check)
+    current = auto.status("alpha", thread_id="thread-a")
+    assert current["pid"] == 102 and current["running"]
+    assert auto.read_state("alpha")["status"] == "starting"
+
+
 def test_stop_terminates_running_daemon_and_updates_state(monkeypatch):
     auto.write_state({"pid": 555, "thread_id": "thread-1", "status": "listening"})
     alive = {"value": True}
     monkeypatch.setattr(auto, "pid_alive", lambda pid: alive["value"])
-    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.update(value=False))
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: alive.update(value=False))
     out = auto.stop()
     assert out["ok"] is True and out["stopped"] is True and out["running"] is False
     assert auto.read_state()["status"] == "stopped"
@@ -388,7 +416,7 @@ def test_stop_only_affects_requested_session(monkeypatch):
     auto.write_state({"pid": 222, "thread_id": "b", "status": "listening"}, "beta")
     alive = {111, 222}
     monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
-    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: alive.discard(int(pid)))
 
     out = auto.stop("alpha")
 
@@ -403,7 +431,7 @@ def test_stop_all_stops_every_session_and_broadcasts_marker(monkeypatch):
     auto.write_state({"pid": 302, "thread_id": "b", "status": "listening"}, "beta")
     alive = {301, 302}
     monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
-    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: alive.discard(int(pid)))
 
     out = auto.stop_all()
 
@@ -414,6 +442,89 @@ def test_stop_all_stops_every_session_and_broadcasts_marker(monkeypatch):
         state = auto.read_state(key)
         assert state["status"] == "stopped"
         assert state["stop_reason"] == "widget_closed"
+
+
+def test_stopping_ignores_reused_pids_and_preserves_failed_state(monkeypatch):
+    calls = []
+    auto.write_state({"pid": 101, "status": "stopped"}, "old")
+    auto.write_state({"pid": 102, "status": "listening"}, "active")
+    monkeypatch.setattr(auto, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: calls.append(pid) or False)
+    assert auto.stop("old")["ok"]
+    result = auto.stop_all()
+    assert calls == [102]
+    assert not result["ok"] and not result["stopped"]
+    assert auto.read_state("active")["status"] == "listening"
+
+
+def test_terminate_checks_listener_identity(monkeypatch):
+    from say_pilot.voice._process import is_listener
+
+    command = "python -m say_pilot.voice auto --thread thread-a --parent-pid 100 --session-key alpha"
+    result = SimpleNamespace(returncode=0, stdout=command)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
+    assert is_listener(421, "thread-a", "alpha")
+    assert not is_listener(421, "thread-b", "alpha")
+    assert not is_listener(421, "thread-a", "beta")
+    result.stdout = "python -c print " + command
+    assert not is_listener(421, "thread-a", "alpha")
+    result.stdout = "python -m say_pilot.voice widget --managed --panel"
+    assert not is_listener(421, "thread-a", "alpha")
+
+
+def test_each_listener_is_reaped_after_external_stop(monkeypatch, tmp_path):
+    processes = []
+    popen = subprocess.Popen
+
+    def spawn(command, **kwargs):
+        key = command[command.index("--session-key") + 1]
+        proc = popen([
+            sys.executable, "-B", "-c",
+            "import sys, time, pathlib\n"
+            "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)",
+            str(tmp_path / key),
+        ], **kwargs)
+        processes.append(proc)
+        auto.write_state({"pid": proc.pid, "thread_id": key, "status": "listening"}, key)
+        return proc
+
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(subprocess, "Popen", spawn)
+            for key in ("alpha", "beta"):
+                assert auto.start(thread_id=key, session_key=key)["running"]
+        for index, key in enumerate(("alpha", "beta")):
+            (tmp_path / key).touch()
+            deadline = time.monotonic() + 2
+            while processes[index].returncode is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert processes[index].returncode == 0
+            if index == 0:
+                assert processes[1].returncode is None
+    finally:
+        for key in ("alpha", "beta"):
+            (tmp_path / key).touch(exist_ok=True)
+        for proc in processes:
+            proc.wait(timeout=3)
+
+
+def test_latest_is_visible_before_delivery_and_title_survives_resume(monkeypatch):
+    auto.write_state({"status": "stopped", "thread_id": "thread-a", "first_transcript": "整理文档"}, "alpha")
+    phrases = iter(["打开左边的文件", "[noise]", "第二行", "停止监听"])
+    seen = []
+
+    def deliver(text, thread_id):
+        state = auto.status("alpha", thread_id=thread_id)
+        seen.append((state["first_transcript"], state["last_transcript"], state.get("sending")))
+        return {"ok": True, "queued": True}
+
+    monkeypatch.setattr(auto, "deliver", deliver)
+    monkeypatch.setattr(voice_capture, "record_utterance", _record_phrases(4))
+    monkeypatch.setattr(voice_stt.TranscriptionClient, "transcribe", lambda *args: next(phrases))
+    state = auto.run_auto("thread-a", session_key="alpha", handle_signals=False)
+    assert seen == [("整理文档", "打开左边的文件", True), ("整理文档", "第二行", True)]
+    assert state["last_transcript"] == "停止监听" and not state.get("sending")
+    assert state["delivered"] == 2
 
 
 def test_session_key_reuses_codex_thread_id(monkeypatch):
@@ -473,7 +584,7 @@ def test_stop_with_session_key_does_not_stop_unrelated_legacy_daemon(monkeypatch
     auto.write_state({"pid": 442, "thread_id": "thread-legacy", "status": "listening"})
     alive = {442}
     monkeypatch.setattr(auto, "pid_alive", lambda pid: int(pid) in alive)
-    monkeypatch.setattr(auto, "_terminate", lambda pid: alive.discard(int(pid)))
+    monkeypatch.setattr(auto, "_terminate", lambda pid, **kwargs: alive.discard(int(pid)))
 
     out = auto.stop("alpha")
 

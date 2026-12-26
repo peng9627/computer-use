@@ -4,6 +4,8 @@
 
 设计文档见 [DESIGN.md](./DESIGN.md)。
 
+后续优化路线见 [docs/optimization-roadmap.md](./docs/optimization-roadmap.md)。
+
 ## 当前状态
 
 **骨架可运行，AX 主路径已在真机上跑通并修掉一批采集/降级缺陷**。
@@ -130,7 +132,11 @@ say-pilot-voice widget --execute
 
 `--file` 读取单声道 16-bit WAV，适合没有麦克风或排查转写链路。`--agent` 会把未命中快命令的文本交给任意 OpenAI 兼容模型循环；`--speak` 按 TTS 配置朗读答案（默认 macOS `say` / Windows `System.Speech`，也可走 OpenAI 兼容语音接口）。
 
-MCP 工具 `voice_speak(text=...)` 按 TTS 配置朗读宿主准备好的回答。返回的 `tts.provider` 是配置值，`tts.engine` 是实际使用的引擎，`tts.playback` 表示播放路径。回退时可查看 `tts.fallback_reason`。悬浮面板按 `threadId` 区分会话，每行显示项目名、首次语音文字和状态。「打断朗读」只停止该行的播放，`voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`。关闭某行只停止该会话，关闭整个面板会停止全部会话。`say-pilot-voice widget` 可单独启动悬浮窗。
+MCP 工具 `voice_speak(text=...)` 按 TTS 配置朗读宿主准备好的回答。返回的 `tts.provider` 是配置值，`tts.engine` 是实际使用的引擎，`tts.playback` 表示播放路径。回退时可查看 `tts.fallback_reason`。「打断朗读」只停止该行的播放，`voice_speak` 返回 `ok=true`、`spoken=false`、`interrupted=true`。
+
+悬浮面板按 `threadId` 区分会话。每行用第一句有效语音作为标题，暂停后再开始也会保留。每句转写完成后，「最新识别」立即显示文字，旁边显示发送结果。识别下一句时仍可核对上一句。同一项目下的会话还会显示各自的短编号。
+
+「关闭会话」停止该行的监听和朗读，关闭最后一行时面板自动退出。关闭整个窗口或按 `Esc` 会停止全部会话的监听和朗读。要重新开启，请在对应会话里再次调用 `voice_auto_start`。Codex 可能保留共享的 MCP 服务进程，服务在运行不代表麦克风正在收音。`say-pilot-voice widget` 可单独启动悬浮窗。
 
 悬浮窗和后台自动监听默认在停顿 1.1 秒后断句，单句从开口算起最长 30 秒。临近断句时如果你又开口，系统最多多等 80 毫秒，以保留下一段的起音。每句结束后转写一次，同时继续采集下一句。自动监听按录制顺序发送，后续插话不会清掉前一句。队列最多暂存 8 句，超限会报错并停止采集，未处理的语音会丢弃。静音时只在本地检测语音，转写结果中的噪声标签会被过滤。单次 `voice_listen` 仍按 800 毫秒静音断句，默认录音上限为 15 秒。
 

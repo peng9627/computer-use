@@ -17,11 +17,14 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from ..plugin_config import ConfigError, config_path
 from . import barge_in
+from ._process import is_listener, lifecycle_lock, reap_on_exit
+from ._state import updating, write_atomic
 from .endpoint import CONTINUOUS_MAX_SECONDS
 from .session import session_key_for
 from .stt import clean_transcript
@@ -45,8 +48,6 @@ _STOP_COMMAND = re.compile(
 _VOICE_REPLY_HINT = (
     "\n\n（这条消息来自语音监听：回答时请先调用 voice_speak 朗读简短口头版，再给文字回复。）"
 )
-
-_child: subprocess.Popen[Any] | None = None
 
 
 def _sanitize_key(session_key: str | None) -> str | None:
@@ -116,14 +117,13 @@ def write_state(state: dict[str, Any], session_key: str | None = None) -> None:
     path = state_path(session_key)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        write_atomic(path, state)
     except OSError:
         pass
 
 
-def _is_zombie(pid: int) -> bool:
+@lru_cache(maxsize=128)
+def _is_zombie(pid: int, _second: int) -> bool:
     try:
         out = subprocess.run(
             ["ps", "-o", "stat=", "-p", str(pid)],
@@ -157,12 +157,6 @@ def pid_alive(pid: int | None) -> bool:
                 kernel32.CloseHandle(handle)
         except Exception:  # noqa: BLE001 - 权限不足或系统调用失败都按不在运行处理
             return False
-    child = _child
-    if child is not None and child.pid == pid:
-        try:
-            child.poll()
-        except OSError:
-            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -171,7 +165,8 @@ def pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
-    return not _is_zombie(pid)
+    # 面板每 200 毫秒刷新多行。进程是否已退出仍逐次检查，只合并同秒的 ps。
+    return not _is_zombie(pid, int(time.monotonic()))
 
 
 def codex_home() -> Path:
@@ -290,6 +285,8 @@ def _public_state(state: dict[str, Any], alive: bool) -> dict[str, Any]:
         "delivered": int(state.get("delivered") or 0),
         "last_transcript": state.get("last_transcript"),
         "first_transcript": state.get("first_transcript"),
+        "transcribing": alive and bool(state.get("transcribing")),
+        "sending": alive and bool(state.get("sending")),
         "stt_provider": state.get("stt_provider"),
         "full_duplex": alive and status == "listening" and bool(state.get("full_duplex")),
         "updated_at": state.get("updated_at"),
@@ -378,6 +375,19 @@ def status(
     thread_id: str | None = None,
 ) -> dict[str, Any]:
     key, state = _read_state_for_request(session_key, thread_id)
+    alive = False
+    if not state.get("_session_key_conflict") and state.get("status") in _ACTIVE_STATUSES:
+        alive = pid_alive(state.get("pid"))
+        if not alive:
+            with lifecycle_lock(state_path(key)):
+                # 检查旧进程期间，另一个宿主可能已经启动了新实例。
+                key, state = _read_state_for_request(key, thread_id)
+                if not state.get("_session_key_conflict") and state.get("status") in _ACTIVE_STATUSES:
+                    alive = pid_alive(state.get("pid"))
+                    if not alive:
+                        state.update(status="stopped", full_duplex=False, sending=False,
+                                     transcribing=False, updated_at=time.time())
+                        write_state(state, key)
     if state.get("_session_key_conflict"):
         return {
             "ok": False,
@@ -388,45 +398,46 @@ def status(
             "hint": "使用当前 MCP 请求派生的 session key",
             "session_key": key,
         }
-    pid = state.get("pid")
-    alive = bool(pid) and pid_alive(int(pid))
     if not state:
         return {
             "ok": True, "running": False, "status": "stopped", "pid": None,
             "thread_id": None, "delivered": 0,
         }
-    if state.get("status") in _ACTIVE_STATUSES and not alive:
-        state = dict(state)
-        state["status"] = "stopped"
-        state["full_duplex"] = False
-        state["updated_at"] = time.time()
-        write_state(state, key)
     return _public_state(state, alive)
 
 
-def _terminate(pid: int) -> None:
+def _terminate(pid: int, *, thread_id: str, session_key: str | None) -> bool:
+    if not is_listener(pid, thread_id, session_key):
+        return False
     if sys.platform == "win32":
         try:
             subprocess.run(
-                ["taskkill", "/PID", str(pid), "/F"],
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True, timeout=10.0,
             )
         except (OSError, subprocess.TimeoutExpired):
-            pass
-        return
+            return False
+        return True
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        return
+        return False
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
         if not pid_alive(pid):
-            return
+            return True
         time.sleep(0.05)
+    if not is_listener(pid, thread_id, session_key):
+        return False
     try:
-        os.kill(pid, signal.SIGKILL)
+        # 只有由 start_new_session 独立启动的监听器才能连同其子进程一起回收。
+        if os.getsid(pid) == pid and os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def stop(
@@ -434,7 +445,13 @@ def stop(
     *,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
-    key, state = _read_state_for_request(session_key, thread_id)
+    key = _sanitize_key(session_key)
+    with lifecycle_lock(state_path(key)):
+        return _stop_locked(key, thread_id, "manual")
+
+
+def _stop_locked(key: str | None, thread_id: str | None, reason: str) -> dict[str, Any]:
+    key, state = _read_state_for_request(key, thread_id)
     if state.get("_session_key_conflict"):
         return {
             "ok": False,
@@ -446,22 +463,36 @@ def stop(
             "session_key": key,
         }
     pid = state.get("pid")
-    alive = bool(pid) and pid_alive(int(pid))
+    active = state.get("status") in _ACTIVE_STATUSES
+    alive = active and bool(pid) and pid_alive(int(pid))
+    legacy_state = state.get("migrated_from") == _STATE_FILENAME
+    requested = False
     if alive:
-        _terminate(int(pid))
-    deadline = time.monotonic() + 1.5
-    while alive and time.monotonic() < deadline and pid_alive(int(pid)):
-        time.sleep(0.05)
-    still = bool(pid) and pid_alive(int(pid))
-    if state:
-        state = dict(state)
+        requested = _terminate(
+            int(pid), session_key=None if legacy_state else key,
+            thread_id=str(state.get("thread_id") or ""),
+        )
+        deadline = time.monotonic() + 1.5
+        while requested and time.monotonic() < deadline and pid_alive(int(pid)):
+            time.sleep(0.05)
+    still = alive and pid_alive(int(pid))
+    latest = read_state(key)
+    same_instance = latest.get("pid") == pid and latest.get("started_at") == state.get("started_at")
+    if active and not still and same_instance:
+        if requested and sys.platform == "darwin":
+            from .full_duplex import cleanup_stale_socket
+
+            cleanup_stale_socket(None if legacy_state else key)
+        state = latest
         state["status"] = "stopped"
-        state["stop_reason"] = state.get("stop_reason") or "manual"
+        state["stop_reason"] = state.get("stop_reason") or reason
         state["full_duplex"] = False
+        state["sending"] = False
+        state["transcribing"] = False
         state["updated_at"] = time.time()
         state["running"] = False
         write_state(state, key)
-        if state.get("migrated_from") == _STATE_FILENAME:
+        if legacy_state:
             legacy = read_state(None)
             if (
                 str(legacy.get("thread_id") or "") == str(state.get("thread_id") or "")
@@ -485,25 +516,18 @@ def stop(
 def stop_all() -> dict[str, Any]:
     """停止所有会话的后台监听，并通知所有悬浮窗暂停本地监听。"""
     sessions: list[dict[str, Any]] = []
-    stopped_pids: set[int] = set()
-    for key, state in _iter_states():
-        pid = state.get("pid")
-        alive = bool(pid) and pid_alive(int(pid))
-        if alive and int(pid) not in stopped_pids:
-            _terminate(int(pid))
-            stopped_pids.add(int(pid))
-        elif alive:
-            alive = False
-        state = dict(state)
-        state["status"] = "stopped"
-        state["stop_reason"] = state.get("stop_reason") or "widget_closed"
-        state["updated_at"] = time.time()
-        state["running"] = False
-        write_state(state, key)
-        sessions.append({"session_key": key, "pid": pid, "stopped": bool(alive)})
     request_stop_all()
+    for key, state in _iter_states():
+        if state.get("status") not in _ACTIVE_STATUSES:
+            continue
+        with lifecycle_lock(state_path(key)):
+            result = _stop_locked(key, state.get("thread_id"), "widget_closed")
+        sessions.append({
+            "session_key": key, "pid": state.get("pid"),
+            "stopped": result["stopped"], "ok": result["ok"],
+        })
     return {
-        "ok": True,
+        "ok": all(item["ok"] for item in sessions),
         "stopped": sum(1 for item in sessions if item["stopped"]),
         "sessions": sessions,
     }
@@ -532,9 +556,9 @@ def start(
     language: str | None = None,
     session_key: str | None = None,
     project: str | None = None,
+    *,
+    wait_until_ready: bool = True,
 ) -> dict[str, Any]:
-    global _child
-
     tid = str(thread_id or "").strip() or latest_thread_id()
     if not tid:
         return {
@@ -545,6 +569,22 @@ def start(
     # 会话 key 由 thread 派生：同一项目里两个会话的 thread 不同，key 就不同，
     # 不会再把语音投到别的会话；显式传入的 session_key 仍然优先（测试/调试）。
     key = _sanitize_key(session_key) or session_key_for(tid)
+    with lifecycle_lock(state_path(key)):
+        result = _start_locked(tid, key, language, project)
+        if isinstance(result, dict):
+            return result
+        if not wait_until_ready:
+            return _public_state(read_state(key), True)
+    return _await_listening(result, tid, key)
+
+
+def _start_locked(
+    tid: str, key: str, language: str | None, project: str | None,
+) -> dict[str, Any] | subprocess.Popen:
+    from . import registry
+
+    if registry.is_closed(key):
+        return {"ok": False, "running": False, "error": "SESSION_CLOSED", "message": "该语音会话已关闭"}
     _, state = _read_state_for_request(key, tid)
     if state.get("_session_key_conflict"):
         return {
@@ -557,8 +597,8 @@ def start(
             "thread_id": state.get("thread_id"),
         }
     pid = state.get("pid")
-    if pid and pid_alive(int(pid)):
-        if state.get("thread_id") == tid and state.get("status") in _ACTIVE_STATUSES:
+    if state.get("status") in _ACTIVE_STATUSES and pid and pid_alive(int(pid)):
+        if state.get("thread_id") == tid:
             out = _public_state(state, True)
             out["session_key"] = out.get("session_key") or key
             out["already_running"] = True
@@ -622,48 +662,54 @@ def start(
     finally:
         if log_stream is not None:
             log_stream.close()
-    _child = proc
+    reap_on_exit(proc)
+    # 子进程导入模块时就能关窗。双方仅在登记 PID 时互斥，等待麦克风期间允许停止。
+    with updating(state_path(key)):
+        if read_state(key).get("pid") != proc.pid:
+            now = time.time()
+            write_state({
+                "pid": proc.pid, "parent_pid": os.getpid(), "thread_id": tid,
+                "status": "starting", "started_at": now, "updated_at": now,
+                "session_key": key, "project": label, "language": language,
+                "first_transcript": state.get("first_transcript"),
+                "last_transcript": state.get("last_transcript"),
+                "last_result": state.get("last_result"),
+            }, key)
+    return proc
 
+
+def _await_listening(proc: subprocess.Popen, tid: str, key: str) -> dict[str, Any]:
     deadline = time.monotonic() + 4.0
-    current: dict[str, Any] = {}
+    snapshot: dict[str, Any] = {}
     while time.monotonic() < deadline:
         snapshot = read_state(key)
-        if snapshot.get("pid") == proc.pid:
-            current = snapshot
-            if snapshot.get("status") == "listening":
-                out = _public_state(snapshot, True)
-                out["session_key"] = out.get("session_key") or key
-                out["already_running"] = False
-                return out
-            if snapshot.get("status") == "error":
-                return {
-                    "ok": False, "running": False,
-                    "error": snapshot.get("error") or "VOICE_AUTO_ERROR",
-                    "message": snapshot.get("message"),
-                    "hint": snapshot.get("hint"),
-                    "thread_id": tid, "pid": proc.pid,
-                }
-        if proc.poll() is not None:
+        if snapshot.get("pid") != proc.pid or snapshot.get("status") == "stopped":
+            return {
+                "ok": False, "running": False, "error": "VOICE_AUTO_STOPPED",
+                "message": "启动过程中语音监听已停止", "thread_id": tid,
+            }
+        if snapshot.get("status") == "error":
+            return {
+                "ok": False, "running": False,
+                "error": snapshot.get("error") or "VOICE_AUTO_ERROR",
+                "message": snapshot.get("message"),
+                "hint": snapshot.get("hint"),
+                "thread_id": tid, "pid": proc.pid,
+            }
+        if snapshot.get("status") == "listening" or proc.poll() is not None:
             break
         time.sleep(0.05)
 
     if proc.poll() is not None:
-        tail = _tail(log_file)
+        tail = _tail(log_path(key))
         return {
             "ok": False, "running": False, "error": "VOICE_AUTO_EXITED",
             "message": tail or f"语音监听进程已退出（退出码 {proc.returncode}）",
             "hint": "检查麦克风权限与 STT 配置：say-pilot-voice check",
             "thread_id": tid,
         }
-    if current:
-        out = _public_state(current, True)
-        out["session_key"] = out.get("session_key") or key
-    else:
-        out = {
-            "ok": True, "running": True, "status": "starting", "pid": proc.pid,
-            "session_key": key, "thread_id": tid, "language": language, "delivered": 0,
-            "last_transcript": None, "updated_at": time.time(),
-        }
+    out = _public_state(snapshot, True)
+    out["session_key"] = out.get("session_key") or key
     out["already_running"] = False
     return out
 
@@ -716,8 +762,12 @@ def run_auto(
             daemon=True, name="say-pilot-voice-parent-watch",
         ).start()
 
+    previous = read_state(key)
+    if not key or previous.get("thread_id") != thread_id:
+        previous = {}
     state: dict[str, Any] = {
         "pid": os.getpid(),
+        "parent_pid": parent_pid,
         "session_key": key,
         "thread_id": thread_id,
         "project": project,
@@ -726,16 +776,23 @@ def run_auto(
         "started_at": time.time(),
         "updated_at": time.time(),
         "delivered": 0,
-        "last_transcript": None,
-        "first_transcript": None,
+        "last_transcript": previous.get("last_transcript"),
+        "first_transcript": previous.get("first_transcript"),
+        "last_result": previous.get("last_result"),
         "stt_provider": None,
         "full_duplex": False,
     }
-    write_state(state, key)
+    with updating(state_path(key)):
+        write_state(state, key)
     session: VoiceSession | None = None
     listener: Any = None
     failed = False
     try:
+        from . import registry
+
+        if parent_pid and key and registry.is_closed(key):
+            state["stop_reason"] = "widget_closed"
+            return state
         # 连续监听一句只识别一次：原生 Speech 识别串行执行，中途停顿触发的
         # 提前转写会占住识别器，让最终结果排队等待数秒。
         session = VoiceSession(
@@ -743,6 +800,8 @@ def run_auto(
             language=language,
             early=False,
         )
+        if stop_event.is_set() or stop_requested_since(started_at):
+            return state
         if full_duplex and device is None:
             from .full_duplex import FullDuplexError, FullDuplexListener
 
@@ -763,6 +822,8 @@ def run_auto(
                     pass
         elif full_duplex:
             state["full_duplex_error"] = "指定了录音设备，继续使用旧的录音链路"
+        if stop_event.is_set() or stop_requested_since(started_at):
+            return state
         state["status"] = "listening"
         state["updated_at"] = time.time()
         write_state(state, key)
@@ -810,12 +871,15 @@ def run_auto(
                 if not pcm:
                     continue
             # 完成采集的用户消息按录音顺序投递。版本号只控制旧动作失效和解除暂停。
+            state.update(transcribing=True, updated_at=time.time())
+            write_state(state, key)
             try:
                 text = clean_transcript(session.transcribe(pcm))
             except SttError as exc:
                 if interrupted:
                     barge_in.release(key, generation=version)
                 state.update(
+                    transcribing=False,
                     last_error={
                         "error": "STT_ERROR", "message": str(exc),
                         "hint": getattr(exc, "hint", None),
@@ -826,14 +890,14 @@ def run_auto(
                 write_state(state, key)
                 time.sleep(0.3)
                 continue
+            state["transcribing"] = False
             state["stt_provider"] = getattr(session.stt, "last_provider", None)
-            previous_error = state.pop("last_error", None)
+            state.pop("last_error", None)
             if not text:
                 if interrupted:
                     barge_in.release(key, generation=version)
-                if previous_error:
-                    state["updated_at"] = time.time()
-                    write_state(state, key)
+                state["updated_at"] = time.time()
+                write_state(state, key)
                 continue
             # 转写期间用户点了停止（或关窗）：这句话不再投递，避免停下之后又冒出一条语音回复。
             if stop_event.is_set() or stop_requested_since(started_at):
@@ -846,15 +910,22 @@ def run_auto(
             if is_stop_phrase(text):
                 if interrupted:
                     barge_in.release(key, generation=version)
+                state.pop("last_result", None)
                 state.update(
                     status="stopped", stop_reason="voice_command",
                     last_transcript=text, updated_at=time.time(),
                 )
                 break
-            result = deliver(text, thread_id)
-            state["last_transcript"] = text
+            # 投递可能需要等待宿主响应。先让面板展示本句，不能沿用上一句的回执。
+            state.pop("last_result", None)
+            state.update(last_transcript=text, sending=True, updated_at=time.time())
             if not state.get("first_transcript"):
                 state["first_transcript"] = text
+            write_state(state, key)
+            if stop_event.is_set() or stop_requested_since(started_at):
+                break
+            result = deliver(text, thread_id)
+            state["sending"] = False
             state["updated_at"] = time.time()
             state["last_result"] = result
             if interrupted:
@@ -884,6 +955,8 @@ def run_auto(
         if session is not None:
             session.close()
         state["status"] = "error" if failed else "stopped"
+        state["transcribing"] = False
+        state["sending"] = False
         state["full_duplex"] = False
         state["running"] = False
         state["updated_at"] = time.time()

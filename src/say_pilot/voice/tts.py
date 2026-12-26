@@ -33,7 +33,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from ..plugin_config import ConfigError, load_config
-from . import echo, full_duplex
+from . import echo, full_duplex, registry
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "tts-1"
@@ -576,6 +576,10 @@ def speak(
         with session_scope(key), echo.speaking(
             max_seconds=max_seconds, owner=owner, pending=True,
         ) as started:
+            # 关掉该行前已发出的请求，可能在关窗后才收到回复。
+            if key and registry.is_closed(key):
+                report.interrupted = True
+                return False
             if provider == "api":
                 ok = _speak_api(content, config, started, session_key=key)
             else:

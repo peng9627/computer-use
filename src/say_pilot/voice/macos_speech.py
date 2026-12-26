@@ -278,7 +278,7 @@ def _run_helper_process(args: list[str], *, timeout_s: float) -> dict[str, Any]:
         cmd = [
             open_bin, "-n", "-W", "-a", str(app),
             "--stdout", str(stdout_path), "--stderr", str(stderr_path),
-            "--args", *args,
+            "--args", *args, "--parent-pid", str(os.getpid()),
         ]
         try:
             done = subprocess.run(

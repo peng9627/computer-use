@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from ..plugin_config import config_path
+from ._process import lifecycle_lock
+from ._state import write_atomic
 
 #: 面板心跳超过这个时间视为已退出（防止 pid 复用误判）。
 HEARTBEAT_TTL = 8.0
@@ -45,9 +47,7 @@ def _pid_alive(pid: int | None) -> bool:
 def _write_json(path: Path, data: dict[str, Any]) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        write_atomic(path, data)
         return True
     except OSError:
         return False
@@ -79,43 +79,46 @@ def register(
     project: str,
     *,
     pid: int | None = None,
+    reopen: bool = False,
 ) -> bool:
     """登记或刷新一个会话行；已被用户关闭的会话保持关闭，返回 False。"""
     if not session_key:
         return False
-    existing = read_entry(session_key)
-    if existing.get("closed"):
-        return False
-    now = time.time()
-    entry = {
-        "session_key": session_key,
-        "thread_id": thread_id,
-        "project": project,
-        "pid": int(pid or os.getpid()),
-        "created_at": float(existing.get("created_at") or now),
-        "updated_at": now,
-        "closed": False,
-    }
-    return _write_json(_entry_path(session_key), entry)
+    path = _entry_path(session_key)
+    with lifecycle_lock(path):
+        existing = read_entry(session_key)
+        if existing.get("closed") and not reopen:
+            return False
+        now = time.time()
+        return _write_json(path, {
+            "session_key": session_key,
+            "thread_id": thread_id,
+            "project": project,
+            "pid": int(pid or os.getpid()),
+            "created_at": float(existing.get("created_at") or now),
+            "updated_at": now,
+            "closed": False,
+        })
 
 
 def reopen_session(session_key: str) -> bool:
     """清除某个会话的 closed 标记（用户再次 @ 插件时）。"""
-    entry = read_entry(session_key)
-    if not entry:
-        return False
-    entry["closed"] = False
-    entry["updated_at"] = time.time()
-    return _write_json(_entry_path(session_key), entry)
+    path = _entry_path(session_key)
+    with lifecycle_lock(path):
+        entry = read_entry(session_key)
+        if not entry:
+            return False
+        entry.update(closed=False, updated_at=time.time())
+        return _write_json(path, entry)
 
 
 def mark_closed(session_key: str) -> None:
-    entry = read_entry(session_key)
-    if not entry:
-        return
-    entry["closed"] = True
-    entry["updated_at"] = time.time()
-    _write_json(_entry_path(session_key), entry)
+    path = _entry_path(session_key)
+    with lifecycle_lock(path):
+        entry = read_entry(session_key)
+        if entry:
+            entry.update(closed=True, updated_at=time.time())
+            _write_json(path, entry)
 
 
 def mark_all_closed() -> None:
@@ -126,14 +129,15 @@ def mark_all_closed() -> None:
 def remove(session_key: str, *, owner_pid: int | None = None) -> None:
     """删除登记；给了 owner_pid 时只删属于该进程的行（避免误删别的宿主）。"""
     path = _entry_path(session_key)
-    if owner_pid is not None:
-        entry = read_entry(session_key)
-        if entry and int(entry.get("pid") or 0) != int(owner_pid):
-            return
-    try:
-        path.unlink()
-    except OSError:
-        pass
+    with lifecycle_lock(path):
+        if owner_pid is not None:
+            entry = read_entry(session_key)
+            if entry and int(entry.get("pid") or 0) != int(owner_pid):
+                return
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def entries() -> list[dict[str, Any]]:
@@ -162,7 +166,7 @@ def visible_sessions() -> list[dict[str, Any]]:
         if not _pid_alive(int(entry.get("pid") or 0)):
             continue
         row = dict(entry)
-        row["state"] = auto.status(key)
+        row["state"] = auto.status(key, thread_id=entry.get("thread_id"))
         out.append(row)
     out.sort(key=lambda item: float(item.get("created_at") or 0.0))
     return out
@@ -173,7 +177,7 @@ def prune_dead() -> None:
     for entry in entries():
         pid = int(entry.get("pid") or 0)
         if not _pid_alive(pid):
-            remove(str(entry.get("session_key") or ""))
+            remove(str(entry.get("session_key") or ""), owner_pid=pid)
 
 
 def panel_pid() -> int | None:

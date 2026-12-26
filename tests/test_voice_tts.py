@@ -251,6 +251,24 @@ def test_listener_interruption_can_arrive_before_echo_state(monkeypatch, provide
     assert not echo.is_speaking() and not tts.last_error
 
 
+@pytest.mark.parametrize("provider", ["auto", "api"])
+def test_late_reply_cannot_restart_speech_for_closed_row(monkeypatch, provider):
+    from say_pilot.voice import registry
+
+    registry.register("alpha", "thread-a", "项目")
+    registry.mark_closed("alpha")
+    monkeypatch.setenv("SAY_PILOT_TTS_PROVIDER", provider)
+    calls = []
+    monkeypatch.setattr(tts, "_speak_system", lambda *args, **kwargs: calls.append("system") or True)
+    monkeypatch.setattr(tts, "_speak_api", lambda *args, **kwargs: calls.append("api") or True)
+    result = SayPilot(session_key="alpha").voice_speak("刚刚完成的旧回复")
+    assert not calls and result["interrupted"] and not result["spoken"]
+    assert SayPilot(session_key="beta").voice_speak("仍然可以朗读")["spoken"]
+    assert registry.register("alpha", "thread-a", "项目", reopen=True)
+    assert SayPilot(session_key="alpha").voice_speak("新的回复")["spoken"]
+    assert len(calls) == 2
+
+
 def test_listener_disappears_before_playback_protects_direct_output(monkeypatch):
     _install_mac_players(monkeypatch)
     monkeypatch.setattr(tts.full_duplex, "listener_available", lambda key: True)

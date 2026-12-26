@@ -14,8 +14,11 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
+
+from ._process import lifecycle_lock, reap_on_exit
 
 _START_FAILURE_WINDOW = 5.0
 
@@ -106,36 +109,44 @@ class VoiceWidgetHost:
         """登记当前会话并确保共享面板在跑；关闭过面板时只有 reopen=True 才重开。"""
         from . import registry
 
-        if session_key and thread_id:
-            self._session_keys.add(session_key)
-            registry.register(
-                session_key, thread_id,
-                _clean_project(project or self._default_label) or thread_id[:8],
-            )
+        guard = lifecycle_lock(registry.panel_pid_path()) if self._panel else nullcontext()
+        with guard:
+            if not reopen and registry.panel_closed():
+                return self._dismissed_result()
+            if session_key and thread_id:
+                registered = registry.register(
+                    session_key, thread_id,
+                    _clean_project(project or self._default_label) or thread_id[:8],
+                    reopen=reopen,
+                )
+                if not registered:
+                    return self._dismissed_result()
+                self._session_keys.add(session_key)
             if reopen:
-                registry.reopen_session(session_key)
-        if reopen:
-            registry.clear_panel_closed()
-        elif registry.panel_closed():
-            return self._dismissed_result()
-        existing = registry.panel_pid()
-        if existing is not None and (self._process is None or self._process.poll() is not None):
-            self._process = None
-            return {"ok": True, "running": True, "pid": existing}
+                registry.clear_panel_closed()
+            if self._panel:
+                existing = registry.panel_pid()
+                if existing is not None:
+                    return {"ok": True, "running": True, "pid": existing}
+            return self._start_widget(reopen)
+
+    def _start_widget(self, reopen: bool) -> dict[str, Any]:
+        from . import registry
+
         with self._lock:
             if self._dismissed and not reopen:
                 return self._dismissed_result()
             proc = self._process
             if proc is not None:
                 code = proc.poll()
-                if code is None:
+                if code is None and (not self._panel or registry.panel_pid_path().exists()):
                     return self._running(proc)
                 self._process = None
-                if code == 0:
+                if code == 0 and not self._panel and not reopen:
                     self._dismissed = True
                     self._last_error = None
                     return self._dismissed_result()
-                if time.monotonic() - self._started_at < _START_FAILURE_WINDOW:
+                if code and time.monotonic() - self._started_at < _START_FAILURE_WINDOW:
                     self._last_error = (
                         f"悬浮语音窗启动后立即退出（退出码 {code}）；"
                         "检查 Python 是否带 Tk，以及当前会话能否显示窗口"
@@ -147,7 +158,7 @@ class VoiceWidgetHost:
                     "error": self._last_error or "WIDGET_UNAVAILABLE",
                 }
             kwargs: dict[str, Any] = {
-                "stdin": subprocess.PIPE,
+                "stdin": subprocess.DEVNULL if self._panel else subprocess.PIPE,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
                 "env": self._environment(),
@@ -162,32 +173,22 @@ class VoiceWidgetHost:
                 self._last_error = f"无法启动悬浮语音窗：{exc}"
                 self._retry_at = time.monotonic() + self._retry_seconds
                 return {"ok": False, "running": False, "error": self._last_error}
-            if self._panel:
-                # 另一个会话可能抢先起了面板：等它写出心跳后直接复用，不再多开窗口。
-                deadline = time.monotonic() + 1.2
-                while time.monotonic() < deadline:
-                    existing = registry.panel_pid()
-                    if existing is not None:
-                        break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                if existing is not None:
-                    try:
-                        stream = getattr(proc, "stdin", None)
-                        if stream is not None:
-                            stream.close()
-                    except (OSError, ValueError):
-                        pass
-                    self._process = None
-                    self._started_at = time.monotonic()
-                    self._retry_at = 0.0
-                    self._last_error = None
-                    return {"ok": True, "running": True, "pid": existing}
+            reap_on_exit(proc)
             self._process = proc
             self._started_at = time.monotonic()
             self._retry_at = 0.0
             self._last_error = None
+            if self._panel:
+                deadline = time.monotonic() + 1.2
+                while time.monotonic() < deadline:
+                    existing = registry.panel_pid()
+                    if existing is not None:
+                        return {"ok": True, "running": True, "pid": existing}
+                    if proc.poll() is not None:
+                        return {"ok": False, "running": False, "error": "WIDGET_EXITED"}
+                    time.sleep(0.05)
+                # Tk 冷启动较慢时，其他宿主也要能找到已创建的面板。
+                registry.write_panel_pid(proc.pid)
             return self._running(proc)
 
     def reopen(self) -> dict[str, Any]:
@@ -223,11 +224,12 @@ class VoiceWidgetHost:
 
         for key in tuple(self._session_keys):
             registry.remove(key, owner_pid=os.getpid())
+        if self._panel:
+            # 面板自行处理消失的行和最后一个监听器，不能在宿主退出时中途终止。
+            return {"ok": True, "stopped": False, "shared": True}
         with self._lock:
             proc = self._process
             self._process = None
-        if self._panel and registry.visible_sessions():
-            return {"ok": True, "stopped": False, "shared": True}
         if proc is None:
             return {"ok": True, "stopped": False}
         stream = getattr(proc, "stdin", None)

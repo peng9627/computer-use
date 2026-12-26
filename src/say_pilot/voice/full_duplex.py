@@ -115,6 +115,24 @@ def listener_available(session_key: str | None) -> bool:
         probe.close()
 
 
+def cleanup_stale_socket(session_key: str | None) -> None:
+    """强制停止后只清理拒绝连接的原套接字，不删除同名新监听。"""
+    path = socket_path(session_key)
+    try:
+        if path.is_symlink() or not path.is_socket():
+            return
+        original = path.stat()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(path))
+            except ConnectionRefusedError:
+                if path.stat().st_ino == original.st_ino:
+                    path.unlink()
+    except OSError:
+        pass
+
+
 def _connect(session_key: str | None) -> socket.socket | None:
     path = socket_path(session_key)
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -511,7 +529,8 @@ class FullDuplexListener:
                 except subprocess.TimeoutExpired:
                     try:
                         proc.kill()
-                    except OSError:
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
                         pass
         self._cleanup_socket()
         self._wake_pending("LISTENER_STOPPED", "全双工监听已停止")

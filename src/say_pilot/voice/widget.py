@@ -17,7 +17,8 @@ from typing import Any, Callable
 
 from ..plugin_config import ConfigError, config_path
 from .capture import MicError
-from . import barge_in, full_duplex, inbox
+from . import _panel, barge_in, full_duplex, inbox
+from ._process import lifecycle_lock
 from .endpoint import CONTINUOUS_MAX_SECONDS
 from .pipeline import VoiceSession, listen_once, process_pcm
 from .stt import SttConfig, SttError, TranscriptionClient
@@ -38,6 +39,13 @@ def _interrupt_playback(key: str | None) -> bool:
     except OSError:
         return False
     return True
+
+
+def _bind_close(root: Any, close: Callable[[], None]) -> None:
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<Escape>", lambda _event: close())
+    if sys.platform == "darwin":
+        root.createcommand("::tk::mac::Quit", close)
 
 
 class VoiceLoop:
@@ -273,7 +281,7 @@ class FloatingVoiceWidget:
             self.root.attributes("-alpha", 0.97)
         except tk.TclError:
             pass
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        _bind_close(self.root, self.close)
 
         family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
         if managed:
@@ -340,7 +348,6 @@ class FloatingVoiceWidget:
         y = 72 + (self._slot % rows) * (height + 12)
         y = min(y, max(72, self.root.winfo_screenheight() - height - 80))
         self.root.geometry(f"{width}x{height}+{x}+{y}")
-        self.root.bind("<Escape>", lambda _event: self.close())
         self.root.after(50, self._poll)
 
     def toggle(self) -> None:
@@ -465,6 +472,9 @@ class FloatingVoiceWidget:
         except Exception:  # noqa: BLE001 - 状态轮询失败不打断悬浮窗
             return
         running = bool(snapshot.get("running"))
+        latest = snapshot.get("last_transcript")
+        if latest and not self._listening:
+            self.status_var.set(f"最新识别  {self._short(str(latest), 36)}")
         if running == self._auto_active:
             return
         self._auto_active = running
@@ -476,11 +486,13 @@ class FloatingVoiceWidget:
                 self._pause("正在监听 · 自动发送到当前会话")
             self.button_var.set("暂停监听")
             self._style_button(hover=False)
-            self.status_var.set("正在监听 · 自动发送到当前会话")
+            if not latest:
+                self.status_var.set("正在监听 · 自动发送到当前会话")
         elif not self._listening:
             self.button_var.set("开始监听")
             self._style_button(hover=False)
-            self.status_var.set("已暂停 · 点击开始")
+            if not latest:
+                self.status_var.set("已暂停 · 点击开始")
 
     def _copy_to_clipboard(self, text: str) -> None:
         try:
@@ -534,7 +546,7 @@ class FloatingVoiceWidget:
                     self.button_var.set("开始监听")
                     self._style_button(hover=False)
                     self.status_var.set("已停止监听 · 其他会话关闭了窗口")
-        if self._poll_count % 40 == 0:
+        if self._poll_count % (5 if self._auto_active else 40) == 0:
             self._refresh_auto()
         try:
             while True:
@@ -564,6 +576,8 @@ class FloatingVoiceWidget:
             return
         self._closed = True
         self.loop.stop()
+        key = getattr(self, "session_key", None)
+        _interrupt_playback(None if broadcast and not key else key or full_duplex.DEFAULT_SESSION_KEY)
         slot_file = getattr(self, "_slot_file", None)
         if slot_file is not None:
             try:
@@ -577,10 +591,10 @@ class FloatingVoiceWidget:
         try:
             from . import auto
 
-            if broadcast:
+            if broadcast and not key:
                 auto.stop_all()
             else:
-                auto.stop(self.session_key)
+                auto.stop(key)
         except Exception:  # noqa: BLE001 - 关闭悬浮窗不能因清理失败而卡住
             pass
 
@@ -602,7 +616,10 @@ class FloatingVoiceWidget:
                 target=self._watch_parent, daemon=True,
                 name="say-pilot-widget-parent-watch",
             ).start()
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.close(broadcast=False)
 
 
 class VoicePanel:
@@ -612,21 +629,9 @@ class VoicePanel:
     ``voice-auto-<key>.json`` 状态文件；关闭窗口会停止全部会话的监听。
     """
 
-    BG = FloatingVoiceWidget.BG
-    BORDER = FloatingVoiceWidget.BORDER
-    TEXT = FloatingVoiceWidget.TEXT
-    MUTED = FloatingVoiceWidget.MUTED
-    START = FloatingVoiceWidget.START
-    STOP = FloatingVoiceWidget.STOP
-    ROW_BG = "#1F2937"
-
-    def __init__(
-        self,
-        *,
-        language: str | None = None,
-        managed: bool = True,
-    ) -> None:
+    def __init__(self, *, language: str | None = None, managed: bool = True) -> None:
         import tkinter as tk
+        from tkinter import ttk
 
         from . import registry
 
@@ -634,107 +639,82 @@ class VoicePanel:
         self.language = language
         self._managed = managed
         self._closed = False
-        self._rows: dict[str, dict[str, Any]] = {}
+        self._rows: dict[str, _panel.SessionRow] = {}
         self._tick_count = 0
         self._idle_ticks = 0
-        self._last_beat = 0.0
+        self._notice_until = 0.0
 
         self.root = tk.Tk()
-        self.root.title("语音监听")
+        self.root.title("SayPilot")
         self.root.resizable(False, False)
-        self.root.configure(bg=self.BG)
+        self.root.configure(bg=_panel.BG)
         self.root.attributes("-topmost", True)
-        try:
-            self.root.attributes("-alpha", 0.97)
-        except tk.TclError:
-            pass
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        family = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
-        self._family = family
-
-        card = tk.Frame(
-            self.root, bg=self.BG, highlightbackground=self.BORDER,
-            highlightcolor=self.BORDER, highlightthickness=1,
-        )
-        card.pack(fill="both", expand=True)
-        self.header_var = tk.StringVar(value="语音监听 · 等待会话…")
-        header = tk.Label(
-            card, textvariable=self.header_var, bg=self.BG, fg=self.TEXT,
-            font=(family, 12, "bold"), anchor="w", padx=14, pady=8,
-        )
+        _bind_close(self.root, self.close)
+        _panel.configure_buttons(self.root)
+        self.width = min(456, self.root.winfo_screenwidth() - 32)
+        header = tk.Frame(self.root, bg=_panel.BG, padx=_panel.INSET, pady=_panel.GUTTER)
         header.pack(fill="x")
-        self.list_frame = tk.Frame(card, bg=self.BG)
-        self.list_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        self.empty_label = tk.Label(
-            self.list_frame, text="暂无会话", bg=self.BG, fg=self.MUTED,
-            font=(family, 11), padx=6, pady=12, anchor="w",
-        )
+        mark = tk.Canvas(header, width=28, height=24, bg=_panel.BG, highlightthickness=0)
+        for index, height in enumerate((6, 14, 20, 10, 16, 6)):
+            column = 2 + index * 5
+            mark.create_line(column, 12 - height // 2, column, 12 + height // 2,
+                             fill=_panel.ACCENT, width=3, capstyle="round")
+        mark.pack(side="left")
+        tk.Label(header, text="语音会话", font=_panel.TITLE, bg=_panel.BG,
+                 fg=_panel.TEXT).pack(side="left", padx=8)
+        self.header_var = tk.StringVar(value="等待会话")
+        tk.Label(header, textvariable=self.header_var, font=_panel.SMALL,
+                 bg=_panel.BG, fg=_panel.MUTED).pack(side="right")
 
-        self.root.update_idletasks()
-        width = 420
-        x = max(16, self.root.winfo_screenwidth() - width - 24)
-        self.root.geometry(f"{width}x120+{x}+72")
-        self.root.bind("<Escape>", lambda _event: self.close())
+        self.canvas = tk.Canvas(self.root, width=self.width, height=80, bg=_panel.BG,
+                                highlightthickness=0, yscrollincrement=20)
+        self.canvas.pack(fill="both", expand=True)
+        self.scrollbar = ttk.Scrollbar(self.root, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.list_frame = tk.Frame(self.canvas, bg=_panel.BG)
+        self.canvas.create_window(
+            _panel.GUTTER, 0, anchor="nw", window=self.list_frame,
+            width=self.width - 2 * _panel.GUTTER,
+        )
+        self.empty_label = tk.Label(
+            self.list_frame, text="暂无语音会话", font=_panel.BODY, bg=_panel.SURFACE,
+            fg=_panel.MUTED, pady=20,
+        )
+        self.empty_label.pack(fill="x", pady=(0, _panel.GUTTER))
+        self.root.bind("<MouseWheel>", self._scroll)
+        self._resize()
+        x = max(16, self.root.winfo_screenwidth() - self.width - 24)
+        self.root.geometry(f"+{x}+72")
         registry.write_panel_pid(os.getpid())
         self._last_beat = time.time()
-        self.root.after(100, self._tick)
+        self.root.after(50, self._tick)
 
-    # -- 渲染 -------------------------------------------------------------
-    def _short(self, text: Any, limit: int) -> str:
-        clean = " ".join(str(text or "").split())
-        return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+    def _resize(self) -> None:
+        # 滚到底部后内容突然变短，Tk 会隐藏移出视口的列表，不再触发 Configure。
+        self.root.update_idletasks()
+        content = self.list_frame.winfo_reqheight()
+        limit = max(120, self.root.winfo_screenheight() - 216)
+        height = min(limit, content)
+        self.canvas.configure(height=height, scrollregion=(0, 0, self.width, content))
+        if content > height:
+            self.scrollbar.place(in_=self.canvas, relx=1, rely=0, anchor="ne", width=11, relheight=1)
+        else:
+            self.scrollbar.place_forget()
+            self.canvas.yview_moveto(0)
 
-    @staticmethod
-    def _status_text(state: dict[str, Any]) -> str:
-        if state.get("running"):
-            status = str(state.get("status") or "listening")
-            return "正在监听" if status == "listening" else "正在启动…"
-        status = str(state.get("status") or "stopped")
-        if status == "error":
-            return "出错：" + str(state.get("error") or "未知错误")
-        return "已暂停"
+    def _scroll(self, event: Any) -> None:
+        if self.canvas.yview() != (0.0, 1.0):
+            delta = event.delta if sys.platform == "darwin" else event.delta / 120
+            self.canvas.yview_scroll(-int(delta), "units")
 
-    def _make_row(self, entry: dict[str, Any], label: str) -> dict[str, Any]:
-        tk = self.tk
-        key = str(entry.get("session_key") or "")
-        row_bg = self.ROW_BG
-        frame = tk.Frame(self.list_frame, bg=row_bg, highlightbackground=self.BORDER,
-                         highlightthickness=1)
-        frame.pack(fill="x", pady=(0, 6))
-        top = tk.Frame(frame, bg=row_bg)
-        top.pack(fill="x", padx=10, pady=(6, 0))
-        title = tk.Label(top, text=label, bg=row_bg, fg=self.TEXT,
-                         font=(self._family, 12, "bold"), anchor="w")
-        title.pack(side="left")
-        status_var = tk.StringVar(value="已暂停")
-        status = tk.Label(top, textvariable=status_var, bg=row_bg, fg=self.MUTED,
-                          font=(self._family, 10), anchor="e")
-        status.pack(side="right")
-        first_var = tk.StringVar(value="")
-        first = tk.Label(frame, textvariable=first_var, bg=row_bg, fg=self.MUTED,
-                         font=(self._family, 10), anchor="w", justify="left",
-                         wraplength=380)
-        first.pack(fill="x", padx=10, pady=(2, 4))
-        buttons = tk.Frame(frame, bg=row_bg)
-        buttons.pack(fill="x", padx=10, pady=(0, 6))
-        toggle_var = tk.StringVar(value="开始监听")
-        toggle = tk.Label(buttons, textvariable=toggle_var, bg=self.START, fg="white",
-                          font=(self._family, 11, "bold"), padx=12, pady=5, cursor="hand2")
-        toggle.bind("<Button-1>", lambda _e, k=key: self._toggle(k))
-        toggle.pack(side="left")
-        interrupt_btn = tk.Label(buttons, text="打断朗读", bg=row_bg, fg=self.MUTED,
-                                 font=(self._family, 11), padx=10, pady=5, cursor="hand2")
-        interrupt_btn.bind("<Button-1>", lambda _e, k=key: self._interrupt_speak(k))
-        interrupt_btn.pack(side="left", padx=(8, 0))
-        close_btn = tk.Label(buttons, text="关闭", bg=row_bg, fg=self.MUTED,
-                             font=(self._family, 11), padx=10, pady=5, cursor="hand2")
-        close_btn.bind("<Button-1>", lambda _e, k=key: self._close_row(k))
-        close_btn.pack(side="left", padx=(8, 0))
-        return {
-            "frame": frame, "title": title, "status_var": status_var,
-            "first_var": first_var, "toggle": toggle, "toggle_var": toggle_var,
-            "interrupt": interrupt_btn, "close": close_btn, "running": False,
-        }
+    def show_row(self, frame: Any) -> None:
+        top = frame.winfo_y()
+        bottom = top + frame.winfo_height()
+        offset = self.canvas.canvasy(0)
+        height = self.canvas.winfo_height()
+        if top < offset or bottom > offset + height:
+            target = top if top < offset and frame.winfo_height() <= height else bottom - height + 10
+            self.canvas.yview_moveto(max(0, target) / max(1, self.list_frame.winfo_height()))
 
     def _labels(self, rows: list[dict[str, Any]]) -> dict[str, str]:
         counts: dict[str, int] = {}
@@ -752,76 +732,84 @@ class VoicePanel:
         return out
 
     def _refresh(self) -> None:
-        from . import echo, registry
+        from . import auto, echo, registry
 
         rows = registry.visible_sessions()
         labels = self._labels(rows)
-        wanted = [str(entry.get("session_key") or "") for entry in rows]
-        if wanted != list(self._rows.keys()):
-            for row in self._rows.values():
-                try:
-                    row["frame"].destroy()
-                except self.tk.TclError:
-                    pass
-            self._rows = {}
-            if not rows:
-                self.empty_label.pack(anchor="w")
-            else:
-                self.empty_label.pack_forget()
-            for entry in rows:
-                key = str(entry.get("session_key") or "")
-                self._rows[key] = self._make_row(entry, labels.get(key, key))
-            self.root.update_idletasks()
-            self.root.geometry(
-                f"420x{max(96, 56 + 92 * len(rows))}+"
-                f"{max(16, self.root.winfo_screenwidth() - 444)}+72"
-            )
+        resized = False
+        for key in list(self._rows):
+            if key not in labels:
+                row = self._rows.pop(key)
+                if not registry.is_closed(key) and auto.read_state(key).get("parent_pid") == os.getpid():
+                    _interrupt_playback(key)
+                    auto.stop(key, thread_id=row.thread_id)
+                row.frame.destroy()
+                resized = True
+        if rows:
+            self.empty_label.pack_forget()
+        elif not self.empty_label.winfo_manager():
+            self.empty_label.pack(fill="x", pady=(0, _panel.GUTTER))
+        listening = 0
         for entry in rows:
-            key = str(entry.get("session_key") or "")
-            row = self._rows.get(key)
-            if row is None:
-                continue
-            state = entry.get("state") or {}
-            running = bool(state.get("running"))
-            row["status_var"].set(self._status_text(state))
-            first_text = state.get("first_transcript") or state.get("last_transcript") or ""
-            row["first_var"].set(self._short(first_text, 48) if first_text else "（还没有语音）")
-            row["interrupt"].configure(fg=self.TEXT if echo.is_speaking() else self.MUTED)
-            if running != row["running"]:
-                row["running"] = running
-                row["toggle_var"].set("暂停监听" if running else "开始监听")
-                row["toggle"].configure(bg=self.STOP if running else self.START)
-        self.header_var.set(f"语音监听 · {len(rows)} 个会话")
+            key = entry["session_key"]
+            if key not in self._rows:
+                self._rows[key] = _panel.SessionRow(self, key, entry["thread_id"])
+            state = entry["state"]
+            listening += int(bool(state.get("running")))
+            if self._rows[key].update(labels[key], state, echo.is_speaking_for(key)):
+                resized = True
+        if resized:
+            self._resize()
+        if time.monotonic() >= self._notice_until:
+            self.header_var.set(f"{len(rows)} 个会话  ·  {listening} 个监听中" if rows else "等待会话")
+
+    def _notice(self, message: str) -> None:
+        self._notice_until = time.monotonic() + 3.0
+        self.header_var.set(message)
 
     # -- 动作 -------------------------------------------------------------
     def _toggle(self, key: str) -> None:
         from . import auto, registry
 
-        state = auto.status(key)
-        if state.get("running"):
-            auto.stop(key)
-            return
         entry = registry.read_entry(key)
-        thread_id = str(entry.get("thread_id") or state.get("thread_id") or "").strip()
-        if not thread_id:
+        thread_id = entry.get("thread_id")
+        if not thread_id or entry.get("closed"):
             return
-        auto.start(
-            thread_id=thread_id, language=self.language,
-            session_key=key, project=str(entry.get("project") or ""),
-        )
+        if auto.status(key, thread_id=thread_id).get("running"):
+            result = auto.stop(key, thread_id=thread_id)
+        else:
+            result = auto.start(
+                thread_id=thread_id, language=self.language,
+                session_key=key, project=entry.get("project"), wait_until_ready=False,
+            )
+        if not result.get("ok"):
+            self._notice("操作失败，请检查监听状态")
+        self._refresh()
 
     def _close_row(self, key: str) -> None:
         from . import auto, registry
 
-        auto.stop(key)
-        registry.mark_closed(key)
+        with lifecycle_lock(registry.panel_pid_path()):
+            entry = registry.read_entry(key)
+            if not entry or entry.get("closed"):
+                return
+            registry.mark_closed(key)
+            interrupted = _interrupt_playback(key)
+            result = auto.stop(key, thread_id=entry.get("thread_id"))
+            if not result["ok"] or not interrupted or not registry.is_closed(key):
+                registry.reopen_session(key)
+                self._notice("未能完全停止，请重试")
+                return
+            if not registry.visible_sessions():
+                self._finish_close()
+                return
         self._refresh()
 
     def _interrupt_speak(self, key: str | None = None) -> None:
         if _interrupt_playback(key):
-            self.header_var.set("已打断朗读 · 继续监听")
+            self._notice("已打断朗读")
         else:
-            self.header_var.set("打断状态写入失败，请检查目录权限")
+            self._notice("打断状态写入失败，请检查目录权限")
 
     # -- 轮询与生命周期 ---------------------------------------------------
     def _tick(self) -> None:
@@ -839,34 +827,47 @@ class VoicePanel:
             registry.write_panel_pid(os.getpid())
             self._last_beat = now
         if self._tick_count % 5 == 0:
-            from . import auto
-
             registry.prune_dead()
-            alive = any(
-                auto.pid_alive(int(entry.get("pid") or 0))
-                for entry in registry.entries()
-            )
-            self._idle_ticks = 0 if alive else self._idle_ticks + 1
-            if self._idle_ticks >= 8:
-                self.close(broadcast=False)
-                return
-        self.root.after(300, self._tick)
+            self._idle_ticks = 0 if self._rows else self._idle_ticks + 1
+            if self._managed and self._idle_ticks >= 2:
+                with lifecycle_lock(registry.panel_pid_path()):
+                    if not registry.visible_sessions():
+                        self._finish_close()
+                        return
+        self.root.after(200, self._tick)
 
     def close(self, *, broadcast: bool = True) -> None:
         if self._closed:
             return
+        from . import auto, registry
+
+        with lifecycle_lock(registry.panel_pid_path()):
+            if broadcast:
+                registry.mark_panel_closed()
+                visible = [entry for entry in registry.entries() if not entry.get("closed")]
+                registry.mark_all_closed()
+                interrupted = _interrupt_playback(None)
+                result = auto.stop_all()
+                if not result["ok"] or not interrupted or not registry.panel_closed():
+                    for entry in visible:
+                        registry.reopen_session(entry["session_key"])
+                    registry.clear_panel_closed()
+                    self._notice("未能完全停止，请重试")
+                    return
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        from . import registry
+
         self._closed = True
+        registry.clear_panel_pid(os.getpid())
         try:
             self.root.destroy()
         except self.tk.TclError:
             pass
-        from . import auto, registry
-
-        if broadcast:
-            auto.stop_all()
-            registry.mark_all_closed()
-            registry.mark_panel_closed()
-        registry.clear_panel_pid(os.getpid())
 
     def run(self) -> None:
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.close()
